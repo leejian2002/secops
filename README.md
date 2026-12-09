@@ -31,6 +31,12 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
   首次 `/setup` 初始化、登出）；Bearer 保留但默认关闭，仅作脚本调用开关。
   dev-122 上 `make check` 全绿，并用临时 root 起 `secops web` 做过端到端 curl 验证
   （setup/login/logout/CSRF/限流/Bearer 开关），详见 `secops/README.md` 6.12。
+- Web 配置入口（2026-12-09）：管理台新增**扫描计划**（全盘/增量时间、扫描根、排除目录）、
+  **告警渠道**（webhook / SMTP）、**GeoIP 开关与数据源**、**当前账号改密**，情报源面板补上启停开关。
+  可改设置写数据目录的 `runtime-settings.json`（0600），不回写 `config.json`；情报源 key 只显示尾 4 位，
+  SMTP 密码只回 `has_password`，webhook 只回 host；改配置与改密均写哈希链审计。
+  dev-122 上 `make check` 全绿；新增单测覆盖运行期设置往返/0600、参数校验、密码与 webhook 不回显、
+  GeoIP 下载门禁。未做真实浏览器点击、真实 SMTP/webhook 投递与 systemd 权限回归，详见 `secops/README.md` 6.13。
 - 本轮新增并已单测通过：**端口级白名单 FR-14**（per-port 集合 + `priority -300` 守卫链，全局 allow 绕不过）、
   **容器端口治理 FR-25**（`fwd_in`/`fwd_out` 挂 `forward priority -10`，出向只封黑名单）、
   **容器暴露面探测**（`secops env` / `fw plan` / 管理台状态把 `0.0.0.0` 发布端口标红）、
