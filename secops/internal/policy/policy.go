@@ -324,6 +324,11 @@ func Confirm(paths config.Paths, token, actor string, lg *audit.Log) error {
 
 // Rollback 回到指定快照。
 func Rollback(paths config.Paths, snapshotID, table, actor, why string, lg *audit.Log) error {
+	// 快照里的表名是权威：CLI/Web 手工回滚传的是配置默认表名，
+	// 与策略文件里的自定义表名不一致时会删错表。
+	if t, err := fw.SnapshotTable(paths.SnapDir, snapshotID); err == nil && t != "" {
+		table = t
+	}
 	if table == "" {
 		table = "secops"
 	}

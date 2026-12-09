@@ -95,6 +95,7 @@ systemctl status secopsd secops-web
 | CIDR 解析（含 `IP:port`、`[v6]:port`）、聚合去重、双向冲突检测（前缀树） | `internal/netutil` | 单测覆盖 |
 | 区间转最少 CIDR（GeoIP 核心算法，v4/v6） | `internal/netutil.RangeToPrefixes` | 单测验证覆盖等价性 |
 | nft 规则渲染（独立表 `inet secops`、allow 链 -200 先于 deny 链 -100、`allow_only` 兜底丢弃） | `internal/fw` | 单测覆盖 |
+| 防火墙缺则安装（`fw install`）：发行版识别与 `av install` 共用 `internal/distro`，按家族生成 nftables 安装计划；已有 nft 幂等短路；**不启用** nftables.service（默认配置常含 `flush ruleset`） | `internal/fw/install.go` `cmd/secops/main.go` | 单测覆盖六家族、幂等与 root 路径；2026-12-09 dev-122 真机验证 dry-run/幂等/只读验证（见 6.10） |
 | 变更事务：快照 → `nft -f` 原子应用 → `pending.json` → 60s 确认 / 自动回滚 / 重启补检 | `internal/fw` `internal/rollback` `internal/policy` | 单测覆盖过期回滚与幂等 |
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
@@ -119,12 +120,13 @@ systemctl status secopsd secops-web
    容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
 2. **AI 规则工厂**：只有 fail2ban 模板与"干跑必须命中"的硬闸门，日志聚类 + LLM 生成 filter +
    人工审核 + 影子期尚未实现。
-3. **防火墙缺则安装**：`fw install` 未实现（只做探测与提示）。
-4. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
-5. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
+3. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
+4. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
-6. **端到端启动验证缺口**：`fw apply`（真实写内核）、`secopsd`/`secops web` 的常驻启动、SMTP 成功发信
-   仍未做真机验证。病毒扫描这一轮已在 Ubuntu 24.04 真机完成安装、EICAR 命中/隔离、webhook 告警
+5. **端到端启动验证缺口**：`secopsd`/`secops web` 的常驻启动、SMTP 成功发信仍未做真机验证；
+   `fw install` 的真实装包路径也没跑过（dev-122 已预装 nft，移除它会破坏现网 ufw 依赖）；
+   `fw apply` 的 60 秒确认窗口与超时自动回滚已在 dev-122 真机验证（见 6.10）。
+   病毒扫描这一轮已在 Ubuntu 24.04 真机完成安装、EICAR 命中/隔离、webhook 告警
    （命中链路用真实 `clamscan` + 本机最小签名库，原因见 6.9.4），但**定时全盘/增量的长周期常驻行为**
    只做了单测与单次 `RunDue` 验证，没有连续跑满一周；RHEL/SUSE/Arch/Alpine 的安装计划只有单测，
    没在对应发行版实装。这部分由 `../spike/` 脚本在具备条件的主机上首跑确认。
@@ -189,7 +191,7 @@ secops/
 | FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
 | FR-13/14 | 国家省市黑白名单、冲突检查、端口级 allow | ✅ 冲突双向检查（含端口白名单被黑名单覆盖）；✅ per-port 集合 + 守卫链 |
 | FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板（含 3 条自建漏扫/蜜罐/坏爬虫）+ 干跑闸门已做；AI 生成未做 |
-| FR-20 | 无防火墙则安装 | ❌ 未实现（仅探测提示） |
+| FR-20 | 无防火墙则安装 | ✅ `fw install`（debian/rhel/fedora/suse/arch/alpine 计划 + 幂等短路 + 只读验证）；dev-122 验证幂等与 dry-run，无 nft 机器的真实装包未验证 |
 | FR-21..24 | Web 管理面 | ⚠️ 单页 + 只读状态 + 策略预览/应用/确认/回滚 + 审计查看 |
 | FR-25 | Docker 容器端口治理 | ✅ `fwd_in`/`fwd_out`（forward priority -10）+ 探测 0.0.0.0 发布端口并告警 |
 
@@ -690,6 +692,52 @@ secops 本体走的仍是真实的 `Internal/av` 扫描、处置、告警代码�
   但没有让 daemon 连续运行一周观察；全盘定时同理；
 - 真实 SMTP 告警成功路径（与 6.7.8 同一条未验证项）。
 
+## 6.10 防火墙安装与变更窗口真机验证（dev-122，2026-12-09）
+
+### 6.10.1 `fw install`
+
+```bash
+secops fw install --dry-run              # 识别发行版，只打印将执行的命令
+sudo secops fw install                   # 安装 nftables（已有则幂等跳过）
+sudo secops fw install --distro alpine   # 覆盖发行版（debian|rhel|fedora|suse|arch|alpine）
+```
+
+- 发行版识别与 `av install` 共用 `internal/distro`，支持 debian/rhel/fedora/suse/arch/alpine；
+  识别不了直接报错，不做猜测。
+- **已有 nft 时幂等短路**：不升级、不重装、不碰包管理器（非 root 也能得到明确结果）。
+- 只装 nftables，**不启用 nftables.service**：发行版默认的 `/etc/nftables.conf` 常带 `flush ruleset`，
+  enable 时会清空现有表（包括别的防火墙工具的表）。规则持久化由 secopsd 的 `active.nft` + reconcile 负责。
+- 安装后只做只读验证（`nft --version` + `nft list tables`），不加载任何规则。
+- 必须 root（仅在真的需要装包时）；非 root 会提示 `sudo secops fw install`。
+
+### 6.10.2 验证记录
+
+`fw install`（dev-122，Ubuntu 24.04，已预装 nftables 1.0.9）：
+
+```
+fw install --dry-run  → distro=ubuntu/debian，计划为 apt-get update + apt-get install -y nftables；
+                        already_installed=true（计划仅用于预览缺失场景）
+sudo fw install       → already_installed=true，跳过包管理器；nft=/usr/sbin/nft，版本 1.0.9；
+                        nft list tables 只读验证通过
+```
+
+`fw apply` 60 秒确认窗口（自定义表 `secops_fwtest`，allow 含本机/内网，策略 accept，不动 ufw 与默认策略）：
+
+```
+apply                → pending.created=10:53:18Z、deadline=10:54:18Z（正好 60s），表已建立
+confirm <token>      → 确认成功、pending 清除、表保留
+rollback <snapshot>  → 表被删除，nft list tables 回到操作前的 4 张 ip/ip6 表
+apply（不确认）      → guard-watch 睡到 deadline 后自动回滚：
+                       ELAPSED_SECONDS=61，表消失，pending 清除，审计出现 auto-guard 的 fw.rollback
+```
+
+本轮同时修掉一个真实缺陷：CLI/Web 手工回滚原先按配置的 `firewall.table` 删表，
+策略文件里用了自定义表名时会删错表；现在以快照 `meta.json` 里的表名为准（`fw.SnapshotTable`）。
+
+未验证：无 nft 机器的真实装包（dev-122 移除 nftables 会牵连现网 ufw）、
+`systemd-run --on-active` 定时器变体（本次直接调用同一个 `guard-watch` 代码路径）、
+Ubuntu 之外的发行版实装。
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -697,6 +745,7 @@ make check                                  # 格式 + vet + 单测（-race）
 make arm64                                  # GOOS=linux GOARCH=arm64 交叉编译
 go test ./internal/netutil -run TestRange -v # 区间转前缀（GeoIP 正确性）
 go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 / 端口白名单 / docker 段
+go test ./internal/distro ./internal/fw -v   # 发行版家族映射、nftables 安装计划、快照表名
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
 go test ./internal/av -v                     # 隔离-还原往返、系统路径保护、安装计划、增量游标、告警通道
 go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
@@ -714,7 +763,7 @@ go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/C
 
 | 版本 | 内容 |
 |------|------|
-| v0.2 | `fw install`、容器端口 → `deny_ports` 自动生成（当前需手写）、RHEL/SUSE/Arch/Alpine 安装实机验证 |
+| v0.2 | 容器端口 → `deny_ports` 自动生成（当前需手写）、无 nft 机器的 `fw install` 实装验证、RHEL/SUSE/Arch/Alpine 安装实机验证 |
 | v0.3 | 日志聚类 + LLM 规则工厂（人审 + 影子期）、SQLite 状态、真实 nft 集成测试（netns）、k8s/CNI 网桥自动发现 |
 | v0.4 | 多机集中管理（拉模式主动上报，避免开放入站端口）、等保 2.0 三级条款映射报表 |
 

@@ -133,6 +133,22 @@ func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
 	return res, nil
 }
 
+// SnapshotTable 读取快照记录的表名。
+//
+// 回滚必须以快照为准：配置里的 firewall.table 与策略文件里的 table 可能不一致，
+// 按配置里的默认名删表会删错（或删不掉）表。
+func SnapshotTable(snapDir, id string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(snapDir, id, "meta.json"))
+	if err != nil {
+		return "", err
+	}
+	var meta SnapshotMeta
+	if err := json.Unmarshal(b, &meta); err != nil {
+		return "", err
+	}
+	return meta.Table, nil
+}
+
 // Rollback 用快照恢复上一版。
 func Rollback(snapDir, id, table string) error {
 	dir := filepath.Join(snapDir, id)

@@ -33,10 +33,16 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
   **管理入口识别**（`secops peers` 从 `/proc/net/tcp` 取真实 SSH 来源 IP，判云厂商并给控制台提示，不自动改策略）、
   **本地恶意 IP 查看/导出**（管理台按来源/族/关键字筛 + 分页，CSV/TXT 全量导出；举报站确认放弃，不实现任何 UGC 功能）、
   **病毒扫描闭环**（`av install` 按发行版安装 ClamAV；定时全盘默认周日 03:00；增量默认 10 分钟、mtime 游标与失败退避；
-  命中后 webhook/SMTP 即时告警）。
+  命中后 webhook/SMTP 即时告警）、
+  **防火墙安装与变更窗口**（`fw install` 按发行版装 nftables，已有 nft 时幂等短路、不启用 nftables.service；
+  `fw apply` 的 60 秒确认窗口与超时自动回滚已在 dev-122 真机验证；同时修掉手工回滚按配置表名删错表的缺陷）。
 - Spike：`00/04/07` 已实跑（04 十项断言全 PASS；07 隔离往返 PASS）；`01/02/03/08` 需 root+nft，
   `06` 需 clamav/yara，`09/10` 需 fail2ban，`11` 的内核/容器段需 root+docker —— 这些**未验证**，是本包最大的不确定点。
-- 未做真机验证的部分已在 `secops/README.md` §3.2 第 8 条逐项列明，不做任何"已支持"的含糊表述。
+- 未做真机验证的部分已在 `secops/README.md` §3.2 逐项列明，不做任何"已支持"的含糊表述；
+  `fw install` 的真实装包（无 nft 机器）、`secopsd`/`secops web` 常驻启动、SMTP 成功发信仍是缺口。
 - AV 真机（Ubuntu 24.04 / ClamAV 1.5.4）：`av install` 实装成功；EICAR 命中→隔离→webhook 告警、
   以及 `RunDue` 增量调度路径均实跑通过（命中链路用真实 clamscan + 本机最小签名库，官方库因带宽
   只下了 17 MB，未跑完整全盘，详见 `secops/README.md` 6.9.4）。
+- 防火墙真机（Ubuntu 24.04 / nftables 1.0.9）：`fw install --dry-run` 识别 ubuntu/debian 计划，`sudo fw install`
+  走幂等短路（nft 已存在）；`fw apply` 在独立表 `secops_fwtest` 上验证确认路径（60s 窗口内 confirm、pending 清除）
+  与超时路径（guard-watch 61s 后自动回滚、表消失、pending 清除、审计落地），详见 `secops/README.md` 6.10。

@@ -7,7 +7,6 @@
 package av
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -15,16 +14,12 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"secops/internal/distro"
 )
 
-// Distro 是从 /etc/os-release 解析出的发行版信息。
-type Distro struct {
-	ID        string `json:"id"`
-	IDLike    string `json:"id_like,omitempty"`
-	VersionID string `json:"version_id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Family    string `json:"family"`
-}
+// Distro 是从 /etc/os-release 解析出的发行版信息（与 fw install 共用 distro 包）。
+type Distro = distro.Info
 
 // InstallStep 是安装计划中的一步。
 type InstallStep struct {
@@ -45,84 +40,12 @@ type InstallPlan struct {
 }
 
 // DetectDistro 读取 /etc/os-release。
-func DetectDistro() (Distro, error) {
-	b, err := os.ReadFile("/etc/os-release")
-	if err != nil {
-		return Distro{}, fmt.Errorf("无法读取 /etc/os-release（非 Linux 或精简系统）: %w", err)
-	}
-	return parseOSRelease(string(b))
-}
-
-func parseOSRelease(text string) (Distro, error) {
-	kv := map[string]string{}
-	sc := bufio.NewScanner(strings.NewReader(text))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
-			v = v[1 : len(v)-1]
-		}
-		kv[strings.TrimSpace(k)] = v
-	}
-	if err := sc.Err(); err != nil {
-		return Distro{}, err
-	}
-	d := Distro{ID: strings.ToLower(kv["ID"]), IDLike: strings.ToLower(kv["ID_LIKE"]),
-		VersionID: kv["VERSION_ID"], Name: kv["NAME"]}
-	d.Family = familyOf(d.ID, d.IDLike)
-	if d.Family == "" {
-		return d, fmt.Errorf("不支持或无法识别的发行版 ID=%q ID_LIKE=%q；请手工安装 ClamAV（见 README 6.9）", d.ID, d.IDLike)
-	}
-	return d, nil
-}
-
-func familyOf(id, idLike string) string {
-	has := func(s, tok string) bool {
-		for _, f := range strings.Fields(s) {
-			if f == tok {
-				return true
-			}
-		}
-		return false
-	}
-	switch id {
-	case "debian", "ubuntu", "raspbian", "linuxmint", "kali", "pop", "deepin", "devuan":
-		return "debian"
-	case "fedora":
-		return "fedora"
-	case "rhel", "centos", "rocky", "almalinux", "ol", "amzn":
-		return "rhel"
-	case "opensuse-leap", "opensuse-tumbleweed", "sles", "suse":
-		return "suse"
-	case "arch", "manjaro", "endeavouros":
-		return "arch"
-	case "alpine":
-		return "alpine"
-	}
-	switch {
-	case has(idLike, "debian") || has(idLike, "ubuntu"):
-		return "debian"
-	case has(idLike, "fedora") || has(idLike, "rhel"):
-		return "rhel"
-	case has(idLike, "suse"):
-		return "suse"
-	case has(idLike, "arch"):
-		return "arch"
-	}
-	return ""
-}
+func DetectDistro() (Distro, error) { return distro.Detect() }
 
 // PlanInstall 生成安装计划。
 func PlanInstall(d Distro) (InstallPlan, error) {
 	if d.Family == "" {
-		d.Family = familyOf(d.ID, d.IDLike)
+		d.Family = distro.FamilyOf(d.ID, d.IDLike)
 	}
 	p := InstallPlan{Distro: d, Family: d.Family}
 	if p.Family == "" {
@@ -198,7 +121,7 @@ func PlanInstallByID(id string) (InstallPlan, error) {
 	case "debian", "rhel", "fedora", "suse", "arch", "alpine":
 		return PlanInstall(Distro{ID: id, Family: id})
 	}
-	return PlanInstall(Distro{ID: id, Family: familyOf(id, "")})
+	return PlanInstall(Distro{ID: id, Family: distro.FamilyOf(id, "")})
 }
 
 // InstallOptions 控制安装执行。

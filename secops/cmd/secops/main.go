@@ -16,6 +16,7 @@ import (
 	"secops/internal/audit"
 	"secops/internal/av"
 	"secops/internal/config"
+	"secops/internal/distro"
 	"secops/internal/docker"
 	"secops/internal/f2b"
 	"secops/internal/fw"
@@ -95,6 +96,8 @@ func usage() {
 
   env                          探测本机环境（后端、组件、待确认变更）
   fw plan|apply|confirm|rollback|status
+  fw install [--dry-run] [--distro D]
+                                按发行版安装 nftables（已有则幂等跳过，需 root）
   net conflict --allow-file A --deny-file D [--json]
   intel sync [--name N] [--file F] | intel list
   geo build --csv C [--country CN] [--key cn] [--write] [--out F] | geo sample --out F
@@ -276,7 +279,7 @@ func cmdEnv(args []string) int {
 
 func cmdFW(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: secops fw plan|apply|confirm|rollback|status")
+		fmt.Fprintln(os.Stderr, "用法: secops fw plan|apply|confirm|rollback|status|install")
 		return 2
 	}
 	switch args[0] {
@@ -292,10 +295,43 @@ func cmdFW(args []string) int {
 		return fwStatus(args[1:])
 	case "reconcile":
 		return fwReconcile(args[1:])
+	case "install":
+		return fwInstall(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "未知 fw 子命令 %q\n", args[0])
 		return 2
 	}
+}
+
+// fwInstall 按发行版安装 nftables；已有 nft 时幂等短路，不加载任何规则。
+func fwInstall(args []string) int {
+	fs, _, _ := newFS("fw install")
+	dry := fs.Bool("dry-run", false, "只打印将执行的命令与发行版判断")
+	d := fs.String("distro", "", "覆盖发行版（debian|rhel|fedora|suse|arch|alpine 或 os-release ID）")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	var plan fw.InstallPlan
+	var err error
+	if *d != "" {
+		plan, err = fw.PlanInstallByID(*d)
+	} else {
+		var info distro.Info
+		info, err = distro.Detect()
+		if err == nil {
+			plan, err = fw.PlanInstall(info)
+		}
+	}
+	if err != nil {
+		return die(err)
+	}
+	res := fw.Install(plan, fw.InstallOptions{DryRun: *dry})
+	printJSON(res)
+	if res.Error != "" {
+		fmt.Fprintln(os.Stderr, res.Error)
+		return 1
+	}
+	return 0
 }
 
 func fwPlan(args []string) int {
@@ -1219,7 +1255,7 @@ func cmdGuardWatch(args []string) int {
 		return 1
 	}
 	if did {
-		b.lg.Append(audit.Entry{Actor: "auto-guard", Action: "fw.rollback", Target: "inet/secops", Result: "ok",
+		b.lg.Append(audit.Entry{Actor: "auto-guard", Action: "fw.rollback", Target: p.Table, Result: "ok",
 			Detail: map[string]any{"why": "confirm-timeout", "reason": reason}})
 		fmt.Println("已因确认超时自动回滚")
 		return 0
