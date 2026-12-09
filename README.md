@@ -1,4 +1,4 @@
-# secops-suite 交付包（2026-11-21）
+# secops-suite 交付包（2026-12-09）
 
 三件产物，对应"3 项同步推动"：
 
@@ -31,7 +31,12 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
   **容器暴露面探测**（`secops env` / `fw plan` / 管理台状态把 `0.0.0.0` 发布端口标红）、
   **重启自愈**（apply 落盘 `active.nft`，`secopsd` 启动 `Boot` 恢复 + 30s 巡检 + 超期 pending 回滚）、
   **管理入口识别**（`secops peers` 从 `/proc/net/tcp` 取真实 SSH 来源 IP，判云厂商并给控制台提示，不自动改策略）、
-  **本地恶意 IP 查看/导出**（管理台按来源/族/关键字筛 + 分页，CSV/TXT 全量导出；举报站确认放弃，不实现任何 UGC 功能）。
+  **本地恶意 IP 查看/导出**（管理台按来源/族/关键字筛 + 分页，CSV/TXT 全量导出；举报站确认放弃，不实现任何 UGC 功能）、
+  **病毒扫描闭环**（`av install` 按发行版安装 ClamAV；定时全盘默认周日 03:00；增量默认 10 分钟、mtime 游标与失败退避；
+  命中后 webhook/SMTP 即时告警）。
 - Spike：`00/04/07` 已实跑（04 十项断言全 PASS；07 隔离往返 PASS）；`01/02/03/08` 需 root+nft，
   `06` 需 clamav/yara，`09/10` 需 fail2ban，`11` 的内核/容器段需 root+docker —— 这些**未验证**，是本包最大的不确定点。
 - 未做真机验证的部分已在 `secops/README.md` §3.2 第 8 条逐项列明，不做任何"已支持"的含糊表述。
+- AV 真机（Ubuntu 24.04 / ClamAV 1.5.4）：`av install` 实装成功；EICAR 命中→隔离→webhook 告警、
+  以及 `RunDue` 增量调度路径均实跑通过（命中链路用真实 clamscan + 本机最小签名库，官方库因带宽
+  只下了 17 MB，未跑完整全盘，详见 `secops/README.md` 6.9.4）。

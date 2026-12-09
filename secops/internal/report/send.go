@@ -274,7 +274,7 @@ func buildMessage(from string, to []string, subject, body string) []byte {
 
 type webhookPayload struct {
 	Kind     string    `json:"kind"`
-	Window   Window    `json:"window"`
+	Window   *Window   `json:"window,omitempty"`
 	Subject  string    `json:"subject"`
 	Findings []string  `json:"findings,omitempty"`
 	Markdown string    `json:"markdown"`
@@ -292,7 +292,14 @@ func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		return fmt.Errorf("webhook 只允许 http(s): %q", url)
 	}
-	p := webhookPayload{Kind: string(d.Kind), Window: d.Window, Subject: SanitizeHeader(d.Subject),
+	// 报告有窗口；病毒告警这类即时消息没有窗口，直接省略 window 字段，
+	// 避免下游看到 0001-01-01 的空时间。
+	var win *Window
+	if d.Window.Key != "" || !d.Window.Start.IsZero() || !d.Window.End.IsZero() {
+		w := d.Window
+		win = &w
+	}
+	p := webhookPayload{Kind: string(d.Kind), Window: win, Subject: SanitizeHeader(d.Subject),
 		Markdown: d.Markdown, SentAt: time.Now()}
 	b, err := json.Marshal(p)
 	if err != nil {

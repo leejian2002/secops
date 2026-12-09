@@ -36,7 +36,7 @@ func Detect() (Engine, error) {
 	if p, err := exec.LookPath("clamscan"); err == nil {
 		return Engine{Bin: p, Kind: "clamscan"}, nil
 	}
-	return Engine{}, fmt.Errorf("未找到 clamdscan/clamscan；请先安装 ClamAV（secops av install 尚未实现，见 README）")
+	return Engine{}, fmt.Errorf("未找到 clamdscan/clamscan；请先安装 ClamAV（sudo secops av install，见 README 6.9）")
 }
 
 // Hit 是一条命中。

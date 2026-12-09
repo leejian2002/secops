@@ -1,0 +1,450 @@
+// scan.go 把"扫描 → 处置 → 记录/告警"做成可复用的一步，供 CLI 与 daemon 调度共用。
+//
+// 与 av.go 的分工：
+//   - av.go     单路径扫描、命中判定、隔离区；
+//   - scan.go   批量扫描（全盘递归 / 增量文件列表）、处置、审计与报告结构。
+package av
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"secops/internal/audit"
+)
+
+// maxIncrementalFiles 限制一次增量扫描的候选文件数，防止异常目录把内存打满。
+const maxIncrementalFiles = 200000
+
+// maxFileListFiles 限制全盘扫描写入 clamdscan --file-list 的文件数（流式写，内存恒定）。
+const maxFileListFiles = 2000000
+
+// errWalkLimit 是遍历达到上限时的哨兵错误。
+var errWalkLimit = fmt.Errorf("candidate limit reached")
+
+// maxWalkWarnings 限制遍历告警条数：权限不足的目录可能成百上千，报告里只留前 100 条。
+const maxWalkWarnings = 100
+
+// ScanRequest 描述一次扫描。
+type ScanRequest struct {
+	// Mode 只用于报告：full|incremental|path
+	Mode string
+	// Roots 扫描根目录（full/path 传目录，incremental 传目录用于遍历）
+	Roots []string
+	// Since 仅 incremental 使用：只扫 mtime >= Since 的文件
+	Since time.Time
+	// ExcludeDirs 跳过的目录（绝对路径）
+	ExcludeDirs []string
+	// MaxFileSizeMB 0 表示不限
+	MaxFileSizeMB int
+	// Action 处置动作 quarantine|delete|alert
+	Action string
+	// DryRun 只给出"会怎么做"，不搬文件、不删文件、不写审计
+	DryRun bool
+}
+
+// Handled 是一条命中的处置结果。
+type Handled struct {
+	Path      string `json:"path"`
+	Signature string `json:"signature"`
+	Action    string `json:"action"`
+	ID        string `json:"id,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// Disposition 是本次扫描所有命中的处置汇总。
+type Disposition struct {
+	Handled  []Handled `json:"handled,omitempty"`
+	Findings []Finding `json:"findings,omitempty"`
+	Deleted  []string  `json:"deleted,omitempty"`
+	Errors   []string  `json:"errors,omitempty"`
+}
+
+// ScanReport 是一次扫描的完整结果。
+type ScanReport struct {
+	Mode           string      `json:"mode"`
+	Roots          []string    `json:"roots"`
+	Since          *time.Time  `json:"since,omitempty"`
+	CandidateFiles int         `json:"candidate_files,omitempty"`
+	Truncated      bool        `json:"truncated,omitempty"`
+	Engine         string      `json:"engine,omitempty"`
+	Hits           []Hit       `json:"hits"`
+	Disposition    Disposition `json:"disposition"`
+	ScanError      string      `json:"scan_error,omitempty"`
+	Errors         []string    `json:"errors,omitempty"`
+	StartedAt      time.Time   `json:"started_at"`
+	FinishedAt     time.Time   `json:"finished_at"`
+	DurationMS     int64       `json:"duration_ms"`
+}
+
+// scanArgs 构造 clamscan 的参数。
+//
+// clamdscan 不支持 --recursive/--exclude-dir/--max-filesize（这些由 clamd.conf 控制），
+// 因此 clamdscan 路径统一用"遍历出文件清单 → --file-list"来应用排除规则与大小上限。
+func scanArgs(e Engine, recursive bool, excludes []string, maxMB int) []string {
+	if e.Kind == "clamdscan" {
+		return []string{"--fdpass", "--multiscan", "--no-summary"}
+	}
+	args := []string{"--no-summary"}
+	if recursive {
+		args = append(args, "--recursive")
+	}
+	if maxMB > 0 {
+		args = append(args, fmt.Sprintf("--max-filesize=%dM", maxMB))
+	}
+	for _, dir := range excludes {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		// ClamAV 的 --exclude-dir 接受正则；锚定到目录边界，避免 /proc 误伤 /foo/proc。
+		re := "^" + regexp.QuoteMeta(filepath.Clean(dir)) + `(/|$)`
+		args = append(args, "--exclude-dir="+re)
+	}
+	return args
+}
+
+func runEngine(e Engine, args []string) ([]Hit, error) {
+	cmd := exec.Command(e.Bin, args...)
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	hits := parseHits(text, e.Kind)
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			if code := ee.ExitCode(); code == 0 || code == 1 {
+				return hits, nil
+			}
+		}
+		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, strings.TrimSpace(text))
+	}
+	return hits, nil
+}
+
+// scanWithList 把文件清单写到临时文件，交给 clamdscan --file-list。
+func scanWithList(e Engine, files []string) ([]Hit, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	tmp, err := os.CreateTemp("", "secops-av-list-*.txt")
+	if err != nil {
+		return nil, err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	for _, f := range files {
+		if _, err := fmt.Fprintln(tmp, f); err != nil {
+			tmp.Close()
+			return nil, err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	return runEngine(e, []string{"--fdpass", "--multiscan", "--no-summary", "--file-list=" + name})
+}
+
+// ScanRoots 对每个根目录递归扫描；单个根失败不影响其它根。
+// warnings 是可跳过的遍历/截断提示，error 才是扫描器调用失败。
+func ScanRoots(e Engine, roots, excludes []string, maxMB int) ([]Hit, []string, error) {
+	if e.Kind == "clamdscan" {
+		return scanRootsViaList(e, roots, excludes, maxMB)
+	}
+	var hits []Hit
+	var warns []string
+	var scanErrs []string
+	args := scanArgs(e, true, excludes, maxMB)
+	for _, root := range roots {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		h, err := runEngine(e, append(append([]string{}, args...), root))
+		hits = append(hits, h...)
+		if err != nil {
+			scanErrs = append(scanErrs, err.Error())
+		}
+	}
+	if len(scanErrs) > 0 {
+		return hits, warns, fmt.Errorf("%s", strings.Join(scanErrs, "; "))
+	}
+	return hits, warns, nil
+}
+
+// scanRootsViaList 为 clamdscan 走"流式文件清单"，确保 exclude_dirs / max_file_size 生效。
+func scanRootsViaList(e Engine, roots, excludes []string, maxMB int) ([]Hit, []string, error) {
+	tmp, err := os.CreateTemp("", "secops-av-roots-*.txt")
+	if err != nil {
+		return nil, nil, err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	count, truncated, warns := writeFileList(roots, excludes, time.Time{}, maxMB, tmp)
+	if err := tmp.Close(); err != nil {
+		warns = append(warns, err.Error())
+	}
+	if truncated {
+		warns = append(warns, "候选文件超过上限（200 万），清单已截断")
+	}
+	if count == 0 {
+		return nil, warns, nil
+	}
+	hits, rerr := runEngine(e, []string{"--fdpass", "--multiscan", "--no-summary", "--file-list=" + name})
+	return hits, warns, rerr
+}
+
+// ScanFiles 扫描显式文件列表（增量扫描用）。
+func ScanFiles(e Engine, files []string, maxMB int) ([]Hit, []string, error) {
+	if e.Kind == "clamdscan" {
+		h, err := scanWithList(e, files)
+		return h, nil, err
+	}
+	var hits []Hit
+	var scanErrs []string
+	const batch = 200
+	args := scanArgs(e, false, nil, maxMB)
+	for i := 0; i < len(files); i += batch {
+		end := i + batch
+		if end > len(files) {
+			end = len(files)
+		}
+		h, err := runEngine(e, append(append([]string{}, args...), files[i:end]...))
+		hits = append(hits, h...)
+		if err != nil {
+			scanErrs = append(scanErrs, err.Error())
+		}
+	}
+	if len(scanErrs) > 0 {
+		return hits, nil, fmt.Errorf("%s", strings.Join(scanErrs, "; "))
+	}
+	return hits, nil, nil
+}
+
+// CollectFiles 遍历目录，收集 mtime >= since 且不超过大小上限的普通文件。
+//
+// 只读遍历，不跟随符号链接；权限不足的目录跳过并记录，不中断整轮扫描。
+func CollectFiles(roots, excludeDirs []string, since time.Time, maxSizeMB int) (files []string, truncated bool, errs []string) {
+	truncated, errs = walkFiles(roots, excludeDirs, since, int64(maxSizeMB)*1024*1024, func(p string) error {
+		files = append(files, p)
+		if len(files) >= maxIncrementalFiles {
+			return errWalkLimit
+		}
+		return nil
+	})
+	return files, truncated, errs
+}
+
+// writeFileList 把候选文件逐行写入 w（全盘扫描给 clamdscan --file-list 用）。
+func writeFileList(roots, excludeDirs []string, since time.Time, maxSizeMB int, w io.Writer) (count int, truncated bool, errs []string) {
+	truncated, errs = walkFiles(roots, excludeDirs, since, int64(maxSizeMB)*1024*1024, func(p string) error {
+		if _, err := fmt.Fprintln(w, p); err != nil {
+			return err
+		}
+		count++
+		if count >= maxFileListFiles {
+			return errWalkLimit
+		}
+		return nil
+	})
+	return count, truncated, errs
+}
+
+// walkFiles 是 CollectFiles / writeFileList 共用的遍历器。
+func walkFiles(roots, excludeDirs []string, since time.Time, maxBytes int64, emit func(string) error) (truncated bool, errs []string) {
+	var excludes []string
+	for _, d := range excludeDirs {
+		if d = strings.TrimSpace(d); d != "" {
+			excludes = append(excludes, filepath.Clean(d))
+		}
+	}
+	for _, root := range roots {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				if len(errs) < maxWalkWarnings {
+					errs = append(errs, fmt.Sprintf("%s: %v", path, err))
+				}
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if isExcludedDir(path, excludes) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			if !since.IsZero() && info.ModTime().Before(since) {
+				return nil
+			}
+			if maxBytes > 0 && info.Size() > maxBytes {
+				return nil
+			}
+			return emit(path)
+		})
+		if err == errWalkLimit {
+			truncated = true
+			break
+		}
+		if err != nil {
+			if len(errs) < maxWalkWarnings {
+				errs = append(errs, fmt.Sprintf("%s: %v", root, err))
+			}
+		}
+	}
+	return truncated, errs
+}
+
+func isExcludedDir(path string, excludes []string) bool {
+	p := filepath.Clean(path)
+	for _, ex := range excludes {
+		if p == ex || strings.HasPrefix(p, ex+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleHits 执行处置并写审计。DryRun 时只计算动作，不产生副作用。
+func HandleHits(hits []Hit, action string, dry bool, q Quarantine, lg *audit.Log, actor string) Disposition {
+	var disp Disposition
+	for _, h := range hits {
+		act, note := Decide(action, h.Path)
+		rec := Handled{Path: h.Path, Signature: h.Signature, Action: act, Note: note}
+		if dry {
+			disp.Handled = append(disp.Handled, rec)
+			continue
+		}
+		auditResult := "ok"
+		var auditErr string
+		switch act {
+		case "alert":
+			// 只记录，不处置
+		case "quarantine":
+			f, err := q.Add(h, "quarantine", note)
+			if err != nil {
+				rec.Error = err.Error()
+				auditResult, auditErr = "error", err.Error()
+				disp.Errors = append(disp.Errors, fmt.Sprintf("隔离失败 %s: %v", h.Path, err))
+			} else {
+				rec.ID = f.ID
+				disp.Findings = append(disp.Findings, f)
+			}
+		case "delete":
+			if err := os.Remove(h.Path); err != nil {
+				rec.Error = err.Error()
+				auditResult, auditErr = "error", err.Error()
+				disp.Errors = append(disp.Errors, fmt.Sprintf("删除失败 %s: %v", h.Path, err))
+			} else {
+				disp.Deleted = append(disp.Deleted, h.Path)
+			}
+		}
+		disp.Handled = append(disp.Handled, rec)
+		if lg != nil {
+			detail := map[string]any{"signature": h.Signature, "action": act, "engine": h.Engine}
+			if rec.ID != "" {
+				detail["id"] = rec.ID
+			}
+			if auditErr != "" {
+				detail["error"] = auditErr
+			}
+			lg.Append(audit.Entry{Actor: actor, Action: "av.detect", Target: h.Path,
+				Result: auditResult, Detail: detail})
+		}
+	}
+	return disp
+}
+
+// Execute 执行一次扫描并处置。即使部分根失败，已命中的文件也照常处置。
+func Execute(eng Engine, req ScanRequest, q Quarantine, lg *audit.Log, actor string) (ScanReport, error) {
+	rep := ScanReport{Mode: req.Mode, Roots: req.Roots, Engine: eng.Kind, StartedAt: time.Now()}
+	if !req.Since.IsZero() {
+		s := req.Since
+		rep.Since = &s
+	}
+
+	var hits []Hit
+	var warns []string
+	var scanErr error
+	if req.Mode == "incremental" {
+		files, truncated, cerrs := CollectFiles(req.Roots, req.ExcludeDirs, req.Since, req.MaxFileSizeMB)
+		rep.CandidateFiles = len(files)
+		rep.Truncated = truncated
+		warns = append(warns, cerrs...)
+		if len(files) > 0 {
+			h, swarns, serr := ScanFiles(eng, files, req.MaxFileSizeMB)
+			hits = h
+			warns = append(warns, swarns...)
+			scanErr = serr
+		}
+	} else {
+		h, swarns, serr := ScanRoots(eng, req.Roots, req.ExcludeDirs, req.MaxFileSizeMB)
+		hits = h
+		warns = swarns
+		scanErr = serr
+	}
+
+	rep.Hits = hits
+	rep.Disposition = HandleHits(hits, req.Action, req.DryRun, q, lg, actor)
+	rep.Errors = warns
+	if scanErr != nil {
+		rep.ScanError = scanErr.Error()
+		rep.Errors = append(rep.Errors, scanErr.Error())
+	}
+	rep.FinishedAt = time.Now()
+	rep.DurationMS = rep.FinishedAt.Sub(rep.StartedAt).Milliseconds()
+	return rep, scanErr
+}
+
+// LogScan 写一条扫描汇总审计（单条命中另由 HandleHits 写 av.detect）。
+func LogScan(lg *audit.Log, actor string, rep ScanReport) {
+	if lg == nil {
+		return
+	}
+	result := "ok"
+	if rep.ScanError != "" {
+		result = "error"
+	}
+	detail := map[string]any{
+		"mode":        rep.Mode,
+		"roots":       rep.Roots,
+		"hits":        len(rep.Hits),
+		"quarantined": len(rep.Disposition.Findings),
+		"deleted":     len(rep.Disposition.Deleted),
+		"duration_ms": rep.DurationMS,
+		"engine":      rep.Engine,
+	}
+	if rep.CandidateFiles > 0 {
+		detail["candidate_files"] = rep.CandidateFiles
+	}
+	if rep.Truncated {
+		detail["truncated"] = true
+	}
+	if rep.Since != nil {
+		detail["since"] = rep.Since.Format(time.RFC3339)
+	}
+	if len(rep.Errors) > 0 {
+		shown := rep.Errors
+		if len(shown) > 5 {
+			shown = shown[:5]
+		}
+		detail["errors"] = shown
+	}
+	lg.Append(audit.Entry{Actor: actor, Action: "av.scan", Target: rep.Mode, Result: result, Detail: detail})
+}

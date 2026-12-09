@@ -98,6 +98,8 @@ systemctl status secopsd secops-web
 | 变更事务：快照 → `nft -f` 原子应用 → `pending.json` → 60s 确认 / 自动回滚 / 重启补检 | `internal/fw` `internal/rollback` `internal/policy` | 单测覆盖过期回滚与幂等 |
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
+| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪 | `internal/av/install.go` `cmd/secops/main.go` | 单测覆盖发行版识别与安装计划；2026-12-09 在 Ubuntu 24.04 真机实装通过（见 6.9） |
+| 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
 | fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex） |
@@ -113,23 +115,19 @@ systemctl status secopsd secops-web
 
 ### 3.2 未实现（明确缺口，按优先级）
 
-1. ~~**ipallow 的端口级作用域（FR-14）**~~：已补齐（见 3.1 与 6.3）。剩余边界：端口白名单只作用于**宿主 input**，
+1. **端口白名单的作用域边界**（FR-14 已补齐，见 6.3）：端口白名单只作用于**宿主 input**，
    容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
-2. **ClamAV 自动安装/版本追平**：`av install` 未实现（需要按发行版判断包管理器与 LTS 源），
-   当前只调用已安装的 `clamdscan`/`clamscan`。
-3. **定时全盘扫描 / 10 分钟增量目录扫描 / 病毒事件即时告警**：只有 `secops av scan` 单次执行 + 隔离；
-   调度器（timer + 增量 mtime/cTime 游标）与"发现病毒立刻报警"尚未接线。
-   （运行日报/周报/月报的定时与投递已实现，见 6.7；那是巡检报告，不是病毒事件告警，两者不要混。）
-4. **AI 规则工厂**：只有 fail2ban 模板与"干跑必须命中"的硬闸门，日志聚类 + LLM 生成 filter +
+2. **AI 规则工厂**：只有 fail2ban 模板与"干跑必须命中"的硬闸门，日志聚类 + LLM 生成 filter +
    人工审核 + 影子期尚未实现。
-5. **防火墙缺则安装**：`fw install` 未实现（只做探测与提示）。
-6. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
-7. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
+3. **防火墙缺则安装**：`fw install` 未实现（只做探测与提示）。
+4. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
+5. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
-8. **端到端启动验证缺口**：本轮开发环境没有 `nft`/`ipset`/`clamd`/`fail2ban`，且以非 root 演练，
-   因此 `fw apply`（真实写内核）、`secopsd`/`secops web` 的常驻启动、SMTP 成功发信**都未做真机验证**
-   （报告模块已在非 root 临时根下跑通 daemon 调度、归档、webhook 投递与"拒绝明文 SMTP"三条路径）；
-   这部分由 `../spike/` 脚本在具备条件的主机上首跑确认。
+6. **端到端启动验证缺口**：`fw apply`（真实写内核）、`secopsd`/`secops web` 的常驻启动、SMTP 成功发信
+   仍未做真机验证。病毒扫描这一轮已在 Ubuntu 24.04 真机完成安装、EICAR 命中/隔离、webhook 告警
+   （命中链路用真实 `clamscan` + 本机最小签名库，原因见 6.9.4），但**定时全盘/增量的长周期常驻行为**
+   只做了单测与单次 `RunDue` 验证，没有连续跑满一周；RHEL/SUSE/Arch/Alpine 的安装计划只有单测，
+   没在对应发行版实装。这部分由 `../spike/` 脚本在具备条件的主机上首跑确认。
 
 ---
 
@@ -168,6 +166,11 @@ secops/
 | `guard.reconcile_seconds` | 巡检间隔：表被清掉/重启丢规则时自动恢复 | 30（0 关闭，最大 600） |
 | `guard.rescue_ips` | 应急白名单，清洗情报时永不封自己 | `[]`，建议填运维出口 IP |
 | `av.action` | 命中处置：`quarantine`/`delete`/`alert` | `quarantine`（系统路径下 delete 会降级） |
+| `av.full_scan_enabled` / `av.full_scan_at` | 定时全盘扫描开关与时间（`03:30` 每天 / `SUN 03:00` 每周） | 开启，`SUN 03:00` |
+| `av.full_scan_roots` | 全盘扫描根（留空回退 `av.scan_roots`） | `["/"]`，`/proc` `/sys` 等在 `exclude_dirs` 中排除 |
+| `av.incremental_enabled` / `av.incremental_minutes` | 增量扫描开关与间隔（只扫 mtime 游标之后的文件） | 开启，10 分钟 |
+| `av.incremental_roots` | 增量扫描目录（建议只写常写目录；留空回退全盘根） | `/home /root /tmp /var/www /opt /srv /usr/local` |
+| `av.alert_channels` | 命中后的即时告警通道 `mail`/`webhook`；留空自动选已配置的通道 | `["webhook","mail"]`，传输未配时自动跳过 |
 | `intel.min_prefix_bits` | 拒绝比该长度更短的网段（防 `/0` 全网封禁） | 8 |
 | `intel.feeds[].license` | 该源的许可备注，写进审计与导出 | 样例里两条默认 **disabled**，需自备 Auth-Key 并接受 ToS |
 | `geo.mode` | `deny-only`（封这些国家）/ `allow-only`（只允许这些国家） | `deny-only` |
@@ -180,9 +183,9 @@ secops/
 
 | FR | 需求 | 本骨架状态 |
 |----|------|-----------|
-| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ❌ 未实现（有 1.4 LTS 口径与 3GiB 内存结论） |
-| FR-03/04 | 全盘周扫、目录 10 分钟增量扫 | ❌ 未实现（只有单次 `av scan`） |
-| FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级），告警未接 |
+| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ⚠️ `av install` 已实现（debian/rhel/fedora/suse/arch/alpine）；Ubuntu 24.04 真机实装 1.5.4 通过；其他发行版仅单测，版本追平未做 |
+| FR-03/04 | 全盘周扫、目录 10 分钟增量扫 | ✅ 定时全盘（默认周日 03:00）+ 增量 mtime 游标（默认 10 分钟），daemon 内调度；单次触发真机验证，长周期未观察（见 6.9） |
+| FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级）；命中即时告警已接 webhook/SMTP；真实 SMTP 成功路径仍未验证 |
 | FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
 | FR-13/14 | 国家省市黑白名单、冲突检查、端口级 allow | ✅ 冲突双向检查（含端口白名单被黑名单覆盖）；✅ per-port 集合 + 守卫链 |
 | FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板（含 3 条自建漏扫/蜜罐/坏爬虫）+ 干跑闸门已做；AI 生成未做 |
@@ -612,6 +615,81 @@ POST /api/v1/geo/download      下载 + 解包 + 转 CSV + 按国家生成集合
 - 数据来源：只读 `state.json` 里各情报源的 `entries`（经清洗、聚合后落盘），不读原始响应、不改任何状态；没同步过的源不会出现在列表里。
 - 已验证：`TestIntelEntriesFilterAndPaging`（来源/族筛选、分页、total=v4+v6）与 `TestIntelExportCSVAndTXT`（CSV 列含许可与更新时间、TXT 行数、非法 format 400）。未做浏览器点击回归，与 3.2 第 8 条同一限制。
 
+## 6.9 病毒扫描：安装、定时全盘、10 分钟增量与即时告警
+
+### 6.9.1 安装（`av install`）
+
+```bash
+secops av install --dry-run              # 只打印将执行的命令与发行版判断
+sudo secops av install                   # 装包 + 启用 freshclam/clamd + 等病毒库
+sudo secops av install --no-service      # 只装包（容器/无 systemd 环境）
+sudo secops av install --distro ubuntu   # 覆盖发行版（debian|rhel|fedora|suse|arch|alpine）
+```
+
+- 识别 `/etc/os-release` 的 `ID` / `ID_LIKE`，映射到 debian / rhel / fedora / suse / arch / alpine 六类；
+  识别不了直接报错并给出"请手工安装 ClamAV"的提示，不做猜测。
+- 只使用发行版包管理器与官方服务，不改 ClamAV 配置、不写第三方源。
+- 安装后轮询病毒库（默认 180 秒）；库未就绪会**跳过启动 clamd**，避免留下一个每 3 秒重启的失败单元。
+  首次下载数百 MB，网络慢时先让 `clamav-freshclam` 跑完，再 `systemctl restart clamav-daemon`。
+- 必须 root；非 root 运行会明确提示 `sudo secops av install`。
+
+### 6.9.2 定时全盘与增量
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| 全盘 | `SUN 03:00` | `av.full_scan_at` 支持 `HH:MM`（每天）或 `DOW HH:MM`（每周，MON..SUN 或 1..7） |
+| 增量 | 每 10 分钟 | 只扫 mtime ≥ 上次游标（再回退 2 分钟重叠）的普通文件；候选上限 20 万，超出截断并审计 |
+| 游标 | `<root>/av-scan-state.json` | daemon 重启后继续；全盘失败 30 分钟内不重试，增量失败等下一个 10 分钟 |
+| 排除 | `av.exclude_dirs` + 隔离区 | `/proc` `/sys` `/dev` `/run` `/snap` `/var/lib/clamav` `/var/lib/docker/overlay2` `/var/lib/secops` |
+
+daemon 启动时会同时起 `reconcile`、`suggest`、`report`、`av` 四个调度 goroutine；扫描是同步执行，
+同一时刻不会并发跑两轮。`secops env` 的 `av_scan` 字段能看到上次全盘/增量时间、命中数与上次错误。
+
+**systemd 权限**：`deploy/systemd/secopsd.service` 为隔离/删除把扫描根目录加进了 `ReadWritePaths`
+（`/home /root /tmp /var /opt /srv /usr/local /etc /usr /bin /sbin /lib /lib64 /boot`），
+并把 `ProtectHome`/`PrivateTmp` 调整为可扫描宿主持久目录；如果你只想检测（`av.action=alert`）不想处置，
+把这些写路径收回 `/var/lib/secops` 即可。升级 unit 时请用新文件覆盖并 `systemctl daemon-reload`。
+
+### 6.9.3 即时告警
+
+命中后立即按 `av.alert_channels`（留空则自动选已配置的通道）投递：
+
+- `webhook`：复用报告模块的 POST JSON（`kind=alert`、`subject`、`markdown`），10 秒超时、不跟随跳转；
+- `mail`：复用报告模块的强制 STARTTLS 实现；25 端口明文仍受 `report.allow_plain_smtp` 限制；
+- 告警失败只写审计 `av.alert result=error`，不影响隔离/删除本身；`av scan --no-alert` 可临时关闭。
+
+审计口径：每条命中一条 `av.detect`，每轮扫描一条 `av.scan`（含 hits/quarantined/deleted/duration），
+每次告警一条 `av.alert`。
+
+### 6.9.4 真机验证（Ubuntu 24.04，2026-12-09）
+
+已验证：
+
+```
+secops av install --dry-run     → 识别 ubuntu/debian，5 步计划正确
+sudo secops av install          → apt 安装 clamav / clamav-daemon / clamdscan 1.5.4 成功；
+                                   engine=clamdscan、version="ClamAV 1.5.4"
+secops env                     → tools 中出现 clamdscan/clamscan/freshclam
+EICAR 命中 → 隔离 → webhook     → [quarantine] /tmp/avtest/eicar.com → <id>（签名 Eicar-Test-Signature）；
+                                   hook 收到 kind=alert 的 JSON（subject/主机/文件/处置齐全）；
+                                   av list 能查到隔离记录
+RunDue(incremental)            → candidate_files=1、命中 1、已隔离 1、webhook 告警成功，
+                                   并写入 av-scan-state.json（last_incremental/last_hits）
+```
+
+验证方式说明（避免把"验证过"说大）：dev-122 出口带宽约 65 KB/s，官方病毒库在验收时间内只下载了
+约 17 MB，未等完整库。因此命中链路用**本机自建的最小 EICAR 签名库 + 真实 `clamscan`** 验证：
+在临时 PATH 里放一个 `clamdscan` shim（过滤掉 clamd 专用参数后转调 `clamscan --database=<最小库>`），
+secops 本体走的仍是真实的 `Internal/av` 扫描、处置、告警代码路径。安装、服务、扫描器版本是真实 apt/ClamAV。
+
+未验证 / 已知限制（必须写进验收报告）：
+
+- **官方病毒库完整下载后的全盘扫描耗时与资源占用**：网络太慢，没有等完整库跑整盘；
+- **RHEL/Fedora/SUSE/Arch/Alpine 的实装**：只有安装计划单测，没有对应发行版机器；
+- `secopsd` 常驻后的**跨周定时行为**：触发/退避/游标逻辑有单测，`RunDue` 的增量路径已实跑，
+  但没有让 daemon 连续运行一周观察；全盘定时同理；
+- 真实 SMTP 告警成功路径（与 6.7.8 同一条未验证项）。
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -620,7 +698,9 @@ make arm64                                  # GOOS=linux GOARCH=arm64 交叉编�
 go test ./internal/netutil -run TestRange -v # 区间转前缀（GeoIP 正确性）
 go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 / 端口白名单 / docker 段
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
-go test ./internal/av -v                     # 隔离-还原往返、系统路径保护
+go test ./internal/av -v                     # 隔离-还原往返、系统路径保护、安装计划、增量游标、告警通道
+go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
+go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/Next
 go test ./internal/audit -v                  # 哈希链篡改检测
 go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/CSV/TXT 导出
 ```
@@ -634,7 +714,7 @@ go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/C
 
 | 版本 | 内容 |
 |------|------|
-| v0.2 | 定时/增量扫描 + 病毒事件即时告警、`fw install`、容器端口 → `deny_ports` 自动生成（当前需手写） |
+| v0.2 | `fw install`、容器端口 → `deny_ports` 自动生成（当前需手写）、RHEL/SUSE/Arch/Alpine 安装实机验证 |
 | v0.3 | 日志聚类 + LLM 规则工厂（人审 + 影子期）、SQLite 状态、真实 nft 集成测试（netns）、k8s/CNI 网桥自动发现 |
 | v0.4 | 多机集中管理（拉模式主动上报，避免开放入站端口）、等保 2.0 三级条款映射报表 |
 

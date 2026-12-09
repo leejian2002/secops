@@ -15,9 +15,11 @@ Type=simple
 ExecStart=/usr/local/bin/secops daemon --config /etc/secops/config.json
 Restart=always
 RestartSec=3
-# 需要 CAP_NET_ADMIN（写 nft 表）、CAP_NET_RAW（探测）；不要给更多
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_CHOWN
+# 需要 CAP_NET_ADMIN（写 nft 表）、CAP_NET_RAW（探测）；
+# CAP_DAC_READ_SEARCH/CAP_DAC_OVERRIDE/CAP_FOWNER/CAP_CHOWN 用于病毒扫描：
+# 读取任意用户文件、把文件移入隔离区并改 0000、还原时恢复属主/权限。
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN
 User=root
 RuntimeDirectory=secops
 # 0755：secops-web 需要"穿得进 /run/secops"才能连 api.sock；socket 本身 0660 仍只给 root+secops 用
@@ -29,9 +31,14 @@ StateDirectoryMode=0750
 NoNewPrivileges=false
 ProtectSystem=strict
 # /etc/fail2ban 加 "-" 前缀：没装 fail2ban 的主机不会因此启动失败（226/NAMESPACE）
-ReadWritePaths=/var/lib/secops /run/secops /etc/secops -/etc/fail2ban
-ProtectHome=read-only
-PrivateTmp=true
+# 扫描根目录需要可写：否则命中文件无法移入隔离区/删除（只读时只能告警）。
+# 按实际 av.full_scan_roots / av.incremental_roots 调整；不存在的路径加 "-" 前缀。
+# 若只做检测（av.action=alert）不处置，可把这些写路径收回到 /var/lib/secops。
+ReadWritePaths=/var/lib/secops /run/secops /etc/secops -/etc/fail2ban -/home -/root -/tmp -/var -/opt -/srv -/usr/local -/etc -/usr -/bin -/sbin -/lib -/lib64 -/boot
+# ProtectHome=read-only 会让 /home /root 只读，病毒处置必然失败；如不需要家庭目录扫描可改回 read-only。
+ProtectHome=false
+# PrivateTmp=true 时进程看到的是私有 /tmp，扫不到宿主机 /tmp 的落地样本。
+PrivateTmp=false
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

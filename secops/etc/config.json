@@ -37,11 +37,32 @@
       "/run",
       "/snap",
       "/var/lib/clamav",
-      "/var/lib/docker/overlay2"
+      "/var/lib/docker/overlay2",
+      "/var/lib/secops"
     ],
     "scan_concurrency": 4,
     "max_file_size_mb": 100,
-    "action": "quarantine"
+    "action": "quarantine",
+    "full_scan_enabled": true,
+    "full_scan_at": "SUN 03:00",
+    "full_scan_roots": [
+      "/"
+    ],
+    "incremental_enabled": true,
+    "incremental_minutes": 10,
+    "incremental_roots": [
+      "/home",
+      "/root",
+      "/tmp",
+      "/var/www",
+      "/opt",
+      "/srv",
+      "/usr/local"
+    ],
+    "alert_channels": [
+      "webhook",
+      "mail"
+    ]
   },
   "intel": {
     "interval_minutes": 15,

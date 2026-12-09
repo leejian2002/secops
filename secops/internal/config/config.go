@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"secops/internal/scansched"
 )
 
 // headerNameRE 是 RFC 7230 的 token 子集：够用且能挡住换行注入。
@@ -89,6 +91,22 @@ type Config struct {
 		ScanConcurrency int      `json:"scan_concurrency"`
 		MaxFileSizeMB   int      `json:"max_file_size_mb"`
 		Action          string   `json:"action"` // quarantine|delete|alert（默认 quarantine）
+
+		// 定时全盘扫描：At 支持 "HH:MM"（每天）或 "SUN 03:00"（每周）。
+		// Roots 留空则回退 scan_roots；全盘扫描默认每周日 03:00。
+		FullScanEnabled bool     `json:"full_scan_enabled"`
+		FullScanAt      string   `json:"full_scan_at"`
+		FullScanRoots   []string `json:"full_scan_roots,omitempty"`
+
+		// 增量扫描：只扫 mtime 在上次游标之后的文件，默认每 10 分钟一次。
+		// Roots 留空则回退 full_scan_roots / scan_roots；建议只写常被写入的目录。
+		IncrementalEnabled bool     `json:"incremental_enabled"`
+		IncrementalMinutes int      `json:"incremental_minutes"`
+		IncrementalRoots   []string `json:"incremental_roots,omitempty"`
+
+		// AlertChannels 命中后的即时告警通道（mail|webhook）。
+		// 留空 = 按 notify 里已配置的通道自动选择（配了 webhook 就发 webhook，配了 SMTP 就发邮件）。
+		AlertChannels []string `json:"alert_channels,omitempty"`
 	} `json:"av"`
 
 	Intel struct {
@@ -159,10 +177,17 @@ func Default() *Config {
 	c.AV.ClamdSocket = "/var/run/clamav/clamd.ctl"
 	c.AV.QuarantineDir = "/var/lib/secops/quarantine"
 	c.AV.ScanRoots = []string{"/"}
-	c.AV.ExcludeDirs = []string{"/proc", "/sys", "/dev", "/run", "/snap", "/var/lib/clamav", "/var/lib/docker/overlay2"}
+	c.AV.ExcludeDirs = []string{"/proc", "/sys", "/dev", "/run", "/snap", "/var/lib/clamav", "/var/lib/docker/overlay2", "/var/lib/secops"}
 	c.AV.ScanConcurrency = 4
 	c.AV.MaxFileSizeMB = 100
 	c.AV.Action = "quarantine"
+	c.AV.FullScanEnabled = true
+	c.AV.FullScanAt = "SUN 03:00"
+	c.AV.IncrementalEnabled = true
+	c.AV.IncrementalMinutes = 10
+	// 增量只扫常写目录：全盘每 10 分钟跑一次会拖垮磁盘；首次全盘由 full_scan 覆盖。
+	c.AV.IncrementalRoots = []string{"/home", "/root", "/tmp", "/var/www", "/opt", "/srv", "/usr/local"}
+	c.AV.AlertChannels = []string{"webhook", "mail"}
 	c.Intel.IntervalMinutes = 15
 	c.Intel.MinPrefixBits = 8
 	c.Geo.Mode = "deny-only"
@@ -215,6 +240,21 @@ func (c *Config) Validate() error {
 		// 允许，但执行层强制叠加保护：系统目录永不删除（见 av.Decide）
 	default:
 		return fmt.Errorf("av.action 必须是 quarantine|delete|alert: %q", c.AV.Action)
+	}
+	if c.AV.FullScanEnabled {
+		if _, err := scansched.Parse(c.AV.FullScanAt); err != nil {
+			return fmt.Errorf("av.full_scan_at 无效: %w", err)
+		}
+	}
+	if c.AV.IncrementalEnabled && (c.AV.IncrementalMinutes < 1 || c.AV.IncrementalMinutes > 1440) {
+		return fmt.Errorf("av.incremental_minutes 必须在 1..1440")
+	}
+	for _, ch := range c.AV.AlertChannels {
+		switch ch {
+		case "mail", "webhook":
+		default:
+			return fmt.Errorf("av.alert_channels 只支持 mail|webhook: %q", ch)
+		}
 	}
 	if c.Guard.ConfirmSeconds < 10 {
 		return fmt.Errorf("guard.confirm_seconds 不能小于 10（太小会导致正常变更被误回滚）")

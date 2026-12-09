@@ -98,11 +98,15 @@ func usage() {
   net conflict --allow-file A --deny-file D [--json]
   intel sync [--name N] [--file F] | intel list
   geo build --csv C [--country CN] [--key cn] [--write] [--out F] | geo sample --out F
-  av scan --path P [--dry-run] | av list | av restore ID [--force] | av purge ID
+  av install [--dry-run] [--distro D] [--no-service]
+                                按发行版安装 ClamAV 并启用 clamd/freshclam（需 root）
+  av scan --path P [--dry-run] [--no-alert] [--action A] [--simulate SIG]
+                                单次扫描并处置；命中后按配置即时告警
+  av list | av restore ID [--force] | av purge ID --yes
   f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F
   audit verify | audit tail [-n N]
   guard-watch [--token T]       到点未确认则回滚（供 systemd-run 调用）
-  daemon                        启动本地管理 API（unix socket，不监听网络）
+  daemon                        启动本地管理 API（unix socket，不监听网络）+ 自愈/巡检/报告/病毒扫描调度
   token-init [--force]          生成/轮换 Web 管理令牌（0600）
   config show                  打印配置（密码打码）
   config allow-uid --uid N     把 uid 加入 api.allow_uids（安装脚本用，幂等）
@@ -184,6 +188,31 @@ func suggestBrief(p config.Paths) map[string]any {
 	return map[string]any{"open": suggest.OpenCount(st), "path": suggest.Path(p.StateDir)}
 }
 
+// avScheduleView 给 env 输出扫描计划与游标，便于确认"定时任务到底有没有在跑"。
+func avScheduleView(cfg *config.Config, p config.Paths) map[string]any {
+	st, err := av.LoadScanState(av.ScanStatePath(p.StateDir))
+	v := map[string]any{
+		"enabled":             cfg.AV.Enabled,
+		"full_scan_enabled":   cfg.AV.FullScanEnabled,
+		"full_scan_at":        cfg.AV.FullScanAt,
+		"incremental_enabled": cfg.AV.IncrementalEnabled,
+		"incremental_minutes": cfg.AV.IncrementalMinutes,
+		"alert_channels":      av.AlertChannels(cfg),
+	}
+	if err == nil {
+		v["last_full"] = st.LastFull
+		v["last_incremental"] = st.LastIncremental
+		v["last_hits"] = st.LastHits
+		if st.LastError != "" {
+			v["last_error"] = st.LastError
+			v["last_error_at"] = st.LastErrorAt
+		}
+	} else {
+		v["state_error"] = err.Error()
+	}
+	return v
+}
+
 func printJSON(v any) {
 	b, _ := json.MarshalIndent(v, "", "  ")
 	fmt.Println(string(b))
@@ -234,6 +263,7 @@ func cmdEnv(args []string) int {
 		"tools":   tools,
 		"docker":  docker.Detect(),
 		"suggest": suggestBrief(b.p),
+		"av_scan": avScheduleView(b.cfg, b.p),
 	}
 	if p, ok, _ := rollback.ReadPending(b.p.PendingPath); ok {
 		out["pending"] = p
@@ -727,6 +757,8 @@ func cmdAV(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "install":
+		return avInstall(args[1:])
 	case "scan":
 		return avScan(args[1:])
 	case "list":
@@ -736,8 +768,43 @@ func cmdAV(args []string) int {
 	case "purge":
 		return avPurge(args[1:])
 	default:
+		fmt.Fprintf(os.Stderr, "未知 av 子命令 %q\n", args[0])
 		return 2
 	}
+}
+
+// avInstall 按发行版安装 ClamAV；需要 root（服务与包管理器）。
+func avInstall(args []string) int {
+	fs, _, _ := newFS("av install")
+	dry := fs.Bool("dry-run", false, "只打印将执行的命令，不安装")
+	distro := fs.String("distro", "", "覆盖发行版（debian|rhel|fedora|suse|arch|alpine 或 os-release ID）")
+	wait := fs.Int("wait-seconds", 180, "等待病毒库下载的秒数")
+	noSvc := fs.Bool("no-service", false, "只装包，不启用/启动 clamd 与 freshclam")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var plan av.InstallPlan
+	var err error
+	if *distro != "" {
+		plan, err = av.PlanInstallByID(*distro)
+	} else {
+		var d av.Distro
+		d, err = av.DetectDistro()
+		if err == nil {
+			plan, err = av.PlanInstall(d)
+		}
+	}
+	if err != nil {
+		return die(err)
+	}
+	res := av.Install(plan, av.InstallOptions{DryRun: *dry, WaitSeconds: *wait, NoService: *noSvc})
+	printJSON(res)
+	if res.Error != "" {
+		fmt.Fprintln(os.Stderr, res.Error)
+		return 1
+	}
+	return 0
 }
 
 func avScan(args []string) int {
@@ -746,6 +813,7 @@ func avScan(args []string) int {
 	action := fs.String("action", "", "覆盖配置的处置动作：quarantine|delete|alert")
 	dry := fs.Bool("dry-run", false, "只报告不处置")
 	sim := fs.String("simulate", "", "演练用：把指定路径当作命中，不真正调用 ClamAV")
+	noAlert := fs.Bool("no-alert", false, "命中后不发送即时告警")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -761,53 +829,82 @@ func avScan(args []string) int {
 		*action = b.cfg.AV.Action
 	}
 
+	q := av.Quarantine{Dir: b.p.QuarDir}
 	var hits []av.Hit
+	var rep av.ScanReport
+	var scanErr error
 	if *sim != "" {
 		hits = []av.Hit{{Path: *path, Signature: *sim, Engine: "simulated", Raw: "simulated hit"}}
+		disp := av.HandleHits(hits, *action, *dry, q, b.lg, "cli")
+		now := time.Now()
+		rep = av.ScanReport{Mode: "path", Roots: []string{*path}, Engine: "simulated",
+			Hits: hits, Disposition: disp, StartedAt: now, FinishedAt: now}
 	} else {
-		eng, err := av.Detect()
-		if err != nil {
-			return die(err)
+		eng, derr := av.Detect()
+		if derr != nil {
+			return die(derr)
 		}
-		hits, err = av.Scan(eng, *path, b.cfg.AV.MaxFileSizeMB)
-		if err != nil {
-			return die(err)
+		rep, scanErr = av.Execute(eng, av.ScanRequest{
+			Mode: "path", Roots: []string{*path},
+			MaxFileSizeMB: b.cfg.AV.MaxFileSizeMB, Action: *action, DryRun: *dry,
+		}, q, b.lg, "cli")
+		hits = rep.Hits
+	}
+
+	for _, h := range rep.Disposition.Handled {
+		switch {
+		case *dry:
+			fmt.Printf("[dry-run] %s 命中 %s → 拟执行 %s %s\n", h.Path, h.Signature, h.Action, h.Note)
+		case h.Action == "alert":
+			fmt.Printf("[alert] %s 命中 %s（未处置）\n", h.Path, h.Signature)
+		case h.Action == "quarantine" && h.Error != "":
+			fmt.Fprintf(os.Stderr, "隔离失败 %s: %s\n", h.Path, h.Error)
+		case h.Action == "quarantine":
+			fmt.Printf("[quarantine] %s → %s（签名 %s）%s\n", h.Path, h.ID, h.Signature, h.Note)
+		case h.Action == "delete" && h.Error != "":
+			fmt.Fprintf(os.Stderr, "删除失败 %s: %s\n", h.Path, h.Error)
+		case h.Action == "delete":
+			fmt.Printf("[delete] 已删除 %s（签名 %s）\n", h.Path, h.Signature)
 		}
 	}
 
-	q := av.Quarantine{Dir: b.p.QuarDir}
-	var findings []av.Finding
-	for _, h := range hits {
-		act, note := av.Decide(*action, h.Path)
-		if *dry {
-			fmt.Printf("[dry-run] %s 命中 %s → 拟执行 %s %s\n", h.Path, h.Signature, act, note)
-			continue
-		}
-		switch act {
-		case "alert":
-			fmt.Printf("[alert] %s 命中 %s（未处置）\n", h.Path, h.Signature)
-		case "quarantine":
-			f, err := q.Add(h, "quarantine", note)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "隔离失败 %s: %v\n", h.Path, err)
-				continue
+	var alertChannels map[string]string
+	if !*dry && len(hits) > 0 {
+		av.LogScan(b.lg, "cli", rep)
+		if !*noAlert {
+			channels, aerr := av.Alert(b.cfg, b.lg, "cli", rep.Mode, rep)
+			alertChannels = channels
+			if aerr != nil {
+				fmt.Fprintf(os.Stderr, "告警发送失败: %v\n", aerr)
+			} else if len(channels) > 0 {
+				fmt.Fprintf(os.Stderr, "已发送病毒告警（%s）\n", strings.Join(channelNames(channels), ","))
 			}
-			findings = append(findings, f)
-			fmt.Printf("[quarantine] %s → %s（签名 %s）%s\n", h.Path, f.ID, h.Signature, note)
-		case "delete":
-			if err := os.Remove(h.Path); err != nil {
-				fmt.Fprintf(os.Stderr, "删除失败 %s: %v\n", h.Path, err)
-				continue
-			}
-			fmt.Printf("[delete] 已删除 %s（签名 %s）\n", h.Path, h.Signature)
 		}
-		b.lg.Append(audit.Entry{Actor: "cli", Action: "av.detect", Target: h.Path, Result: "ok",
-			Detail: map[string]any{"signature": h.Signature, "action": act, "engine": h.Engine}})
+	} else if !*dry {
+		av.LogScan(b.lg, "cli", rep)
 	}
+
 	if !*dry {
-		printJSON(map[string]any{"hits": len(hits), "quarantined": len(findings), "findings": findings})
+		printJSON(map[string]any{
+			"hits": len(hits), "quarantined": len(rep.Disposition.Findings),
+			"findings": rep.Disposition.Findings, "deleted": rep.Disposition.Deleted,
+			"disposition": rep.Disposition, "errors": rep.Errors,
+			"alert_channels": alertChannels,
+		})
+	}
+	if scanErr != nil {
+		fmt.Fprintf(os.Stderr, "扫描错误: %v\n", scanErr)
+		return 1
 	}
 	return 0
+}
+
+func channelNames(m map[string]string) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 func avList(args []string) int {
@@ -1155,6 +1252,10 @@ func cmdDaemon(args []string) int {
 	// 报告调度：每 30 秒检查一次有没有到点没发的日报/周报/月报
 	if b.cfg.Report.Enabled {
 		go report.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
+	}
+	// 病毒扫描调度：全盘（默认周日 03:00）+ 增量（默认 10 分钟）
+	if b.cfg.AV.Enabled {
+		go av.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
 	}
 
 	fmt.Printf("secops daemon 监听 unix://%s\n", b.cfg.APISocket)
