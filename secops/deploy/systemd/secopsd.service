@@ -1,0 +1,51 @@
+[Unit]
+Description=secops 安全守护进程（唯一防火墙写入者）
+Documentation=https://example.invalid/secops
+# 只依赖网络栈已就绪；不依赖 nftables.service（本服务自建独立表，不碰系统默认表）
+After=network-online.target docker.service
+Wants=network-online.target
+# 说明：After 只排顺序、不要求 docker 存在，未装 docker 的主机同样能启动；
+# 本服务启动后会先做一次 Boot 自愈（回滚超期变更 + 用 active.nft 恢复被 reboot 清掉的表），
+# 再按 guard.reconcile_seconds 周期巡检。因此不要在别处再写 nftables 开机加载本表，避免双写。
+# 自我加固：崩溃后不必等 90s 才重启
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/secops daemon --config /etc/secops/config.json
+Restart=always
+RestartSec=3
+# 需要 CAP_NET_ADMIN（写 nft 表）、CAP_NET_RAW（探测）；不要给更多
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_CHOWN
+User=root
+RuntimeDirectory=secops
+# 0755：secops-web 需要"穿得进 /run/secops"才能连 api.sock；socket 本身 0660 仍只给 root+secops 用
+RuntimeDirectoryMode=0755
+StateDirectory=secops
+StateDirectoryMode=0750
+
+# --- 硬化（若某条在你的发行版上导致 nft 调用失败，请按注释逐条放开）---
+NoNewPrivileges=false
+ProtectSystem=strict
+# /etc/fail2ban 加 "-" 前缀：没装 fail2ban 的主机不会因此启动失败（226/NAMESPACE）
+ReadWritePaths=/var/lib/secops /run/secops /etc/secops -/etc/fail2ban
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+UMask=0027
+# 只允许 unix socket + netlink（nft 子进程需要 netlink）
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=true
+
+# 日志：stdout 进 journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=secopsd
+
+[Install]
+WantedBy=multi-user.target

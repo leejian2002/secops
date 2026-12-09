@@ -1,0 +1,28 @@
+{
+  "_comment": "白名单优先：allow 内的地址即使命中情报也不会被丢包（见 netutil.CheckConflicts）。allow_only=true 时只允许 allow 集。",
+  "_comment_ports": "allow_ports 的 cidrs 省略时回退到全局 allow；同一端口同时出现在 allow_ports 与 deny_ports 会报错（语义矛盾）。",
+  "_comment_docker": "docker.enabled 开启后由 forward 链（priority -10）治理容器入站流量。ifaces 留空会尝试自动发现 docker0/br-*，仍为空则报错；建议写死网桥名（用 secops env 查）。egress_deny 默认 true。",
+  "table": "secops",
+  "allow": [
+    "203.0.113.7/32",
+    "2001:db8::7/128"
+  ],
+  "manual_deny": [
+    "198.51.100.0/24"
+  ],
+  "geo": [],
+  "geo_mode": "deny-only",
+  "allow_only": false,
+  "allow_ports": [
+    {"port": 22, "proto": "tcp", "note": "运维 SSH 只给全局白名单"},
+    {"port": 5432, "proto": "tcp", "cidrs": ["10.8.0.0/24", "fd00:8::/48"], "note": "数据库只给应用网段（双栈）"}
+  ],
+  "deny_ports": [
+    {"port": 6379, "proto": "tcp", "note": "redis 绝不外露"}
+  ],
+  "docker": {
+    "enabled": false,
+    "ifaces": ["docker0"],
+    "egress_deny": true
+  }
+}

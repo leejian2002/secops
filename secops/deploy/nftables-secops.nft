@@ -1,0 +1,132 @@
+; secops 参考 nft 规则集（inet secops）
+;
+; 说明：本文件是给人看的参照版本，实际由 secopsd 用 `nft -f` 原子写入，
+; 每次 apply 都会整表重建（delete table + table 定义在同一事务内），因此手工修改会被覆盖。
+; 负责写这张表的只有 secopsd；不要让别的工具（ufw/firewalld/宝塔）同时管这张表。
+;
+; 链顺序（优先级决定，与书写顺序无关）：
+;   ingress_port_guard  input  -300   端口级白名单/端口封禁
+;   ingress_allow       input  -200   全局白名单放行
+;   ingress_deny        input  -100   情报/手工/地域封禁 + allow_only 兜底
+;   fwd_in              forward -10   容器入站（DNAT 后流量，input 看不到）
+;   fwd_out             forward -10   容器出站（只封黑名单）
+
+table inet secops {
+  # 白名单：命中即放行（优先级 -200，先于封禁链执行）
+  set allow4 {
+    type ipv4_addr
+    flags interval
+    auto-merge
+    elements = {
+      203.0.113.7/32
+    }
+  }
+
+  set allow6 {
+    type ipv6_addr
+    flags interval
+    auto-merge
+    elements = {
+      2001:db8::7/128
+    }
+  }
+
+  # 情报源封禁（intel4/6）
+  set intel4 { type ipv4_addr; flags interval; auto-merge; }
+  set intel6 { type ipv6_addr; flags interval; auto-merge; }
+
+  # 手工封禁（manual4/6）
+  set manual4 {
+    type ipv4_addr
+    flags interval
+    auto-merge
+    elements = {
+      198.51.100.0/24
+    }
+  }
+  set manual6 { type ipv6_addr; flags interval; auto-merge; }
+
+  # 国家/省市级封禁（geo4/6）：由 secops geo build 迁移而来
+  set geo4 { type ipv4_addr; flags interval; auto-merge; }
+  set geo6 { type ipv6_addr; flags interval; auto-merge; }
+
+  # 端口级白名单集合（每个端口一个集合，命名 ap_<port>_<proto><family>）
+  set ap_22_tcp4 {
+    type ipv4_addr
+    flags interval
+    auto-merge
+    elements = {
+      203.0.113.7/32
+    }
+  }
+  set ap_5432_tcp4 {
+    type ipv4_addr
+    flags interval
+    auto-merge
+    elements = {
+      10.8.0.0/24
+    }
+  }
+
+  # --- 端口守卫：priority -300，最先执行，全局白名单也绕不过 ---
+  chain ingress_port_guard {
+    type filter hook input priority -300; policy accept;
+    iif lo accept
+    # 必须有这条：否则一次 apply 会把正在使用的 SSH/长连接切断
+    ct state established,related accept
+    # 22 端口只认 ap_22_tcp4；其它来源一律丢
+    ip  saddr != @ap_22_tcp4 tcp dport 22 counter drop
+    ip  saddr != @ap_5432_tcp4 tcp dport 5432 counter drop
+    # 6379 直接封死（不对任何来源开放）
+    tcp dport 6379 counter drop
+  }
+
+  # --- 放行链：priority -200 先执行 ---
+  chain ingress_allow {
+    type filter hook input priority -200; policy accept;
+    iif lo accept
+    ct state established,related accept
+    ip  saddr @allow4 accept
+    ip6 saddr @allow6 accept
+  }
+
+  # --- 封禁链：priority -100 后执行，只做 drop，不改变默认策略 ---
+  chain ingress_deny {
+    type filter hook input priority -100; policy accept;
+    ip  saddr @intel4  counter drop
+    ip6 saddr @intel6  counter drop
+    ip  saddr @manual4 counter drop
+    ip6 saddr @manual6 counter drop
+    ip  saddr @geo4    counter drop
+    ip6 saddr @geo6    counter drop
+    # allow_only 模式（严格白名单）才会追加以下两条：
+    # ip  saddr != @allow4 counter drop
+    # ip6 saddr != @allow6 counter drop
+  }
+
+  # --- 容器入站：DNAT 之后走 forward，input 链完全看不到 ---
+  # 必须显式 priority -10：早于 Docker 自己插在 filter/forward（priority 0）的 ACCEPT，
+  # 且不要往 DOCKER-USER 里插规则（Docker 重启会重排，且脱离 secops 快照回滚）。
+  chain fwd_in {
+    type filter hook forward priority -10; policy accept;
+    ct state established,related accept
+    oifname { "docker0" } ip  saddr @intel4  counter drop
+    oifname { "docker0" } ip6 saddr @intel6  counter drop
+    oifname { "docker0" } ip  saddr @manual4 counter drop
+    oifname { "docker0" } ip6 saddr @manual6 counter drop
+    oifname { "docker0" } ip  saddr @geo4    counter drop
+    oifname { "docker0" } ip6 saddr @geo6    counter drop
+    # 严格白名单只作用于入向；出向做白名单会让容器断网断 DNS
+  }
+
+  # --- 容器出站：只封黑名单（挡挖矿回连 C2）---
+  chain fwd_out {
+    type filter hook forward priority -10; policy accept;
+    iifname { "docker0" } ip  daddr @intel4  counter drop
+    iifname { "docker0" } ip6 daddr @intel6  counter drop
+    iifname { "docker0" } ip  daddr @manual4 counter drop
+    iifname { "docker0" } ip6 daddr @manual6 counter drop
+    iifname { "docker0" } ip  daddr @geo4    counter drop
+    iifname { "docker0" } ip6 daddr @geo6    counter drop
+  }
+}

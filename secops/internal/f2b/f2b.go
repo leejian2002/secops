@@ -1,0 +1,312 @@
+// Package f2b 封装 fail2ban：模板渲染、状态读取、规则干跑校验。
+//
+// 版本现实（见方案 §2.4）：Ubuntu 22.04≈0.11.x、Debian 12=1.0.2、上游 1.1.x。
+// 本包只依赖 fail2ban-client 的文本输出，不依赖 Python 内部 API，因此跨版本可用；
+// 但输出格式有差异，解析做了容错。
+package f2b
+
+import (
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"text/template"
+)
+
+// Params 是一个 jail 的参数。
+type Params struct {
+	Name     string `json:"name"`
+	Filter   string `json:"filter"`
+	LogPath  string `json:"logpath"`
+	MaxRetry int    `json:"maxretry"`
+	FindTime int    `json:"findtime"` // 秒
+	BanTime  int    `json:"bantime"`  // 秒
+	Port     string `json:"port"`
+	Action   string `json:"action"`
+	Enabled  bool   `json:"enabled"`
+}
+
+var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+// Validate 做参数硬校验（数值太离谱会直接导致"封所有人"或"永不封"）。
+func (p Params) Validate() error {
+	if !nameRe.MatchString(p.Name) {
+		return fmt.Errorf("jail 名非法（只允许小写字母数字 _ . -）: %q", p.Name)
+	}
+	if p.Filter == "" {
+		return fmt.Errorf("filter 不能为空")
+	}
+	if p.LogPath == "" {
+		return fmt.Errorf("logpath 不能为空")
+	}
+	if p.MaxRetry < 1 || p.MaxRetry > 100 {
+		return fmt.Errorf("maxretry 必须在 1..100: %d（=1 仅用于蜜罐类专用日志）", p.MaxRetry)
+	}
+	if p.FindTime < 10 || p.FindTime > 86400 {
+		return fmt.Errorf("findtime 必须在 10..86400 秒: %d", p.FindTime)
+	}
+	if p.BanTime < 60 || p.BanTime > 31536000 {
+		return fmt.Errorf("bantime 必须在 60..31536000 秒: %d", p.BanTime)
+	}
+	return nil
+}
+
+const jailTmpl = `# 由 secops 生成，请勿手工编辑（手工改动会被下次 apply 覆盖）
+# 生成时间：{{ .Now }}
+[{{ .P.Name }}]
+enabled  = {{ if .P.Enabled }}true{{ else }}false{{ end }}
+filter   = {{ .P.Filter }}
+logpath  = {{ .P.LogPath }}
+maxretry = {{ .P.MaxRetry }}
+findtime = {{ .P.FindTime }}
+bantime  = {{ .P.BanTime }}
+{{- if .P.Port }}
+port     = {{ .P.Port }}
+{{- end }}
+{{- if .P.Action }}
+banaction = {{ .P.Action }}
+{{- end }}
+`
+
+type tmplData struct {
+	P   Params
+	Now string
+}
+
+// Render 渲染 jail.d/<name>.local 的内容。
+func Render(p Params, now string) (string, error) {
+	if err := p.Validate(); err != nil {
+		return "", err
+	}
+	t, err := template.New("jail").Parse(jailTmpl)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	if err := t.Execute(&b, tmplData{P: p, Now: now}); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// Templates 是内置模板库。
+//
+// 8 个基础模板复用 fail2ban 上游 filter（sshd / nginx-* / postfix-sasl / mysqld-auth）；
+// 3 个 nginx-secops-* 是自建 filter（上游没有对应规则），filter 定义见 Filters()，
+// 必须随 jail 一起落到 /etc/fail2ban/filter.d，否则 fail2ban 会因为找不到 filter 而启动失败。
+func Templates() map[string]Params {
+	return map[string]Params{
+		"sshd": {Name: "sshd", Filter: "sshd", LogPath: "/var/log/auth.log",
+			MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "ssh", Enabled: true},
+		"sshd-ddos": {Name: "sshd-ddos", Filter: "sshd-ddos", LogPath: "/var/log/auth.log",
+			MaxRetry: 20, FindTime: 300, BanTime: 7200, Port: "ssh", Enabled: false},
+		"nginx-http-auth": {Name: "nginx-http-auth", Filter: "nginx-http-auth",
+			LogPath: "/var/log/nginx/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false},
+		"nginx-botsearch": {Name: "nginx-botsearch", Filter: "nginx-botsearch",
+			LogPath: "/var/log/nginx/access.log", MaxRetry: 10, FindTime: 600, BanTime: 7200, Port: "http,https", Enabled: false},
+		"nginx-limit-req": {Name: "nginx-limit-req", Filter: "nginx-limit-req",
+			LogPath: "/var/log/nginx/error.log", MaxRetry: 10, FindTime: 300, BanTime: 3600, Port: "http,https", Enabled: false},
+		"wordpress-auth": {Name: "wordpress-auth", Filter: "wordpress-auth",
+			LogPath: "/var/log/nginx/access.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false},
+		"postfix-sasl": {Name: "postfix-sasl", Filter: "postfix-sasl",
+			LogPath: "/var/log/mail.log", MaxRetry: 5, FindTime: 600, BanTime: 7200, Port: "smtp,ssmtp", Enabled: false},
+		"mysql-auth": {Name: "mysql-auth", Filter: "mysqld-auth",
+			LogPath: "/var/log/mysql/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "3306", Enabled: false},
+
+		// --- 自建：漏扫路径指纹（长封，置信度高）---
+		"nginx-secops-scan": {Name: "nginx-secops-scan", Filter: "nginx-secops-scan",
+			LogPath: "/var/log/nginx/access.secops.log", MaxRetry: 6, FindTime: 300, BanTime: 86400,
+			Port: "http,https", Action: "nftables-multiport", Enabled: false},
+		// --- 自建：蜜罐禁区（maxretry=1，零误报，超长封）---
+		"nginx-secops-trap": {Name: "nginx-secops-trap", Filter: "nginx-secops-trap",
+			LogPath: "/var/log/nginx/secops-trap.log", MaxRetry: 1, FindTime: 86400, BanTime: 2592000,
+			Port: "http,https", Action: "nftables-multiport", Enabled: false},
+		// --- 自建：伪造/低级 UA（短封，只做降噪）---
+		"nginx-secops-badbot": {Name: "nginx-secops-badbot", Filter: "nginx-secops-badbot",
+			LogPath: "/var/log/nginx/access.secops.log", MaxRetry: 10, FindTime: 600, BanTime: 3600,
+			Port: "http,https", Action: "nftables-multiport", Enabled: false},
+	}
+}
+
+// Filters 返回自建 filter 的定义（需写入 /etc/fail2ban/filter.d/<name>.conf）。
+//
+// 共同前提：nginx 必须使用含 "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" 的
+// log_format（见 README 的 log_format secops），否则正则会匹配不到。
+func Filters() map[string]string {
+	return map[string]string{
+		"nginx-secops-scan": `# secops：漏扫路径/扩展名指纹
+# 只匹配 4xx/5xx：正常业务 URL 即使带 .zip/.sql 参数也不会被误判（真被误判也会因状态码 200 被排除）
+[Definition]
+failregex = ^<HOST> - .* "(?:GET|POST|HEAD|PUT) [^"]*(?:/\.env|/\.git/config|/wp-login\.php|/xmlrpc\.php|/phpmyadmin|/phpinfo\.php|/\.ssh/|/actuator(?:/|\?|"|$)|/console|/manager/html|/swagger-ui|/v2/api-docs|/druid|/nacos|/solr/|/_ignition|/telescope|/vendor/phpunit|/cgi-bin/|/\.DS_Store)[^"]*" (?:400|403|404|405|500)
+ignoreregex = ^<HOST> - .* "(?:GET|POST|HEAD) /(?:health|healthz|ping|liveness|readiness)[^"]*"
+datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
+`,
+		"nginx-secops-trap": `# secops：蜜罐禁区（正常用户与善意爬虫都不应访问，命中即恶意）
+# 配套 nginx：location ~ ^/(secops-trap|\.secops-canary) { access_log /var/log/nginx/secops-trap.log secops; return 404; }
+# 并在 robots.txt 中 Disallow: /secops-trap/ —— 读了 robots 又访问禁区的，必是恶意爬虫
+[Definition]
+failregex = ^<HOST> - .* "(?:GET|POST|HEAD|PUT|OPTIONS) /(?:secops-trap|\.secops-canary)[^"]*"
+ignoreregex =
+datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
+`,
+		"nginx-secops-badbot": `# secops：扫描器/采集器 UA 指纹（UA 可伪造，仅短封降噪，不要长封）
+# 刻意不含 curl/wget/python-requests 之外的通用客户端？——已含 python-requests 与 Go-http-client，
+# 但监控探针常用这两者，务必把探针 IP 写进 jail 的 ignoreip，或先用 --dry-run 观察命中。
+[Definition]
+failregex = ^<HOST> - .*"[^"]*" (?:400|401|403|404|405|444|499|500|502|503) \d+ "[^"]*" "(?:sqlmap|nikto|nuclei|Nuclei|Xray|xray|Acunetix|awvs|Nessus|masscan|zgrab|gobuster|ffuf|dirsearch|WPScan|wpscan|python-requests|Go-http-client|libwww-perl|ZmEu)[^"]*"
+ignoreregex = ^<HOST> - .* "[^"]*(?:GET|POST|HEAD|PUT) /(?:health|healthz|ping)[^"]*"
+datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
+`,
+	}
+}
+
+// Jail 是单个 jail 的运行状态。
+type Jail struct {
+	Name      string   `json:"name"`
+	Failed    int      `json:"failed"`
+	Banned    int      `json:"banned"`
+	BannedIPs []string `json:"banned_ips,omitempty"`
+}
+
+// Status 是 fail2ban 的整体状态。
+type Status struct {
+	Running bool   `json:"running"`
+	Jails   []Jail `json:"jails"`
+	Version string `json:"version,omitempty"`
+}
+
+func client(args ...string) (string, error) {
+	cmd := exec.Command("fail2ban-client", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("fail2ban-client %s 失败: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+// GetStatus 读取整体状态与各 jail 的封禁情况。
+func GetStatus() (Status, error) {
+	var s Status
+	out, err := client("status")
+	if err != nil {
+		return s, err
+	}
+	s.Running = true
+	jails := parseJailList(out)
+	for _, j := range jails {
+		out, err := client("status", j)
+		if err != nil {
+			s.Jails = append(s.Jails, Jail{Name: j})
+			continue
+		}
+		s.Jails = append(s.Jails, parseJailStatus(j, out))
+	}
+	if v, err := client("--version"); err == nil {
+		s.Version = firstNonEmptyLine(v)
+	}
+	return s, nil
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func parseJailList(out string) []string {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "Jail list:") {
+			part := strings.SplitN(l, "Jail list:", 2)[1]
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return nil
+			}
+			var js []string
+			for _, f := range strings.Split(part, ",") {
+				if t := strings.TrimSpace(f); t != "" {
+					js = append(js, t)
+				}
+			}
+			return js
+		}
+	}
+	return nil
+}
+
+func parseJailStatus(name, out string) Jail {
+	j := Jail{Name: name}
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		switch {
+		case strings.Contains(l, "Currently banned:"):
+			j.Banned = atoi(after(l, "Currently banned:"))
+		case strings.Contains(l, "Total failed:"):
+			j.Failed = atoi(after(l, "Total failed:"))
+		case strings.Contains(l, "Banned IP list:"):
+			for _, ip := range strings.Fields(after(l, "Banned IP list:")) {
+				j.BannedIPs = append(j.BannedIPs, ip)
+			}
+		}
+	}
+	return j
+}
+
+func after(l, key string) string {
+	i := strings.Index(l, key)
+	if i < 0 {
+		return ""
+	}
+	return strings.TrimSpace(l[i+len(key):])
+}
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(strings.TrimSpace(s))
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// DryRunResult 是规则干跑的结果。
+type DryRunResult struct {
+	Matched int `json:"matched"`
+	Missed  int `json:"missed"`
+	Raw     string
+}
+
+// DryRun 用 fail2ban-regex 在真实日志上回放规则，统计命中。
+//
+// 这是 AI 生成规则上线前的强制闸门：命中 0 说明 filter 与日志格式根本不匹配。
+func DryRun(logPath, filter string) (DryRunResult, error) {
+	cmd := exec.Command("fail2ban-regex", logPath, filter)
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	res := parseRegexOutput(text)
+	if err != nil {
+		return res, fmt.Errorf("fail2ban-regex 执行失败: %v: %s", err, strings.TrimSpace(text))
+	}
+	return res, nil
+}
+
+var (
+	reMatched = regexp.MustCompile(`(\d+)\s+matched`)
+	reLines   = regexp.MustCompile(`Lines:\s+(\d+)\s+lines,\s+(\d+)\s+ignored,\s+(\d+)\s+matched,\s+(\d+)\s+missed`)
+)
+
+func parseRegexOutput(text string) DryRunResult {
+	var r DryRunResult
+	r.Raw = text
+	if m := reLines.FindStringSubmatch(text); m != nil {
+		r.Matched = atoi(m[3])
+		r.Missed = atoi(m[4])
+		return r
+	}
+	if m := reMatched.FindStringSubmatch(text); m != nil {
+		r.Matched = atoi(m[1])
+	}
+	return r
+}

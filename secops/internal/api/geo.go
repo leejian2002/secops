@@ -1,0 +1,230 @@
+package api
+
+// MaxMind GeoLite2 接入：注册入口 + 用户回填凭据 + 一键下载并生成国家集合。
+//
+// 为什么不是"再加一条 intel feed"：GeoLite2 给的是压缩包里的 CIDR 表，
+// 要按国家筛选后进 state.geo（供 fw 渲染），跟 IP 黑名单的管线不是一回事。
+// 这里把它做成独立的一小块，但界面形态与情报源保持一致：去注册 → 粘 key → 当场验证。
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"secops/internal/audit"
+	"secops/internal/config"
+	"secops/internal/geo"
+	"secops/internal/store"
+)
+
+type geoStatus struct {
+	RegisterURL string   `json:"register_url"`
+	LicenseURL  string   `json:"license_url"`
+	Attribution string   `json:"attribution"`
+	HasKey      bool     `json:"has_key"`
+	KeyHint     string   `json:"key_hint"`
+	AccountID   string   `json:"account_id"`
+	Edition     string   `json:"edition"`
+	DataFile    string   `json:"data_file"`
+	InstallPath string   `json:"install_path"`
+	Present     bool     `json:"present"`
+	SizeBytes   int64    `json:"size_bytes"`
+	ModifiedAt  string   `json:"modified_at"`
+	Countries   []string `json:"countries"`
+	Granularity string   `json:"granularity"`
+	Mode        string   `json:"mode"`
+	BuiltKeys   []string `json:"built_keys"`
+}
+
+func (s *Server) geoStatusView() geoStatus {
+	v := geoStatus{
+		RegisterURL: geo.RegisterURL,
+		LicenseURL:  geo.LicenseURL,
+		Attribution: geo.Attribution,
+		Edition:     "GeoLite2-Country-CSV",
+		DataFile:    s.geoFile(),
+		InstallPath: config.GeoDataFile(s.Paths.StateDir),
+		Countries:   s.Cfg.Geo.Countries,
+		Granularity: s.Cfg.Geo.Granularity,
+		Mode:        s.Cfg.Geo.Mode,
+	}
+	if m, err := config.LoadMaxMind(s.Paths.StateDir); err == nil {
+		v.HasKey = m.LicenseKey != ""
+		v.KeyHint = config.MaskKey(m.LicenseKey)
+		v.AccountID = m.AccountID
+		if m.Edition != "" {
+			v.Edition = m.Edition
+		}
+	}
+	if fi, err := os.Stat(v.DataFile); err == nil {
+		v.Present = true
+		v.SizeBytes = fi.Size()
+		v.ModifiedAt = fi.ModTime().Format(time.RFC3339)
+	}
+	if st, err := store.Load(s.Paths.StatePath); err == nil {
+		for k := range st.Geo {
+			v.BuiltKeys = append(v.BuiltKeys, k)
+		}
+	}
+	return v
+}
+
+// geoFile 是"当前策略里配的地理库路径"，只用于展示与比对。
+func (s *Server) geoFile() string {
+	if s.Cfg.Geo.DataFile != "" {
+		return s.Cfg.Geo.DataFile
+	}
+	return config.GeoDataFile(s.Paths.StateDir)
+}
+
+func (s *Server) handleGeoStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.geoStatusView())
+}
+
+type geoKeyReq struct {
+	AccountID  string `json:"account_id"`
+	LicenseKey string `json:"license_key"`
+}
+
+func (s *Server) handleGeoKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req geoKeyReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	req.AccountID = strings.TrimSpace(req.AccountID)
+	req.LicenseKey = strings.TrimSpace(req.LicenseKey)
+	if err := config.ValidateAuthKey(req.LicenseKey); err != nil {
+		writeErr(w, http.StatusBadRequest, "License Key 不合法："+err.Error())
+		return
+	}
+	if req.AccountID != "" {
+		for _, c := range req.AccountID {
+			if c < '0' || c > '9' {
+				writeErr(w, http.StatusBadRequest, "Account ID 是纯数字（在你账号的 License Keys 页面能看到），可留空")
+				return
+			}
+		}
+	}
+	cur, _ := config.LoadMaxMind(s.Paths.StateDir)
+	cur.AccountID = req.AccountID
+	cur.LicenseKey = req.LicenseKey
+	if err := config.SaveMaxMind(s.Paths.StateDir, cur); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存凭据失败: "+err.Error())
+		return
+	}
+	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.key.set", Target: "maxmind", Result: "ok",
+		Detail: map[string]any{"key": config.MaskKey(req.LicenseKey), "account_id": req.AccountID}})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.geoStatusView()})
+}
+
+type geoDownloadResp struct {
+	OK        bool              `json:"ok"`
+	Path      string            `json:"path"`
+	Blocks    int               `json:"blocks"`
+	BuildDate string            `json:"build_date"`
+	Matches   map[string]int    `json:"matches"`
+	Built     []string          `json:"built"`
+	Warnings  []string          `json:"warnings,omitempty"`
+	Attrib    string            `json:"attribution"`
+	Extra     map[string]string `json:"extra,omitempty"`
+}
+
+func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	m, err := config.LoadMaxMind(s.Paths.StateDir)
+	if err != nil || m.LicenseKey == "" {
+		writeErr(w, http.StatusBadRequest, "还没填 License Key：点“去注册”拿到 key 再回来")
+		return
+	}
+	// 一次下载动辄几 MB，别让两个人同时点
+	s.intelMu.Lock()
+	defer s.intelMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
+	defer cancel()
+
+	zipBytes, err := geo.Download(ctx, geo.Account{AccountID: m.AccountID, LicenseKey: m.LicenseKey}, m.Edition)
+	if err != nil {
+		s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.download", Target: "maxmind", Result: "error",
+			Detail: map[string]any{"error": err.Error()}})
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	csvBytes, blocks, buildDate, err := geo.ConvertZip(zipBytes)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "下载成功但解析失败: "+err.Error())
+		return
+	}
+	// 永远写到 secops 自己的位置，绝不覆盖用户配置里那份（可能是 DB-IP 的）
+	installTo := config.GeoDataFile(s.Paths.StateDir)
+	path, err := geo.InstallCSV(filepath.Dir(installTo), csvBytes)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "写入地理库失败: "+err.Error())
+		return
+	}
+
+	resp := geoDownloadResp{OK: true, Path: path, Blocks: blocks, BuildDate: buildDate,
+		Matches: map[string]int{}, Attrib: geo.Attribution}
+	if s.Cfg.Geo.DataFile != "" && s.Cfg.Geo.DataFile != installTo {
+		resp.Warnings = append(resp.Warnings, "config 里 geo.data_file 指向 "+s.Cfg.Geo.DataFile+
+			"，与本次下载的库不同；geo 集合已按新库生成，若还要用 CLI 读 CSV，把 data_file 改成 "+installTo+" 或直接留空")
+	}
+
+	// 配置里已经点名要封哪些国家，就顺手把集合生成好；没点名只装库。
+	if len(s.Cfg.Geo.Countries) > 0 {
+		st, err := store.Load(s.Paths.StatePath)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取状态库失败: "+err.Error())
+			return
+		}
+		for _, cc := range s.Cfg.Geo.Countries {
+			key := strings.ToLower(cc)
+			pref, _, _, err := geo.Build(strings.NewReader(string(csvBytes)), geo.Options{
+				Country: strings.ToUpper(cc), MaxEntries: 500000,
+			})
+			if err != nil {
+				resp.Warnings = append(resp.Warnings, cc+"："+err.Error())
+				continue
+			}
+			var entries []string
+			for _, p := range pref {
+				entries = append(entries, p.String())
+			}
+			st.Geo[key] = store.GeoState{Key: key, Mode: s.Cfg.Geo.Mode,
+				Source: "MaxMind GeoLite2 Country (" + buildDate + ")", BuiltAt: time.Now().UTC(),
+				Entries: entries}
+			resp.Matches[cc] = len(entries)
+			resp.Built = append(resp.Built, key)
+		}
+		if err := st.Save(s.Paths.StatePath); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存地理集合失败: "+err.Error())
+			return
+		}
+		if len(resp.Built) > 0 {
+			resp.Warnings = append(resp.Warnings,
+				"集合已写入 state，规则要重新应用一次才真正生效")
+		}
+	} else {
+		resp.Warnings = append(resp.Warnings,
+			"策略里还没勾选国家：库已装好，在 config.json 的 geo.countries 里写上国家代码，再点一次下载即生成集合")
+	}
+	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.download", Target: "maxmind", Result: "ok",
+		Detail: map[string]any{"blocks": blocks, "build_date": buildDate, "built": resp.Built}})
+	writeJSON(w, http.StatusOK, resp)
+}

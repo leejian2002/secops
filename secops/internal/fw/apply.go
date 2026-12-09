@@ -1,0 +1,171 @@
+package fw
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// ApplyOpts 控制一次应用。
+type ApplyOpts struct {
+	Table   string
+	SnapDir string
+	DryRun  bool
+	Reason  string
+	Now     time.Time
+}
+
+// Result 是一次应用的结果。
+type Result struct {
+	SnapshotID string         `json:"snapshot_id"`
+	Table      string         `json:"table"`
+	Applied    bool           `json:"applied"`
+	DryRun     bool           `json:"dry_run"`
+	File       string         `json:"file"`
+	Counts     map[string]int `json:"counts"`
+	Warnings   []string       `json:"warnings,omitempty"`
+}
+
+// SnapshotMeta 是快照元数据。
+type SnapshotMeta struct {
+	ID        string         `json:"id"`
+	Table     string         `json:"table"`
+	CreatedAt time.Time      `json:"created_at"`
+	Reason    string         `json:"reason"`
+	Existed   bool           `json:"existed"`
+	Counts    map[string]int `json:"counts,omitempty"`
+}
+
+// Plan 只渲染不落地，用于 Web 预览与 CLI --dry-run。
+func Plan(rs Ruleset) (string, error) {
+	rs.DeleteFirst = TableExists(rs.Table)
+	return Render(rs)
+}
+
+// Apply 执行应用：快照 → 渲染 → nft -f → 校验。
+//
+// 失败语义：任何一步出错都返回错误，且内核里的旧规则保持不变（nft -f 是事务性的）。
+func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
+	res := Result{Table: opts.Table, DryRun: opts.DryRun}
+	if opts.Table != "" {
+		rs.Table = opts.Table
+	}
+	res.Table = rs.Table
+	res.Counts = rs.Counts()
+
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rs.Generated = now
+
+	existed := TableExists(rs.Table)
+	rs.DeleteFirst = existed
+	text, err := Render(rs)
+	if err != nil {
+		return res, err
+	}
+
+	// 先做 nft -c 语法校验：宁可什么都不做，也不要把半合法的规则交给内核事务
+	if opts.DryRun {
+		if err := Validate(rs); err != nil {
+			res.Warnings = append(res.Warnings, "dry-run 语法校验未通过: "+err.Error())
+		}
+	} else if err := Validate(rs); err != nil {
+		return res, fmt.Errorf("应用前语法校验未通过（内核未被改动）: %w", err)
+	}
+
+	id := now.Format("20060102T150405Z")
+	res.SnapshotID = id
+	snapPath := filepath.Join(opts.SnapDir, id)
+
+	if opts.DryRun {
+		tmp, err := os.CreateTemp("", "secops-plan-*.nft")
+		if err != nil {
+			return res, err
+		}
+		if _, err := tmp.WriteString(text); err != nil {
+			tmp.Close()
+			return res, err
+		}
+		tmp.Close()
+		res.File = tmp.Name()
+		res.Warnings = append(res.Warnings, "dry-run：未触碰内核，规则文件见 "+tmp.Name())
+		return res, nil
+	}
+
+	if err := os.MkdirAll(snapPath, 0o750); err != nil {
+		return res, err
+	}
+	before := ""
+	if existed {
+		before, err = Exec("nft", "list", "table", "inet", rs.Table)
+		if err != nil {
+			return res, fmt.Errorf("读取现有表失败（拒绝在没有回滚点的情况下继续）: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(snapPath, "before.nft"), []byte(before), 0o600); err != nil {
+			return res, err
+		}
+	}
+	meta := SnapshotMeta{ID: id, Table: rs.Table, CreatedAt: now, Reason: opts.Reason, Existed: existed, Counts: res.Counts}
+	mb, _ := json.MarshalIndent(meta, "", "  ")
+	if err := os.WriteFile(filepath.Join(snapPath, "meta.json"), mb, 0o600); err != nil {
+		return res, err
+	}
+	if err := os.WriteFile(filepath.Join(snapPath, "new.nft"), []byte(text), 0o600); err != nil {
+		return res, err
+	}
+
+	runFile := filepath.Join(snapPath, "apply.nft")
+	if err := os.WriteFile(runFile, []byte(text), 0o600); err != nil {
+		return res, err
+	}
+	res.File = runFile
+	if _, err := Exec("nft", "-f", runFile); err != nil {
+		return res, fmt.Errorf("应用失败（nft 事务已回退，旧规则未变）: %w", err)
+	}
+	if !TableExists(rs.Table) {
+		return res, fmt.Errorf("应用后校验失败：表 inet %s 不存在", rs.Table)
+	}
+	res.Applied = true
+	return res, nil
+}
+
+// Rollback 用快照恢复上一版。
+func Rollback(snapDir, id, table string) error {
+	dir := filepath.Join(snapDir, id)
+	metaB, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return fmt.Errorf("找不到快照 %s: %w", id, err)
+	}
+	var meta SnapshotMeta
+	if err := json.Unmarshal(metaB, &meta); err != nil {
+		return err
+	}
+	if table == "" {
+		table = meta.Table
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "before.nft"))
+	if err != nil && meta.Existed {
+		return fmt.Errorf("快照缺少 before.nft: %w", err)
+	}
+	var text string
+	if meta.Existed {
+		text = fmt.Sprintf("delete table inet %s\n%s", table, string(before))
+	} else {
+		text = fmt.Sprintf("delete table inet %s\n", table)
+	}
+	runFile := filepath.Join(dir, "rollback.nft")
+	if err := os.WriteFile(runFile, []byte(text), 0o600); err != nil {
+		return err
+	}
+	if _, err := Exec("nft", "-f", runFile); err != nil {
+		return fmt.Errorf("回滚失败: %w", err)
+	}
+	if meta.Existed && !TableExists(table) {
+		return fmt.Errorf("回滚后校验失败：表 inet %s 未恢复", table)
+	}
+	return nil
+}

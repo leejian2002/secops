@@ -1,0 +1,641 @@
+# secops — Linux 服务器开源安全软件（MVP 骨架 v0.1.0）
+
+面向单机 / 小规模 Linux 服务器的一体化安全套件：**病毒扫描与隔离** + **IP 情报封禁 / 白名单** +
+**fail2ban 与规则工厂** + **GeoIP 国家省级封禁** + **Web 管理面**。
+
+本仓库目前是 **可编译、可单测、可演练的骨架**，不是可直接上生产的成品。
+请先读下面的「已实现 / 未实现」清单再决定是否部署——我们刻意不把未完成的能力说成已完成。
+
+配套方案文档：`Linux服务器开源安全软件-可行性调研与方案完善.md`（§5 各模块详设、§13 两周 Spike 清单、
+风险编号 R1–R12）。本 README 里的 FR 编号与该文档一致。
+
+---
+
+## 1. 一分钟理解它做什么
+
+```
+              ┌──────────────── 唯一写防火墙的进程 ────────────────┐
+  ClamAV ───▶ │ secopsd (root, 无网络端口)                          │
+  ipset/nft ◀─│  · 独立表 inet secops，只做加法，不接管默认策略        │
+  fail2ban ◀─ │  · 每次变更：快照 → nft -f 原子应用 → 60s 待确认 → 自动回滚│
+  情报源    ─▶│  · JSONL 哈希链审计（改一条就断链）                   │
+              └───────────────┬────────────────────────────────────┘
+                              │ unix socket + SO_PEERCRED（只认 uid）
+                     ┌────────┴────────┐
+                secops CLI        secops web（非 root，只听 127.0.0.1，Bearer 令牌）
+```
+
+三条纪律（写在代码里，不只是文档）：
+
+1. **永不把自己关在门外**：`deny_covers_allow`（黑名单盖住白名单）直接拒绝应用；任何 apply 都有
+   60 秒确认窗口，超时自动回滚，且守护进程重启后会补做"倒计时丢失"检查（写到 `pending.json`）。
+2. **永不误删系统**：`av.action=delete` 在 `/bin /sbin /lib /lib64 /usr/bin /usr/sbin /usr/lib /usr/lib64
+   /usr/local/bin /usr/local/sbin /boot /etc /root /proc /sys /dev` 下一律降级为**隔离**（可还原权限、
+   属主、mtime）；隔离区 payload 权限 0000。
+3. **情报不越许可**：abuse.ch 数据只在本机运行时使用，不落公开库、不做再分发；GeoIP 用 DB-IP City Lite
+   （CC BY 4.0），展示处署名 `IP Geolocation by DB-IP`。
+
+---
+
+## 2. 快速开始（3 条命令看效果）
+
+```bash
+make check          # gofmt + go vet + go test -race（零第三方依赖，离线可跑）
+make build          # 产出 bin/secops
+./bin/secops env    # 探测：nft/ipset/clamdscan/fail2ban 是否存在、有无待确认变更
+```
+
+只读预演（**不改内核**，推荐先跑这个）：
+
+```bash
+./bin/secops fw plan --policy etc/policy/fw.json
+./bin/secops net conflict --allow-file allow.txt --deny-file deny.txt --json
+./bin/secops geo sample --out /tmp/sample.csv
+./bin/secops geo build --csv /tmp/sample.csv --country CN --key cn
+```
+
+服务器上装成服务，一条命令（含建账号、装二进制与 Web、装 unit、补 `api.allow_uids`、
+生成令牌、启动、自检）：
+
+```bash
+sudo bash deploy/install.sh            # 本地有这个包时
+sudo bash deploy/install.sh --url <二进制URL>   # 二进制不在本地时
+sudo bash deploy/uninstall.sh          # 卸载（默认保留 /etc/secops 与 /var/lib/secops）
+sudo bash deploy/uninstall.sh --purge  # 连配置和数据一起删
+```
+
+装完策略在 `/var/lib/secops/policy/fw.json`（守护进程读这一份），令牌 `/etc/secops/web.token`
+（0640 root:secops，因为 secops-web 以非 root 用户跑）。
+
+真正应用（生产上务必保留带外通道：云控制台 / 串口 / IPMI）：
+
+```bash
+secops fw apply                       # 落快照 → 原子应用 → 打印令牌与回滚命令
+secops fw confirm <token>             # 人或脚本在 60s 内确认
+# 没人确认时，用 systemd-run 保证到点回滚（不依赖守护进程存活）
+systemd-run --on-active=60s --unit=secops-guard --collect secops guard-watch --token <token>
+```
+
+Web 管理面：
+
+```bash
+# install.sh 已生成 /etc/secops/web.token 并 enable+start 两个服务；升级只需重跑同一条命令
+systemctl status secopsd secops-web
+# 浏览器打开 http://127.0.0.1:8443 ，把令牌粘到页头
+```
+
+---
+
+## 3. 已实现 / 未实现（诚实清单）
+
+### 3.1 已实现（有代码 + 有单测或演练脚本）
+
+| 能力 | 位置 | 状态 |
+|------|------|------|
+| CIDR 解析（含 `IP:port`、`[v6]:port`）、聚合去重、双向冲突检测（前缀树） | `internal/netutil` | 单测覆盖 |
+| 区间转最少 CIDR（GeoIP 核心算法，v4/v6） | `internal/netutil.RangeToPrefixes` | 单测验证覆盖等价性 |
+| nft 规则渲染（独立表 `inet secops`、allow 链 -200 先于 deny 链 -100、`allow_only` 兜底丢弃） | `internal/fw` | 单测覆盖 |
+| 变更事务：快照 → `nft -f` 原子应用 → `pending.json` → 60s 确认 / 自动回滚 / 重启补检 | `internal/fw` `internal/rollback` `internal/policy` | 单测覆盖过期回滚与幂等 |
+| JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
+| 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
+| 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
+| GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
+| fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex） |
+| 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
+| 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
+| 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
+| 重启自愈与巡检：apply/rollback 落盘 `active.nft`（内核真实规则 dump）；`secopsd` 启动 `Boot` 恢复被清掉的表、回滚超期变更；`guard.reconcile_seconds`（默认 30s）巡检，网桥漂移只告警 | `internal/reconcile` `internal/fw/active.go` | 单测覆盖可恢复判定、漂移、超期 pending；真机验证见 spike 12 |
+| 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
+| 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）；本机验证收发与拒绝明文路径，见 6.7.8 |
+| API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + Bearer 令牌反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 编译通过，未做端到端启动验证（见 3.2 第 8 条） |
+| systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
+
+### 3.2 未实现（明确缺口，按优先级）
+
+1. ~~**ipallow 的端口级作用域（FR-14）**~~：已补齐（见 3.1 与 6.3）。剩余边界：端口白名单只作用于**宿主 input**，
+   容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
+2. **ClamAV 自动安装/版本追平**：`av install` 未实现（需要按发行版判断包管理器与 LTS 源），
+   当前只调用已安装的 `clamdscan`/`clamscan`。
+3. **定时全盘扫描 / 10 分钟增量目录扫描 / 病毒事件即时告警**：只有 `secops av scan` 单次执行 + 隔离；
+   调度器（timer + 增量 mtime/cTime 游标）与"发现病毒立刻报警"尚未接线。
+   （运行日报/周报/月报的定时与投递已实现，见 6.7；那是巡检报告，不是病毒事件告警，两者不要混。）
+4. **AI 规则工厂**：只有 fail2ban 模板与"干跑必须命中"的硬闸门，日志聚类 + LLM 生成 filter +
+   人工审核 + 影子期尚未实现。
+5. **防火墙缺则安装**：`fw install` 未实现（只做探测与提示）。
+6. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
+7. **举报站**：只有独立 PRD（`../恶意IP举报站-PRD.md`），没有代码。定位是**独立立项**，不与本仓库耦合。
+8. **端到端启动验证缺口**：本轮开发环境没有 `nft`/`ipset`/`clamd`/`fail2ban`，且以非 root 演练，
+   因此 `fw apply`（真实写内核）、`secopsd`/`secops web` 的常驻启动、SMTP 成功发信**都未做真机验证**
+   （报告模块已在非 root 临时根下跑通 daemon 调度、归档、webhook 投递与"拒绝明文 SMTP"三条路径）；
+   这部分由 `../spike/` 脚本在具备条件的主机上首跑确认。
+
+---
+
+## 4. 目录结构
+
+```
+secops/
+├── go.mod                 # module secops, go 1.21, 零第三方依赖
+├── Makefile               # check/build/arm64/dist/install/uninstall
+├── cmd/secops/            # CLI 入口（main.go 命令分发；web.go 管理面）
+├── internal/
+│   ├── netutil/           # CIDR 解析/聚合/前缀树/区间转前缀/冲突
+│   ├── config/            # JSON 配置 + 硬校验 + Rebase（演练目录）
+│   ├── audit/             # 哈希链审计
+│   ├── store/             # state.json 原子读写 + 进程锁
+│   ├── fw/                # nft 后端探测、渲染、应用、快照
+│   ├── rollback/          # 待确认状态 + 超时回滚
+│   ├── policy/            # 策略编译 + 变更事务（CLI 与 API 共用）
+│   ├── av/                # 引擎探测、扫描、处置决策、隔离区
+│   ├── intel/             # 情报拉取/清洗/异常拒绝
+│   ├── geo/               # GeoIP CSV → 集合（含合成样本）
+│   ├── f2b/               # fail2ban 参数校验/模板渲染/干跑
+│   └── api/               # unix socket API + SO_PEERCRED 鉴权
+├── etc/                   # config.json、policy/fw.json 样例
+├── deploy/                # systemd units、nft 参考规则集、fail2ban 模板说明
+└── web/index.html         # 管理台单页（无外部依赖、无 CDN）
+```
+
+---
+
+## 5. 主要配置项（`etc/config.json`）
+
+| 键 | 作用 | 安全默认 |
+|----|------|----------|
+| `guard.confirm_seconds` | 变更确认窗口，超时自动回滚 | 60（允许 10–600） |
+| `guard.reconcile_seconds` | 巡检间隔：表被清掉/重启丢规则时自动恢复 | 30（0 关闭，最大 600） |
+| `guard.rescue_ips` | 应急白名单，清洗情报时永不封自己 | `[]`，建议填运维出口 IP |
+| `av.action` | 命中处置：`quarantine`/`delete`/`alert` | `quarantine`（系统路径下 delete 会降级） |
+| `intel.min_prefix_bits` | 拒绝比该长度更短的网段（防 `/0` 全网封禁） | 8 |
+| `intel.feeds[].license` | 该源的许可备注，写进审计与导出 | 样例里两条默认 **disabled**，需自备 Auth-Key 并接受 ToS |
+| `geo.mode` | `deny-only`（封这些国家）/ `allow-only`（只允许这些国家） | `deny-only` |
+| `api.allow_uids` | 允许连 unix socket 的 uid | `[0]`（root）；`secops-web` 的 uid 需加入 |
+| `web.listen` | 管理面监听地址 | `127.0.0.1:8443`，**校验强制回环**，填 0.0.0.0 会拒绝启动 |
+
+---
+
+## 6. 与方案文档的映射（关键 FR）
+
+| FR | 需求 | 本骨架状态 |
+|----|------|-----------|
+| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ❌ 未实现（有 1.4 LTS 口径与 3GiB 内存结论） |
+| FR-03/04 | 全盘周扫、目录 10 分钟增量扫 | ❌ 未实现（只有单次 `av scan`） |
+| FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级），告警未接 |
+| FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
+| FR-13/14 | 国家省市黑白名单、冲突检查、端口级 allow | ✅ 冲突双向检查（含端口白名单被黑名单覆盖）；✅ per-port 集合 + 守卫链 |
+| FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板（含 3 条自建漏扫/蜜罐/坏爬虫）+ 干跑闸门已做；AI 生成未做 |
+| FR-20 | 无防火墙则安装 | ❌ 未实现（仅探测提示） |
+| FR-21..24 | Web 管理面 | ⚠️ 单页 + 只读状态 + 策略预览/应用/确认/回滚 + 审计查看 |
+| FR-25 | Docker 容器端口治理 | ✅ `fwd_in`/`fwd_out`（forward priority -10）+ 探测 0.0.0.0 发布端口并告警 |
+
+---
+
+## 6.3 端口级白名单与容器端口治理（FR-14 / FR-25）
+
+### 场景一：22 端口只给运维 IP、6379 绝不出网
+
+```json
+{
+  "allow": ["203.0.113.7/32"],
+  "allow_ports": [
+    {"port": 22, "proto": "tcp", "note": "运维 SSH"},
+    {"port": 5432, "cidrs": ["10.8.0.0/24", "fd00:8::/48"], "note": "只给应用网段"}
+  ],
+  "deny_ports": [{"port": 6379, "note": "redis 绝不外露"}]
+}
+```
+
+生成三条链，按优先级 -300 → -200 → -100 依次执行：
+
+```nft
+chain ingress_port_guard {            # priority -300，最先执行
+  type filter hook input priority -300; policy accept;
+  iif lo accept
+  ct state established,related accept # 必须有，否则 apply 会切断在用 SSH
+  ip saddr != @ap_22_tcp4 tcp dport 22 counter drop
+  ip saddr != @ap_5432_tcp4 tcp dport 5432 counter drop
+  tcp dport 6379 counter drop
+}
+```
+
+要点：**端口守卫会绕过全局白名单** —— `allow` 里的 IP 访问 6379 一样被丢（这是"关端口"的正确语义，
+`fw plan` 会打警告）；`allow_ports` 省略 `cidrs` 时自动回退全局 `allow`；只写单栈地址会警告"另一族不受限制"。
+
+### 场景二：Docker 容器端口
+
+`docker run -p 8080:80` 的流量经 `nat PREROUTING` 的 DNAT 改写后走 **forward**，宿主 `input` 链完全看不到 ——
+只做 input 链的防火墙会让人误以为端口已受保护。开启 `docker` 段后由 forward 链接管：
+
+```json
+"docker": { "enabled": true, "ifaces": ["docker0"], "egress_deny": true }
+```
+
+```nft
+chain fwd_in {   # 入向：container 的 tcp/80 由内网 IP 发起，源地址就是真实客户端
+  oifname { "docker0" } ip saddr @intel4 counter drop
+  oifname { "docker0" } ip saddr != @allow4 counter drop   # 仅 allow_only 时生成
+}
+chain fwd_out {  # 出向：只封黑名单，绝不做白名单（否则容器断网断 DNS）
+  iifname { "docker0" } ip daddr @intel4 counter drop
+}
+```
+
+必须知道的四条：
+
+1. **`priority -10` 是硬要求**：Docker 把规则插在 `filter`/`forward` 的 priority 0，同优先级顺序不可控。
+2. **不要往 `DOCKER-USER` 插规则**：Docker 重启会重排，且脱离 secops 快照回滚。
+3. **按容器内端口认端口**：DNAT 之后宿主 `8080` 已不存在，容器侧看到的是 `tcp dport 80`；
+   所以 `deny_ports` 只作用于宿主 input，容器端口要靠 `docker` 段 + 镜像自身配置。
+4. **边界**：`--network host` 容器走 input 链、无需 docker 段；k8s/CNI 动态网桥（`cni0`/`cali*`）不在自动发现范围，
+   需手动写 `ifaces`；容器东西向（A 容器访问 B 容器）不受管。
+
+自查：
+
+```bash
+secops env | jq .docker          # 网桥名、容器数、对外发布端口
+secops fw plan                   # 未开 docker 但存在 0.0.0.0 发布端口时，会在 docker.unmanaged_public_ports 里列出
+```
+
+---
+
+## 6.4 重启、docker 重启与管理入口白名单
+
+### 故障矩阵（reboot / docker restart 之后到底会怎样）
+
+| 事件 | 内核里发生什么 | 本产品行为 | 残留风险 |
+|------|----------------|-----------|----------|
+| 服务器 reboot | nft 规则**不持久化**，`inet secops` 整个消失 | `secopsd` 启动即 `Boot`：用 `active.nft` 重新 `nft -f`，审计记 `reconcile.restore` | secopsd 起来前的几十秒是空窗，需云安全组兜底 |
+| reboot 时确认窗口没走完 | `pending.json` 倒计时停在半路 | `Boot` 判定超期 → 先回滚到上一版 → 再恢复；未超期则不动内核，等确认 | 时钟剧烈跳变时判定偏保守（倾向回滚） |
+| `systemctl restart docker` | Docker 重建自己的 `DOCKER*` 链（filter/forward priority 0） | 我们的 `inet secops` 不受影响；`fwd_in`/`fwd_out` 在 priority -10 仍先执行 | 无（除非网桥名变了） |
+| 新建/重建 docker 网络 | 网桥名可能 `br-1a2b` → `br-9f8e` | 巡检比对 `active.json` 里的网桥列表，写 `reconcile.drift` 审计 | **只告警不改规则**：需人把新网桥写进 `docker.ifaces` 再 apply |
+| 有人 `nft flush ruleset` | 所有表都没了 | 30s 巡检发现表缺失 → 按 `active.nft` 自动恢复 | 最多 30s 空窗（`guard.reconcile_seconds` 可调） |
+| reboot 后 docker 自己起不来 | 容器全 Down，`docker0` 可能不在 | 不阻塞：宿主规则照常恢复，forward 链对不存在的网桥是空匹配 | 容器业务不可用（与本产品无关） |
+
+自查与自愈：
+
+```bash
+secops fw reconcile                 # 只读：表在不在、有无落盘规则、pending 是否超期、网桥是否漂移
+sudo secops fw reconcile --boot     # 自愈：回滚超期变更 + 恢复被清掉的表
+journalctl -u secopsd | grep -E "reconcile|boot"   # 启动自愈与巡检留痕
+```
+
+三条部署纪律：
+
+1. **不要再写 `nftables.service` 去加载本表**（会与 secopsd 抢写，回滚失效）；本表由 secopsd 独占。
+2. **`docker.ifaces` 写死网桥名**，别依赖自动发现（自动发现只用于首装引导）；给 docker 配 `bip`/`default-address-pools` 固定网段。
+3. **云安全组保留 22 放行**，作为"本机规则写错"的最后一道外网闸门。
+
+> 诚实的结论：做不到"确保"，只能做到"**可恢复 + 可判定**"。仍可能锁死你的三个点：secopsd 启动前的空窗、规则本身写错（`allow_only` 把运维 IP 判错）、`active.nft` 丢失 —— 分别靠云安全组、`rescue_ips` + 控制台、备份兜。
+
+### 管理入口怎么识别、要不要加白
+
+```bash
+secops peers     # 在正在 SSH 的会话里跑：输出真实来源 IP + 云厂商 + 控制台提示
+```
+
+原理：读 `/proc/net/tcp{,6}` 中"连到本机 22 且 ESTABLISHED"的远端地址（`/proc` 用 32 位小端十六进制，`10.0.0.5` 写作 `0500000A`），叠加 `SSH_CONNECTION` 与 `/sys/class/dmi/id/*` 判断厂商，不发任何网络请求。
+
+三条结论：
+
+1. **控制台/VNC 不需要也不能加白**：云厂商的 VNC/串口控制台走管理网或带外（IPMI/iDRAC/串口），不经过 guest 防火墙；公网形态（阿里云 Workbench、腾讯云 OrcaTerm、AWS Instance Connect）源 IP 不固定且未公布。把它们当**带外救火通道**，不是白名单对象。
+2. **要加白的是"你从哪连过来"**：跳板机/办公出口 IP，放进 `guard.rescue_ips`（清洗情报时永不封自己）+ 策略 `allow`；出口 IP 会变时用 `guard.emergency_ttl_hours` 应急窗口，别写死。
+3. **不要照云助手 agent 加白**：阿里云 Assistant / 腾讯云 ti-agent 走 `100.64.0.0/10`（CGNAT）或厂商内部地址，同一 IP 不可复现；`peers` 遇到 `100.64.` 会明确警告。
+
+上线顺序：`secops peers` → 跳板 IP 写入 `rescue_ips` 与 `allow` → `secops fw plan` 确认 `deny_covers_allow` 为空 → `fw apply` → **保持当前 SSH 会话别退**，另开窗口验证能登录 → `fw confirm`。任一步失败，等 60s 自动回滚或 `fw rollback`。
+
+---
+
+## 6.5 容器暴露面建议闭环（新容器自动发现 → Web 待确认 → 确认窗口）
+
+回答"新部署一个对外服务的容器，它能不能被自主发现并提交到 Web 上等人确认"：能，已经把整条链路跑通在真机上。
+
+### 6.5.1 链路
+
+```
+docker ps / --network host / CNI 设备
+      ↓ 每 suggest.scan_seconds（默认 60s，daemon 内 go suggest.Watch）
+suggestions.json（带稳定 ID = sha1(kind|key)[:10]，Merge 保留 accepted/dismissed 与 first_seen）
+      ↓ GET /api/v1/suggestions          （Web 面板"容器暴露面建议"）
+      ↓ POST /api/v1/suggestions/accept  （= CLI: secops suggest accept --id X）
+policy/overlay.json（机器可写的增量层，只追加 deny_ports/allow_ports/extra_ifaces/enable_docker）
+      ↓ 编译 → policy.Apply
+60s 确认窗口（pending token；到点未确认自动回滚到上一版快照）
+```
+
+四条语义边界（刻意这么设计）：
+
+- **只写建议，永不改规则**。扫描线程没有写内核的权限路径；接受动作必须由人点，且仍然走 60s 确认窗口。
+- **`manual` 类不允许一键接受**（`--network host` 容器、CNI 设备、`k8s` 网桥）：返回 `ErrManual`，只给文案"端口由 input 链管辖，forward 段无效 / 请手工写规则"。这类东西自动纳管等于自动封死业务。
+- **已覆盖就不提示**：同 `proto/port` 已在 `deny_ports` 或 `allow_ports` 里 → 视为已覆盖；`docker.enabled && allow_only` 时不再提示端口（由 forward 链统一治理）。
+- **消失即清理**：容器停掉后再扫，open 项自动删除；已 accepted/dismissed 的保留 30 天供追溯。
+- **同端口双栈去重**：`0.0.0.0` 与 `[::]` 两条发布记录合并为一条建议（否则会出现两条同 ID 建议）。
+
+### 6.5.2 真机验证记录（Ubuntu 6.8 / nft 1.0.9 / docker 27.5.0，10+ 生产容器）
+
+| 验证项 | 做法 | 结果 |
+|--------|------|------|
+| 端口发现 | `secops suggest scan` | 17 条 high（6832/udp、5778、16686、54321、3306、8080、50000、2010…），带容器名 |
+| 双栈去重 | 修复后重扫 | items=17，uniq_ids=17（修复前同端口两条同 ID） |
+| 新容器自主发现 | `docker run -p 18443:80` 后扫描 | 新增 `d71c99fd2e` "容器端口 18443/tcp 对外暴露（sc-demo → 容器 80）" |
+| 停容器自动清理 | 删容器后扫描 | 18443 残留 0 条，open 回到 17 |
+| `--network host` 识别 | `--network host` 起容器 | `env.docker.host_network=["sc-host"]`；建议 kind=host_network / severity=medium / action=manual（拒绝一键接受） |
+| `nft -c` 语法闸门 | `sudo secops fw plan` | `nft_check:"ok"`（真实 nft 1.0.9 解析 15 条网桥、1 条 manual deny、端口白名单） |
+| 规则真实生效 + 命中计数 | 隔离 netns（veth 10.9.0.1/10.9.0.2，netns 内监听 18080） | 施加上下文 200 → 施加后 000（丢弃）；`tcp dport 18080 counter packets 4 bytes 240 drop` |
+| Web/API 接受闭环 | netns 内起 daemon（unix socket），POST scan/accept | overlay 落 `deny_ports 18443`，内核出现 `tcp dport 18443 ... drop`，返回 pending token（deadline +60s，actor=web） |
+
+真机验证纪律：所有 apply 都发生在 `ip netns` 里（nft 表随 netns 删除一起消失），线上 `inet` 表与 SSH 2509 全程未动。
+
+### 6.5.3 用法
+
+```bash
+secops suggest list                       # 当前待确认（JSON）
+secops suggest scan                       # 立刻扫一次（daemon 也会周期性扫）
+secops suggest accept --id d71c99fd2e --dry-run   # 先看会加什么
+secops suggest accept --id d71c99fd2e --cidrs 10.8.0.0/24   # 只放行应用网段（否则全局 deny）
+secops suggest accept --id d71c99fd2e     # 写 overlay + apply，进入 60s 确认窗口
+secops fw confirm <token>                 # 确认，不确认就到点自动回滚
+secops suggest dismiss --id X             # 忽略（保留 30 天）
+```
+
+Web 面板："容器暴露面建议" → 扫描 / 接受（二次 confirm，接受后展示 pending token）。
+
+### 6.5.4 已知边界（没做的）
+
+- **k8s/CNI 只识别不纳管**：`cni0`/`flannel.1`/`vxlan.calico`/`cilium*`/`cali*`/`podman0` 会被发现并提示，一律 `manual`。
+- **端口与 `deny_ports` 不是自动双向联动**：建议只是"建议"，不会因为容器删了就把 deny 规则删掉（overlay 只追加；撤销要人改 `overlay.json` 再 apply）。
+- **`docker.enabled` 仍需人开**：扫到网桥只会提示"未纳入规则集"，不会自动 `enable_docker`（自动开等于自动改变 forward 语义）。
+- **只在 Linux + nft 后端**：`iptables` 后端不提供建议闭环（`nft -c` 校验同理）。
+
+## 6.6 docker 网络重建后的治理（清理失效网桥 / 纳入新网桥）
+
+docker 重建网络时，网桥名会从 `br-old` 变成 `br-new`。这时会出现两种"看起来没事、其实治理范围已经错了"的状态：
+
+| 现象 | 内核里是什么 | 后果 |
+|------|--------------|------|
+| 旧网桥 `br-old` 已经不存在，但策略里还写着 | 规则还在，`iifname "br-old"` 永远不命中 | 不是漏洞，但盘点治理范围时会误判成"已覆盖" |
+| 新网桥 `br-new` 已起来，策略里没有 | 该网桥上的容器流量完全不受 secops 治理（链在、规则在、就是不命中） | 真实防护缺口 |
+
+**默认不会自动建规则**：新网桥只会变成一条 `new_iface` 建议（`suggest.scan` 周期产出），必须人点"纳入"。想让它自动跟，把 `suggest.auto_add_ifaces` 设为 `true`：daemon 会自动接受 `new_iface` 类建议，但仍然写 overlay + 走 60 秒确认窗口，不确认照样回滚；端口、host 网络、CNI 永远不会自动处理。
+
+### 6.6.1 CLI
+
+```bash
+secops docker list                       # 策略网桥 vs 主机网桥 vs 失效/未纳入
+secops docker attach --dry-run           # 看会纳入哪些
+secops docker attach                     # 纳入"全部"未纳管网桥（会打开 docker 段）
+secops docker attach -ifaces br-a1b2c3d4e5f6   # 只纳入点名的那一个
+secops docker prune --dry-run            # 看会清理哪些
+secops docker prune                      # 清理"全部"已失效的 docker 网桥
+secops docker prune -ifaces br-old       # 只清理点名的那一个
+```
+
+### 6.6.2 Web（`/api/v1/docker/*`）
+
+- `GET /api/v1/docker/networks` → `{view:{policy_ifaces, live_ifaces, stale, missing, host_network, cni, enabled}, auto_add_ifaces, scan_seconds}`
+- `POST /api/v1/docker/attach`（body 可带 `{"ifaces":[...]}`，不传即全部未纳管的）
+- `POST /api/v1/docker/prune`（body 可带 `{"ifaces":[...]}`，不传即全部已失效的）
+
+面板"docker 网络治理"里两个按钮直接对应后两个接口，都带二次确认，执行后回显 pending 令牌。
+
+### 6.6.3 安全边界（为什么这样设计）
+
+1. **只改 overlay，不改 `fw.json`**：`overlay.json` 新增 `drop_ifaces`（减法），语义是"编译时视同不存在"，人写的策略文件一个字节都不动。
+2. **清理前必须复核**：`prune` 会对每个网桥重新 `docker.Detect()`，只要它还在（或 docker 不可达），一律拒绝——防止把刚被重建回来的活网桥从编译视图里抹掉，静默丢治理。
+3. **只认 docker 自有网桥**：只有 `docker0` 与 `br-*` 参与"失效"判定，人手写的 `eth1`/`bond0` 不会被误删。
+4. **批量而不是逐条**：每次 apply 都开一个 60 秒确认窗口，逐条点会互相阻塞（第二次 apply 被"存在未确认变更"拒绝），所以做成一次批量变更、窗口只开一次。
+
+### 6.6.4 真机验证（2026-11-21，47.105.44.184）
+
+```
+docker network create sc-net-a        → 新网桥 br-27eb1e16f1f9（宿主 15 个未纳管网桥）
+POST /api/v1/docker/attach {"ifaces":["br-27eb1e16f1f9"]}
+   → added=1，pending=90f1…，netns 内规则出现 12 行含该网桥，overlay 写入 extra_ifaces + enable_docker=true
+docker network rm sc-net-a            → 宿主上网桥已消失
+POST /api/v1/docker/prune {"ifaces":["br-27eb1e16f1f9"]}
+   → removed=1，netns 内该网桥规则行数 0，overlay 写入 drop_ifaces
+secops docker prune -ifaces docker0   → 拒绝："网桥 docker0 仍然存在，拒绝移除（可能刚被重建）"
+```
+
+> 验证时的一个真实约束：`/sys/class/net` 跟随进程所在 netns，所以在隔离 netns 里跑 daemon 会"看不见"任何网桥。因此测试里发现环节在宿主 namespace 做（只读），nft 变更放在 netns 里做（表随 netns 消失）。生产环境 daemon 跑在宿主 namespace，没有这个问题。
+
+## 6.7 运行日报 / 周报 / 月报（Web 上分别设置接收人）
+
+### 6.7.1 它解决什么
+
+运维真正需要的不是又一块大盘，而是"每周一早上有一封邮件告诉我：这台机器上周有没有被改过、
+规则还在不在、有没有新容器把端口暴露到公网"。所以报告是**纯只读统计**：
+
+- 数据来源：`policy/fw.json` + `overlay.json` + `suggestions.json` + `audit.jsonl` + nft counter + `docker ps`；
+- 不改规则、不触发 apply、不进确认窗口；
+- 三种粒度各自独立：可以只开日报、只给一个人发；也可以周报发给团队、月报发给 IT。
+
+### 6.7.2 配置放在哪（为什么不写 config.json）
+
+| 文件 | 内容 | 谁改 |
+|---|---|---|
+| `/etc/secops/config.json` | `report.enabled` / `timezone` / `keep_days` / `allow_plain_smtp`，以及 SMTP 凭据 | 人，手工编辑 |
+| `<root>/report-plan.json` | 日报/周报/月报各自的 `enabled`、`at`、`recipients`、`channels`、`subject`、`include_names` | Web 管理台 / `secops report set` |
+| `<root>/report-state.json` | 每种报告"上次发到哪一期"，用于防重复 | 程序 |
+| `<root>/reports/` | 归档的 Markdown 原件（`daily-2026-11-20.md` 等），按 `keep_days` 清理 | 程序 |
+
+和 `overlay.json` 同一个理由：`config.json` 是人的声明（含密码、排版、注释性字段），
+程序回写它迟早出事。所以"发给谁、几点发"这类经常改的东西单独一份文件，改一次记一条审计
+（`report.plan.update`）。
+
+### 6.7.3 时间窗与触发（说清楚，避免"日报统计的是哪一天"这种扯皮）
+
+| 类型 | `at` 格式 | 触发点 | 窗口 |
+|---|---|---|---|
+| 日报 | `08:30` | 每天该时刻 | 前一日 00:00 → 当日 00:00 |
+| 周报 | `MON 08:30`（MON..SUN 或 1..7） | 每周该时刻 | 上次同一触发点 → 本次（默认即上周一→本周一） |
+| 月报 | `1 08:30`（1..28） | 每月该日该时刻 | 上月同一日 → 本月同一日（`1` 即自然月） |
+
+月报的日期刻意只允许 1..28：29/30/31 在二月排不出来，"这个月没有月报"是最难排查的故障。
+
+窗口 Key 用**起始日**（`2026-11-20` / `2026-11-13` / `2026-10`），不用 ISO 周号：
+周报允许任意星期几触发，`11-13~11-20` 硬标成 W47 会让人以为覆盖 11-16~11-22。
+
+### 6.7.4 CLI
+
+```bash
+secops report status                      # 计划 + 通道告警 + 最近发送 + 归档列表
+secops report gen daily -dry-run -stdout   # 只渲染，不发送（先看内容对不对）
+secops report gen daily                    # 归档 + 按计划通道发送
+secops report gen daily -force             # 同一期已经发过，强制重发
+secops report gen weekly -dry-run -config /etc/secops/config.json
+
+# 设置（也可以全在 Web 上点）
+secops report set --kind daily -enable -at "08:30" \
+  -to "ops@example.com,oncall@example.com" -channels file,mail
+secops report set --kind monthly -at "1 09:00" -to "it@example.com" -channels file,mail
+```
+
+`-dry-run` 不归档、不写 state、不投递；判定口径就是"先 dry-run 看一遍，再发"。
+
+### 6.7.5 API 与 Web
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/v1/reports` | 计划 + 告警 + 最近发送 + 归档列表 |
+| POST | `/api/v1/reports/plan` | 改某一类的 `enabled`/`at`/`recipients`/`channels`/`subject`/`include_names` |
+| POST | `/api/v1/reports/run` | `{"kind":"daily","dry_run":true}` 预览；`false` 真发 |
+| GET | `/api/v1/reports/archive?name=daily-2026-11-20.md` | 读归档原文（限归档目录内的 .md 基名） |
+
+Web 管理台新增"运行报告"面板：三张卡片（日报/周报/月报），各自有
+**启用开关、发送时间、接收人（多行邮箱）、通道勾选（落盘/邮件/webhook）**，
+外加「预览」「立即发送」。「立即发送」会弹二次确认并列出接收人——因为它真的会发邮件。
+
+### 6.7.6 安全与投递边界
+
+1. **默认不外发**：三种报告出厂都是 `enabled=false`、通道只有 `file`。发给谁是安全决策。
+2. **明文 SMTP 默认拒绝**：25 端口要显式 `report.allow_plain_smtp=true`；587 必须 STARTTLS 成功，
+   服务器不支持 STARTTLS 就**拒绝发送并报错**（不用 `smtp.SendMail` 的静默降级）。
+3. **只支持邮箱**：手机号/IM 需要额外凭据与通道，本版不假装支持；接收人做 CRLF 与域名校验，
+   单据上限 50 人（防把 SMTP 配额打爆、防误粘全公司邮箱）。
+4. **报告脱敏**：不写 allow/deny 的具体 IP（只给条数），不写令牌与 SMTP 密码；
+   容器名/网桥名默认打码成"未纳管网桥#1"，需要时才开 `include_names`。
+5. **幂等**：同一窗口 Key 只发一次；失败最多重试 3 次（间隔 ≥10 分钟）后停止并留审计，
+   不把对方 SMTP 打成黑名单。
+6. **部分成功不重试**：`partial`（例如归档成功、邮件失败）视为已发送，避免重复打扰；
+   修好通道后 `secops report gen <kind> -force` 重发，审计里能看到 `partial` 与失败原因。
+
+### 6.7.7 报告里写什么
+
+一句话结论（按高/中/低排序的待办）→ 关键指标表（每行标注口径）→ 防火墙（后端、表、规则条数、
+命中 TOP5）→ 策略规模（只出计数）→ 容器与网桥（失效/未纳入）→ 待确认建议 → 审计（窗口事件数、
+失败数、链校验）→ 需要处理 → 口径与未覆盖。
+
+两处刻意写进正文的"丑话"：
+
+- **nft counter 是累计值**（自最近一次 apply 起算），不是本窗口增量；窗口内变更量看审计事件；
+- **周报/月报没有逐日趋势**（没有历史采样库），是"窗口内审计事件 + 当前快照"的汇总。
+
+### 6.7.8 已验证 / 未验证（本机，2026-11-21）
+
+已验证（`--root /tmp/scr`，非 root，本机无 nft/docker）：
+
+```
+report status                          → 默认计划（三份均关闭、仅 file）
+report set --kind daily -enable ...    → 写入 report-plan.json，告警："mail 通道缺 notify.smtp_host"
+report gen daily -dry-run -stdout      → 完整 Markdown，窗口 2026-11-20，无 nft 时如实降级
+report gen daily                       → 归档 reports/daily-2026-11-20.md，state 记 partial（mail 缺配置）
+report gen daily（第二次）             → skipped："这一期（2026-11-20）已经发过"
+daemon 起来后 30s 内                  → 到点自动生成，state.trigger=schedule
+POST /api/v1/reports/plan             → 改周报为 FRI 18:00 + 两个接收人，审计留痕
+POST /api/v1/reports/plan（坏邮箱）    → 400："接收人不是邮箱地址"
+POST /api/v1/reports/plan（31 号）     → 400："monthly 的日期必须是 1..28"
+webhook 通道                          → 假 HTTP 服务收到 3167 字节 JSON（kind/window/subject/markdown）
+mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS，已拒绝明文投递"
+```
+
+未验证（必须写进验收报告）：
+
+- **真实 SMTP 投递成功路径**：只在"拒绝明文"这条路径上验过，需要用真实 587/465 服务器跑一次；
+- **Web 面板点击回归**：只有静态页 + JS 语法检查，没有浏览器点击测试；
+- **真机（47.105.44.184）上的报告内容**：本机无 nft/docker，规则条数、命中 TOP、网桥对照三节在真机上还需跑一遍；
+- **月报跨月边界**：单测覆盖窗口计算，但没有跨月实际触发。
+
+## 6.8 情报源与地理库：让用户自己注册、回填 key
+
+这条链解决一个现实问题：AbuseIPDB、abuse.ch、MaxMind 都不是"装上就能用"的源，它们要的是**用户自己**去注册、拿到属于自己的 key。让人去 SSH 改 config.json，等于大多数用户永远不会开这些源。所以 Web 上直接给注册入口，粘回 key 就当场拉一次验证。
+
+### 6.8.1 三个源的形态差异（都走同一条管线，但头不一样）
+
+| 源 | 要什么 | 请求头 | 返回 |
+|---|---|---|---|
+| `spamhaus-drop` | 不需要 | — | 文本，CIDR |
+| `abuse-ssl-blacklist` | abuse.ch Auth-Key（auth.abuse.ch 个人资料页生成，一个 key 通用于 URLhaus/MalwareBazaar/SSLBL） | `Auth-Key` | 文本，`IP:端口` |
+| `abuseipdb-blacklist` | AbuseIPDB API Key（Account → API） | `Key` + `Accept: text/plain` | 文本，一行一个 IP |
+
+`config.Feed` 为此加了三个可选字段：`auth_header`（key 放哪个头，留空=同时发 `Auth-Key` 与 `Authorization: Bearer`）、`accept`、`register_url`（有值 = 这个源必须自备 key，界面才出现"去注册"）。`Parse` 也顺手兼容了 `IP:端口`（SSLBL 的实际格式），端口不当情报。
+
+### 6.8.2 回填流程（Web 三步）
+
+1. 点「去注册 / 取 key」→ 在对方站点注册、生成 key（我们**不代持账号、不内置任何共享 key**）。
+2. 粘进输入框 → 「保存并验证」。
+3. secops 立刻向该源拉一次，回来告诉你保留/新增/移除多少条；失败就把对方的状态码翻成人话（401 = key 不对，429 = 配额或限流）。
+
+填了 key 默认启用；也可以只启用不填（`spamhaus-drop` 这种不需要 key 的源）。
+
+### 6.8.3 东西存在哪（为什么不写 config.json）
+
+`/etc/secops/config.json` 是 0640 root:secops 的基线文件，守护进程只有读权限。为了存一个 key 去把它改成可写，是把"配置基线"变成"高频写目标"，不划算。所以：
+
+- `/var/lib/secops/intel-feeds.json`（0600）：每个源的 `auth_key` 与 `enabled`
+- `/var/lib/secops/maxmind.json`（0600）：MaxMind 的 `account_id` / `license_key`
+- `/var/lib/secops/geo/geolite2-country.csv`（0644）：转换后的地理库
+
+**优先级：这两个覆盖文件 > config.json。**出问题删掉文件就回到基线，不用 diff 主配置。界面与接口只回显 key 尾 4 位，审计日志记的也是 `****abcd`。
+
+### 6.8.4 MaxMind GeoLite2：为什么下载 CSV 而不是 mmdb
+
+读 `.mmdb` 要第三方库（maxminddb-golang），和"零第三方依赖"的红线冲突。MaxMind 同时发布 CSV 包，用标准库 `archive/zip` + `encoding/csv` 就能解：读 `Locations-en.csv` 建 `geoname_id → 国家` 映射，读 `Blocks-IPv4/IPv6.csv` 把 `network`（本来就是 CIDR）换算成首/末地址，输出成 secops 自己的 CSV 列序，下游 `geo.Build` 一行不改。
+
+下载同时支持两种鉴权：填了 Account ID 走 basic auth + 永久链接；只填 License Key 走旧的 `geoip_download?...&license_key=` 口子（MaxMind 仍在重定向支持）。下载完若 `geo.countries` 已点名国家，顺手把集合写进 `state.geo`（**规则要再应用一次才生效**），没点名就只装库。
+
+许可：GeoLite2 需免费账号，使用与再分发受 MaxMind EULA 约束，界面与文档保留 `GeoLite2 data created by MaxMind, available from https://www.maxmind.com`。对方有每日下载次数限制，界面文案明说"点一次就够"。
+
+### 6.8.5 API
+
+```
+GET  /api/v1/intel/feeds       源清单（含 has_key / key_hint / 条数 / 上次错误）
+POST /api/v1/intel/key         {name, auth_key?, enabled?}  回填并落盘 0600
+POST /api/v1/intel/sync        {name}  立即拉一次（受 min_interval_minutes 约束）
+GET  /api/v1/geo/status        库文件、凭据状态、已生成集合
+POST /api/v1/geo/key           {account_id?, license_key}
+POST /api/v1/geo/download      下载 + 解包 + 转 CSV + 按国家生成集合
+```
+
+### 6.8.6 安全边界
+
+- 这些接口都在 `/api/v1/*` 下，仍然走 unix socket + 每请求 `SO_PEERCRED` 校验 + 管理令牌，不额外开端口。
+- 手动同步受 `min_interval_minutes` 限制，防止有人连点把对方配额烧光；上次失败允许立刻重试（多半是 key 填错又改对了）。
+- 外部情报只进 `intel4/intel6` 集合，链序 端口守卫(-300) → 白名单(-200) → 封禁(-100)，**白名单先 accept，外部情报永远盖不掉自己的 allow**。
+- 不代持账号、不内置 key、不代理注册；所有凭据由最终用户自己提供。
+
+### 6.8.7 已验证 / 未验证
+
+已验证：header 按源声明发送（单测用 httptest 断言 `Key` 与 `Accept: text/plain`）；明文 IP 解析；内网/保留段清洗；重复同步被 429/409 挡住；CSV 包转换（含 `represented_country` 优先级、`/0` 末地址计算）与 `geo.Build` 对接；覆盖文件 0600 与优先级。
+
+未验证：真实 AbuseIPDB key / abuse.ch Auth-Key 的线上拉取（沙箱里没有可用凭据）；MaxMind 真实账号的整包下载（同上，用合成 zip 覆盖了解包与转换路径）。
+
+### 6.8.8 本地恶意 IP：只看与导出，不做举报站
+
+原方案里的"自建恶意 IP 举报站"整块取消：它要备案、要审核队列、要申诉流程、要防刷单（一次误伤就是几千台机器一起拉黑），成本与主程序不是一个量级。产品里保留的是它真正有用的那一半——**把本机已经收集到的条目看清楚、导出去**。
+
+- 界面：「本地恶意 IP」区块，按来源 / 族（v4/v6）/ 关键字筛，默认显示 200 条，表头显示 `共 N 条（v4 a / v6 b）`，两者恒等。
+- 导出：`GET /api/v1/intel/export?format=csv|txt[&source=&family=&q=]`。CSV 带 `source_license` 与 `feed_updated_at` 两列，防止文件离开上下文后被人当成"我们的数据"再分发；TXT 是每行一个 CIDR，可直接喂给别的防火墙。
+- 列表：`GET /api/v1/intel/entries`，返回 `total/v4/v6/rows/sources`。
+- 口径：导出的是**聚合后的 CIDR**，跟 nft 集合里存的完全一致；不是原始散 IP。单次导出上限 30 万条，超了要求按来源收窄。
+
+## 7. 测试与交叉编译
+
+```bash
+make check                                  # 格式 + vet + 单测（-race）
+make arm64                                  # GOOS=linux GOARCH=arm64 交叉编译
+go test ./internal/netutil -run TestRange -v # 区间转前缀（GeoIP 正确性）
+go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 / 端口白名单 / docker 段
+go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
+go test ./internal/av -v                     # 隔离-还原往返、系统路径保护
+go test ./internal/audit -v                  # 哈希链篡改检测
+```
+
+单测覆盖的安全不变量：黑白名单双向冲突、`allow_only` 空白名单拒绝、阻断级冲突拒绝应用、
+确认窗口过期回滚且幂等、系统路径 delete→quarantine、还原权限/mtime 精确、审计链篡改必断。
+
+---
+
+## 8. 路线图
+
+| 版本 | 内容 |
+|------|------|
+| v0.2 | 定时/增量扫描 + 病毒事件即时告警、`fw install`、容器端口 → `deny_ports` 自动生成（当前需手写） |
+| v0.3 | 日志聚类 + LLM 规则工厂（人审 + 影子期）、SQLite 状态、真实 nft 集成测试（netns）、k8s/CNI 网桥自动发现 |
+| v0.4 | 多机集中管理（拉模式主动上报，避免开放入站端口）、等保 2.0 三级条款映射报表 |
+
+## 9. 许可与署名
+
+- 代码：建议 Apache-2.0（含专利授权）。当前仓库未附 LICENSE 文件，对外发布前必须补。
+- 地理数据：DB-IP City Lite，**CC BY 4.0**，必须署名 `IP Geolocation by DB-IP`。
+- 情报源：Spamhaus DROP 免费但产品内需署名；abuse.ch 受其 ToS（2025-11-04）约束，仅认证用户、
+  非营利 fair use、禁止衍生作品，商用需经 Spamhaus 授权。**本仓库不分发任何第三方情报数据。**

@@ -1,0 +1,113 @@
+{
+  "root": "/var/lib/secops",
+  "api_socket": "/run/secops/api.sock",
+  "api": {
+    "allow_uids": [
+      0,
+      1234
+    ],
+    "socket_mode": "0660"
+  },
+  "firewall": {
+    "backend": "auto",
+    "table": "secops"
+  },
+  "guard": {
+    "confirm_seconds": 60,
+    "emergency_ttl_hours": 24,
+    "rescue_ips": [],
+    "reconcile_seconds": 30
+  },
+  "suggest": {
+    "enabled": true,
+    "scan_seconds": 60,
+    "auto_add_ifaces": false
+  },
+  "av": {
+    "enabled": true,
+    "clamd_socket": "/var/run/clamav/clamd.ctl",
+    "quarantine_dir": "/var/lib/secops/quarantine",
+    "scan_roots": [
+      "/"
+    ],
+    "exclude_dirs": [
+      "/proc",
+      "/sys",
+      "/dev",
+      "/run",
+      "/snap",
+      "/var/lib/clamav",
+      "/var/lib/docker/overlay2"
+    ],
+    "scan_concurrency": 4,
+    "max_file_size_mb": 100,
+    "action": "quarantine"
+  },
+  "intel": {
+    "interval_minutes": 15,
+    "min_prefix_bits": 8,
+    "feeds": [
+      {
+        "name": "spamhaus-drop",
+        "url": "https://www.spamhaus.org/drop/drop.txt",
+        "license": "Spamhaus DROP - 免费使用，产品内需署名 Spamhaus",
+        "enabled": false,
+        "min_interval_minutes": 720
+      },
+      {
+        "name": "abuse-ssl-blacklist",
+        "url": "https://sslbl.abuse.ch/blacklist/sslipblacklist.txt",
+        "license": "abuse.ch ToS 2025-11-04：需自备 Auth-Key（auth.abuse.ch 个人资料页生成，一个 key 通用于 URLhaus/MalwareBazaar/SSLBL）；非营利 fair use、禁止衍生作品；商用须 Spamhaus 授权",
+        "register_url": "https://auth.abuse.ch/",
+        "auth_header": "Auth-Key",
+        "accept": "text/plain",
+        "auth_key": "",
+        "enabled": false,
+        "min_interval_minutes": 720
+      },
+      {
+        "name": "abuseipdb-blacklist",
+        "url": "https://api.abuseipdb.com/api/v2/blacklist",
+        "license": "AbuseIPDB 免费档：每日一次黑名单下载，上限 1 万条（置信度 100）；注册后在 Account → API 生成 key；产品内署名 AbuseIPDB",
+        "register_url": "https://www.abuseipdb.com/register",
+        "auth_header": "Key",
+        "accept": "text/plain",
+        "auth_key": "",
+        "enabled": false,
+        "min_interval_minutes": 1440
+      }
+    ]
+  },
+  "geo": {
+    "data_file": "/var/lib/secops/geoip/dbip-city-lite.csv",
+    "mode": "deny-only",
+    "countries": [],
+    "provinces": [],
+    "granularity": "country"
+  },
+  "f2b": {
+    "enabled": true,
+    "jail_dir": "/etc/fail2ban/jail.d",
+    "filter_dir": "/etc/fail2ban/filter.d"
+  },
+  "notify": {
+    "smtp_host": "",
+    "smtp_port": 587,
+    "smtp_user": "",
+    "smtp_password": "",
+    "from": "secops@example.com",
+    "to": [],
+    "webhook": ""
+  },
+  "report": {
+    "enabled": true,
+    "timezone": "Asia/Shanghai",
+    "keep_days": 90,
+    "allow_plain_smtp": false
+  },
+  "web": {
+    "listen": "127.0.0.1:8443",
+    "static_dir": "/usr/share/secops/web",
+    "token_file": "/etc/secops/web.token"
+  }
+}

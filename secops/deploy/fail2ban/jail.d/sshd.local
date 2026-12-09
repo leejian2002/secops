@@ -1,0 +1,10 @@
+# 由 secops 生成，请勿手工编辑（手工改动会被下次 apply 覆盖）
+# 生成时间：2026-11-14T05:14:25Z
+[sshd]
+enabled  = true
+filter   = sshd
+logpath  = /var/log/auth.log
+maxretry = 5
+findtime = 600
+bantime  = 3600
+port     = ssh

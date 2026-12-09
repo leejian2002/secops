@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>secops 管理台</title>
+<style>
+  :root {
+    --bg: #0f1416; --panel: #161d20; --line: #24313a; --text: #d8e2e6;
+    --muted: #7f939d; --accent: #17a673; --danger: #c0392b; --warn: #c98a1a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex;
+           align-items: center; gap: 16px; flex-wrap: wrap; background: var(--panel); }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .5px; }
+  h1 span { color: var(--accent); }
+  .tok { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  input[type=password], textarea { background: #0b1013; color: var(--text); border: 1px solid var(--line);
+        border-radius: 4px; padding: 7px 9px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  input[type=password] { width: 240px; }
+  main { padding: 20px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
+  section h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; letter-spacing: .4px; }
+  .wide { grid-column: 1 / -1; }
+  button { background: #1d2a30; color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+           padding: 7px 12px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #04120c; font-weight: 600; }
+  button.danger { background: #3a1a17; border-color: #6d2b24; color: #f0b8b2; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  pre { background: #0b1013; border: 1px solid var(--line); border-radius: 4px; padding: 10px;
+        overflow: auto; max-height: 320px; margin: 0; font-size: 12.5px; }
+  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; }
+  .kv b { color: var(--muted); font-weight: 500; }
+  .ok { color: var(--accent); } .bad { color: var(--danger); } .warn { color: var(--warn); }
+  footer { padding: 10px 24px 24px; color: var(--muted); font-size: 12px; }
+  footer a { color: var(--muted); }
+  .countdown { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .rptgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .rptcard { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; background: #121a1d; }
+  .rptcard h3 { font-size: 13px; margin: 0 0 6px; color: var(--text); font-weight: 600; }
+  .rptcard label { display: block; font-size: 12.5px; color: var(--muted); margin: 6px 0; }
+  .rptcard input[type=text] { width: 100%; background: #0b1013; color: var(--text);
+        border: 1px solid var(--line); border-radius: 4px; padding: 5px 7px;
+        font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .rptcard textarea { width: 100%; }
+  .iptable { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
+  .iptable th, .iptable td { border-bottom: 1px solid var(--line); padding: 5px 8px; text-align: left; }
+  .iptable th { color: var(--muted); font-weight: 500; }
+  .iptable td.mono { font-family: ui-monospace, Consolas, monospace; }
+  .rptch { display: flex; gap: 12px; flex-wrap: wrap; }
+  .rptch label { margin: 0; color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>secops <span>管理台</span></h1>
+  <span id="backend" class="kv" style="color:var(--muted)">后端探测中…</span>
+  <div class="tok">
+    <label for="token" style="color:var(--muted)">管理令牌</label>
+    <input id="token" type="password" placeholder="粘贴 /etc/secops/web.token 内容">
+    <button id="save">保存</button>
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>运行状态</h2>
+    <div class="kv" id="status">—</div>
+    <div class="row"><button id="refresh">刷新</button></div>
+  </section>
+
+  <section>
+    <h2>待确认变更</h2>
+    <div class="kv" id="pending">无</div>
+    <div class="row">
+      <button class="primary" id="confirm" disabled>确认生效</button>
+      <button class="danger" id="rollback" disabled>立即回滚</button>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">守卫进程会在窗口到期后自动回滚；这里的按钮只是让变更立刻生效或提前撤销。</p>
+  </section>
+
+  <section class="wide">
+    <h2>容器暴露面建议 <span id="sugcount" class="kv" style="color:var(--muted)"></span></h2>
+    <div class="kv" id="suggestions">（未扫描）</div>
+    <div class="row"><button id="scan">立即扫描</button></div>
+    <p style="color:var(--muted);margin:10px 0 0">扫描只产出建议，不改规则。「接受」会写入 policy/overlay.json 并立即应用，仍受 60 秒确认窗口约束。</p>
+  </section>
+
+  <section class="wide">
+    <h2>docker 网络治理 <span id="dkcount" class="kv" style="color:var(--muted)"></span></h2>
+    <div class="kv" id="dockernet">（未加载）</div>
+    <div class="row">
+      <button id="dkrefresh">刷新对照</button>
+      <button class="primary" id="dkattach" disabled>纳入新网桥</button>
+      <button class="danger" id="dkprune" disabled>清理失效网桥</button>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">docker 网络重建后网桥名会变：旧名字留在规则里永不命中，新名字默认不受治理。两个按钮各自只做一次批量变更（写 overlay、不动 fw.json），并且仍然走 60 秒确认窗口。</p>
+  </section>
+
+  <section class="wide">
+    <h2>运行报告（日报 / 周报 / 月报）<span id="rptstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+  <div class="rptcard">
+    <h3>日报</h3>
+    <label><input type="checkbox" id="rpt-daily-en"> 启用（关闭时仍可手工生成）</label>
+    <label>发送时间</label>
+    <input type="text" id="rpt-daily-at" placeholder="08:30">
+    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
+    <textarea id="rpt-daily-to" rows="3" placeholder="ops@example.com"></textarea>
+    <div class="rptch">
+      <label><input type="checkbox" id="rpt-daily-ch-file"> 落盘</label>
+      <label><input type="checkbox" id="rpt-daily-ch-mail"> 邮件</label>
+      <label><input type="checkbox" id="rpt-daily-ch-hook"> webhook</label>
+    </div>
+    <div class="row">
+      <button id="rpt-daily-save">保存日报</button>
+      <button id="rpt-daily-prev">预览</button>
+      <button class="primary" id="rpt-daily-send">立即发送</button>
+    </div>
+    <div id="rpt-daily-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
+  </div>
+  <div class="rptcard">
+    <h3>周报</h3>
+    <label><input type="checkbox" id="rpt-weekly-en"> 启用（关闭时仍可手工生成）</label>
+    <label>发送时间</label>
+    <input type="text" id="rpt-weekly-at" placeholder="MON 08:30">
+    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
+    <textarea id="rpt-weekly-to" rows="3" placeholder="team@example.com"></textarea>
+    <div class="rptch">
+      <label><input type="checkbox" id="rpt-weekly-ch-file"> 落盘</label>
+      <label><input type="checkbox" id="rpt-weekly-ch-mail"> 邮件</label>
+      <label><input type="checkbox" id="rpt-weekly-ch-hook"> webhook</label>
+    </div>
+    <div class="row">
+      <button id="rpt-weekly-save">保存周报</button>
+      <button id="rpt-weekly-prev">预览</button>
+      <button class="primary" id="rpt-weekly-send">立即发送</button>
+    </div>
+    <div id="rpt-weekly-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
+  </div>
+  <div class="rptcard">
+    <h3>月报</h3>
+    <label><input type="checkbox" id="rpt-monthly-en"> 启用（关闭时仍可手工生成）</label>
+    <label>发送时间</label>
+    <input type="text" id="rpt-monthly-at" placeholder="1 08:30">
+    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
+    <textarea id="rpt-monthly-to" rows="3" placeholder="it@example.com"></textarea>
+    <div class="rptch">
+      <label><input type="checkbox" id="rpt-monthly-ch-file"> 落盘</label>
+      <label><input type="checkbox" id="rpt-monthly-ch-mail"> 邮件</label>
+      <label><input type="checkbox" id="rpt-monthly-ch-hook"> webhook</label>
+    </div>
+    <div class="row">
+      <button id="rpt-monthly-save">保存月报</button>
+      <button id="rpt-monthly-prev">预览</button>
+      <button class="primary" id="rpt-monthly-send">立即发送</button>
+    </div>
+    <div id="rpt-monthly-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
+  </div>
+    </div>
+    <div class="row">
+      <button id="rptrefresh">刷新计划</button>
+      <span style="color:var(--muted);font-size:12.5px">改计划只写 <code>report-plan.json</code>（不动 config.json、不动规则）；「立即发送」是真的外发，会再二次确认。</span>
+    </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">最近归档</h3>
+    <div id="rptarch" style="color:var(--muted);font-size:12.5px">（未加载）</div>
+    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">预览输出（Markdown）</h3>
+    <pre id="rptmd">（点「预览」生成一份不发送的报告）</pre>
+  </section>
+
+  <section class="wide">
+    <h2>情报源（IP 黑名单）<span id="intelstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div id="intelfeeds" style="color:var(--muted)">（未加载）</div>
+    <div class="row"><button id="intelrefresh">刷新</button></div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      这里做两件事：把第三方黑名单拉进来，以及让每个源自己去注册、回填属于你的 key。
+      拉黑名单<b>不消耗逐 IP 查询额度</b>；key 只存在数据目录的 0600 文件里，界面只回显尾 4 位。
+      IP 只进 <code>intel4/intel6</code> 集合，链序是白名单(-200)先于封禁(-100)，<b>外部情报盖不掉你自己的 allow</b>。
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>地理解析库（MaxMind GeoLite2）<span id="geostate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div id="geobox" style="color:var(--muted)">（未加载）</div>
+    <div class="row"><button id="georefresh">刷新</button></div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      地理封禁要先有一份国家归属库。GeoLite2 是免费的，但<b>必须你自己注册</b>——我们不代持账号、也不内置任何人的 key。
+      下载后会在本机解包、转成 secops 自己的 CSV，再按 <code>geo.countries</code> 里点名的国家生成集合。
+      使用与再分发受 MaxMind EULA 约束，界面与文档需保留署名。
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>本地恶意 IP <span id="ipstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="row" style="margin-top:0">
+      <select id="ipsource" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px"></select>
+      <select id="ipfamily" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px">
+        <option value="">全部</option><option value="v4">仅 IPv4</option><option value="v6">仅 IPv6</option>
+      </select>
+      <input id="ipq" type="password" placeholder="搜网段（如 1.2.3）" style="width:200px">
+      <button id="ipquery" class="primary">查询</button>
+      <button id="ipcsv">导出 CSV</button>
+      <button id="iptxt">导出 TXT</button>
+    </div>
+    <div id="iptable" style="color:var(--muted)">（未加载）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      这里只展示<b>本机已经收集到的</b>条目，不提供任何"提交/举报"入口——产品不发帖子、不收 UGC，也就不需要审核、申诉和备案。
+      条目是聚合后的 CIDR（nft 里存的就是这个），不是原始散 IP；默认显示前 200 条，导出拿全量。
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>防火墙策略（JSON）</h2>
+    <textarea id="spec" rows="12" style="width:100%"></textarea>
+    <div class="row">
+      <button id="plan">预览规则</button>
+      <button class="primary" id="apply">应用（进入确认窗口）</button>
+      <span id="planmsg" style="color:var(--muted)"></span>
+    </div>
+    <h2 style="margin-top:16px">预览输出</h2>
+    <pre id="out">（未预览）</pre>
+  </section>
+
+  <section class="wide">
+    <h2>审计日志（最近 30 条，哈希链）</h2>
+    <pre id="audit">（未加载）</pre>
+    <div class="row"><button id="loadaudit">加载</button></div>
+  </section>
+</main>
+
+<footer>
+  地理数据展示遵循许可要求：<strong>IP Geolocation by DB-IP</strong>（CC BY 4.0）。
+  本页仅监听回环地址；对外访问请经 nginx/caddy + mTLS。
+</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const tokenKey = 'secops_token';
+
+$('token').value = localStorage.getItem(tokenKey) || '';
+$('save').onclick = () => {
+  localStorage.setItem(tokenKey, $('token').value.trim());
+  $('status').textContent = '令牌已保存';
+  loadAll();
+};
+
+function headers(extra) {
+  return Object.assign({ 'Authorization': 'Bearer ' + (localStorage.getItem(tokenKey) || '') }, extra || {});
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, Object.assign({ headers: headers(opts && opts.json ? { 'Content-Type': 'application/json' } : null) }, opts || {}));
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch (e) { body = { raw: text }; }
+  if (!res.ok) throw new Error((body && body.error) || ('HTTP ' + res.status));
+  return body;
+}
+
+function kv(el, rows) {
+  el.innerHTML = rows.map(([k, v, cls]) =>
+    `<b>${k}</b><div class="${cls || ''}">${v}</div>`).join('');
+}
+
+async function loadStatus() {
+  const st = await api('/api/v1/status');
+  const b = st.backend || {};
+  $('backend').textContent = '后端：' + (b.kind || '未就绪') + ' / 管理器 ' + (b.manager || '-');
+  const notes = (b.notes || []).join('；') || '无';
+  const rows = [
+    ['防火墙后端', (b.kind || '未检测到 nft/ipset'), b.kind ? 'ok' : 'bad'],
+    ['管理器', b.manager || '-'],
+    ['ufw / firewalld', `${b.ufw_active ? '启用' : '未启用'} / ${b.firewalld_active ? '启用' : '未启用'}`],
+    ['告警', notes, notes === '无' ? '' : 'warn'],
+    ['计数器', st.counters && st.counters.length ? JSON.stringify(st.counters) : '（表不存在或未授权读取）'],
+  ];
+  // 容器行：0.0.0.0 发布端口由 Docker 的 DNAT 直接放行，input 链管不到 —— 必须标红
+  const dk = st.docker;
+  if (dk) {
+    if (!dk.installed) {
+      rows.push(['容器', '未安装 docker']);
+    } else if (!dk.reachable) {
+      rows.push(['容器', 'docker 存在但守护进程不可访问（以 root 运行管理面或加 socket 权限）', 'warn']);
+    } else {
+      const pub = (dk.published || []).filter(p => p.public);
+      rows.push(['容器', `${dk.containers} 个运行中；网桥 ${(dk.ifaces || []).join(', ') || '未发现'}`,
+        (dk.ifaces || []).length ? '' : 'warn']);
+      rows.push(['容器对外端口',
+        pub.length
+          ? pub.map(p => `${p.proto}/${p.host_port}→容器${p.inner_port}（${p.host_ip}，secops 管不到）`).join('；')
+          : '无 0.0.0.0/[::] 发布端口',
+        pub.length ? 'bad' : 'ok']);
+    }
+  }
+  kv($('status'), rows);
+  const p = st.pending;
+  $('confirm').disabled = !p; $('rollback').disabled = !p;
+  if (!p) { kv($('pending'), [['状态', '无待确认变更', 'ok']]); return; }
+  const left = Math.max(0, Math.round((new Date(p.deadline) - Date.now()) / 1000));
+  kv($('pending'), [
+    ['快照', p.snapshot_id], ['来源', (p.actor || '') + ' / ' + (p.reason || '')],
+    ['到期', p.deadline, left <= 10 ? 'bad' : 'warn'],
+    ['剩余', `<span class="countdown">${left}</span> 秒`, left <= 10 ? 'bad' : 'warn'],
+  ]);
+}
+
+async function loadSuggestions() {
+  const r = await api('/api/v1/suggestions');
+  const box = $('suggestions');
+  box.textContent = '';
+  $('sugcount').textContent = r.open ? '待确认 ' + r.open + ' 条' : '无待确认';
+  const items = (r.items || []).filter(i => i.status === 'open');
+  if (!items.length) { box.textContent = '未发现新的容器暴露面'; return; }
+  for (const it of items) {
+    const div = document.createElement('div');
+    div.style.marginBottom = '12px';
+    const t = document.createElement('b');
+    t.textContent = it.title + '  [' + it.severity + ']';
+    const d = document.createElement('div');
+    d.textContent = it.detail;
+    d.style.color = 'var(--muted)';
+    const row = document.createElement('div');
+    row.className = 'row';
+    if (it.action && it.action.type !== 'manual') {
+      const b = document.createElement('button');
+      b.className = 'primary';
+      b.textContent = it.action.type === 'deny_port' ? '接受：封禁该端口' :
+                       it.action.type === 'add_iface' ? '接受：纳入该网桥' : '接受';
+      b.onclick = async () => {
+        if (!confirm('接受后立即写入 overlay 并应用，60 秒内未确认将自动回滚。继续？')) return;
+        try {
+          const res = await api('/api/v1/suggestions/accept', { method: 'POST', json: true,
+            body: JSON.stringify({ id: it.id }) });
+          $('out').textContent = '已应用建议 ' + it.id + '，令牌 ' + (res.pending ? res.pending.token : '(无确认窗口)');
+          await loadStatus(); await loadSuggestions();
+        } catch (e) { alert('接受失败: ' + e.message); }
+      };
+      row.appendChild(b);
+    } else {
+      const span = document.createElement('span');
+      span.style.color = 'var(--muted)';
+      span.textContent = it.kind === 'host_network'
+        ? '需人工处理：host 模式走 input 链，先用 ss -tlnp 核对端口'
+        : '需人工处理：CNI 设备请在 k8s 侧配 NetworkPolicy';
+      row.appendChild(span);
+    }
+    const dis = document.createElement('button');
+    dis.textContent = '忽略';
+    dis.onclick = async () => {
+      try { await api('/api/v1/suggestions/dismiss', { method: 'POST', json: true,
+        body: JSON.stringify({ id: it.id }) }); await loadSuggestions(); } catch (e) { alert(e.message); }
+    };
+    row.appendChild(dis);
+    div.appendChild(t); div.appendChild(d); div.appendChild(row);
+    box.appendChild(div);
+  }
+}
+
+async function loadDocker() {
+  const r = await api('/api/v1/docker/networks');
+  const v = r.view || {};
+  const stale = v.stale || [], missing = v.missing || [];
+  $('dkcount').textContent = v.reachable ? ('策略 ' + (v.policy_ifaces || []).length + ' 个 / 实际 ' + (v.live_ifaces || []).length + ' 个') : 'docker 不可达';
+  kv($('dockernet'), [
+    ['docker 段', v.enabled ? '已开启（forward 治理）' : '未开启（容器流量不受管）', v.enabled ? '' : 'warn'],
+    ['失效网桥', stale.length ? stale.join(', ') : '无', stale.length ? 'warn' : ''],
+    ['未纳管网桥', missing.length ? missing.join(', ') : '无', missing.length ? 'bad' : ''],
+    ['host 网络容器', (v.host_network || []).join(', ') || '无', ''],
+    ['CNI 设备', (v.cni || []).join(', ') || '无', ''],
+  ]);
+  $('dkattach').disabled = missing.length === 0;
+  $('dkprune').disabled = stale.length === 0;
+}
+
+async function loadAudit() {
+  const r = await api('/api/v1/audit?limit=30');
+  $('audit').textContent = (r.entries || []).map(e => JSON.stringify(e)).join('\n') || '（空）';
+}
+
+// ---------- 运行报告（日报/周报/月报） ----------
+const RPT_KINDS = ['daily', 'weekly', 'monthly'];
+const rptEl = (k, s) => document.getElementById('rpt-' + k + '-' + s);
+
+function rptMsg(k, text, cls) {
+  const el = rptEl(k, 'msg');
+  el.textContent = text;
+  el.className = cls || '';
+  el.style.color = cls === 'bad' ? 'var(--danger)' : (cls === 'ok' ? 'var(--accent)' : 'var(--muted)');
+}
+
+async function loadReports() {
+  const r = await api('/api/v1/reports');
+  $('rptstate').textContent = r.enabled
+    ? ('　时区 ' + (r.timezone || '本地') + ' / 归档保留 ' + r.keep_days + ' 天')
+    : '　report.enabled=false（调度已关闭，仍可手工生成）';
+  RPT_KINDS.forEach(function (k) {
+    const s = (r.plan || {})[k] || {};
+    rptEl(k, 'en').checked = !!s.enabled;
+    rptEl(k, 'at').value = s.at || '';
+    rptEl(k, 'to').value = (s.recipients || []).join(', ');
+    const ch = s.channels || ['file'];
+    rptEl(k, 'ch-file').checked = ch.indexOf('file') >= 0;
+    rptEl(k, 'ch-mail').checked = ch.indexOf('mail') >= 0;
+    rptEl(k, 'ch-hook').checked = ch.indexOf('webhook') >= 0;
+    const last = (r.last || {})[k];
+    const w = (r.warnings || {})[k] || [];
+    const parts = [];
+    if (last) parts.push('最近 ' + (last.window_key || '-') + ' · ' + (last.result || '-') +
+      (last.sent_at ? ' · ' + new Date(last.sent_at).toLocaleString() : ''));
+    if (w.length) parts.push('⚠ ' + w.join('；'));
+    rptMsg(k, parts.join('　') || '尚未发送过', w.length ? 'bad' : (last ? 'ok' : ''));
+  });
+  const arch = (r.archives || []);
+  $('rptarch').textContent = arch.length
+    ? arch.map(a => a.name + '（' + Math.round(a.size / 1024) + 'KB）').join('　')
+    : '（暂无归档；生成一次后出现在 ' + '/var/lib/secops/reports' + '）';
+}
+
+function rptBody(k) {
+  const chans = [];
+  if (rptEl(k, 'ch-file').checked) chans.push('file');
+  if (rptEl(k, 'ch-mail').checked) chans.push('mail');
+  if (rptEl(k, 'ch-hook').checked) chans.push('webhook');
+  const to = rptEl(k, 'to').value.split(/[\s,;]+/).filter(Boolean);
+  return { kind: k, enabled: rptEl(k, 'en').checked, at: rptEl(k, 'at').value.trim(),
+           recipients: to, channels: chans };
+}
+
+RPT_KINDS.forEach(function (k) {
+  rptEl(k, 'save').onclick = async () => {
+    try {
+      const r = await api('/api/v1/reports/plan', { method: 'POST', json: true, body: JSON.stringify(rptBody(k)) });
+      const w = (r.warnings || [])[0];
+      rptMsg(k, '已保存' + (w ? '　⚠ ' + w : '') , w ? 'bad' : 'ok');
+      await loadReports();
+    } catch (e) { rptMsg(k, '保存失败：' + e.message, 'bad'); }
+  };
+  rptEl(k, 'prev').onclick = async () => {
+    try {
+      const r = await api('/api/v1/reports/run', { method: 'POST', json: true,
+        body: JSON.stringify({ kind: k, dry_run: true }) });
+      $('rptmd').textContent = r.markdown || '（空）';
+      rptMsg(k, '预览窗口 ' + (r.window ? r.window.label : '-') + '（未发送、未归档）', '');
+    } catch (e) { $('rptmd').textContent = '预览失败：' + e.message; }
+  };
+  rptEl(k, 'send').onclick = async () => {
+    const to = rptBody(k).recipients;
+    if (!confirm('立即生成并发送同一期报告？\n接收人：' + (to.length ? to.join('、') : '（无，只落盘）') +
+                 '\n这次是真的外发（发邮件/推 webhook），不是预览。')) return;
+    try {
+      const r = await api('/api/v1/reports/run', { method: 'POST', json: true,
+        body: JSON.stringify({ kind: k, dry_run: false }) });
+      if (r.skipped) {
+        rptMsg(k, '未发送：' + (r.reason || ''), 'bad');
+      } else {
+        const ch = Object.keys(r.send.channels || {}).map(x => x + '=' + r.send.channels[x]).join('；');
+        rptMsg(k, '已生成 ' + (r.window ? r.window.key : '') + '　' + ch, r.send.result === 'error' ? 'bad' : 'ok');
+        if (r.send.files && r.send.files.length) $('rptmd').textContent = '已归档：' + r.send.files.join('、');
+      }
+      await loadReports();
+    } catch (e) { rptMsg(k, '发送失败：' + e.message, 'bad'); }
+  };
+});
+$('rptrefresh').onclick = () => loadReports().catch(e => $('rptarch').textContent = '加载失败：' + e.message);
+
+function intelCard(f) {
+  const card = document.createElement('div');
+  card.className = 'rptcard';
+  card.style.marginBottom = '10px';
+
+  const h = document.createElement('h3');
+  h.textContent = f.name;
+  const badge = document.createElement('span');
+  badge.textContent = f.enabled ? '　已启用' : '　未启用';
+  badge.className = f.enabled ? 'ok' : 'warn';
+  badge.style.fontWeight = '400';
+  h.appendChild(badge);
+  card.appendChild(h);
+
+  const stat = document.createElement('div');
+  stat.style.cssText = 'color:var(--muted);font-size:12.5px';
+  stat.textContent = f.count
+    ? '已收录 ' + f.count + ' 条 · 上次同步 ' + (f.updated_at ? new Date(f.updated_at).toLocaleString() : '-')
+      + (f.last_error ? ' · 上次失败：' + f.last_error : '')
+    : '还没同步过';
+  card.appendChild(stat);
+
+  const lic = document.createElement('div');
+  lic.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
+  lic.textContent = f.license || '';
+  card.appendChild(lic);
+
+  const msg = document.createElement('div');
+  msg.style.cssText = 'margin-top:8px;font-size:12.5px;color:var(--muted)';
+
+  async function doSync(btn) {
+    btn.disabled = true;
+    msg.style.color = 'var(--muted)';
+    msg.textContent = '正在向 ' + f.name + ' 拉一次…';
+    try {
+      if (!f.enabled) await api('/api/v1/intel/key', { method: 'POST', json: true,
+        body: JSON.stringify({ name: f.name, enabled: true }) });
+      const r = await api('/api/v1/intel/sync', { method: 'POST', json: true,
+        body: JSON.stringify({ name: f.name }) });
+      msg.style.color = 'var(--accent)';
+      msg.textContent = '成功：保留 ' + r.result.kept + ' 条，新增 ' + r.result.added + '，移除 ' + r.result.removed
+        + (r.result.anomalous ? '（条数骤降，已拒绝更新，上一份继续生效）' : '');
+      await loadIntel();
+    } catch (e) {
+      msg.style.color = 'var(--danger)';
+      msg.textContent = '失败：' + e.message;
+      btn.disabled = false;
+    }
+  }
+
+  if (f.needs_key) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    if (f.register_url) {
+      const a = document.createElement('a');
+      a.href = f.register_url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = '① 去注册 / 取 key ↗';
+      a.style.cssText = 'color:var(--accent);align-self:center';
+      row.appendChild(a);
+    }
+    const inp = document.createElement('input');
+    inp.type = 'password';
+    inp.style.width = '260px';
+    inp.placeholder = f.has_key ? '已配置 ' + f.key_hint + '，留空=不改' : '② 粘贴 key';
+    row.appendChild(inp);
+    const btn = document.createElement('button');
+    btn.className = 'primary';
+    btn.textContent = '③ 保存并验证';
+    row.appendChild(btn);
+    card.appendChild(row);
+
+    msg.textContent = f.has_key ? 'key 已保存（界面只显示尾 4 位）' : '这个源必须自备 key，没填就拉不了';
+    card.appendChild(msg);
+
+    btn.onclick = async () => {
+      const key = inp.value.trim();
+      if (!key && !f.has_key) { alert('先粘 key 再保存'); return; }
+      if (key) {
+        btn.disabled = true;
+        msg.style.color = 'var(--muted)';
+        msg.textContent = '保存中…';
+        try {
+          await api('/api/v1/intel/key', { method: 'POST', json: true,
+            body: JSON.stringify({ name: f.name, auth_key: key }) });
+          inp.value = '';
+        } catch (e) {
+          msg.style.color = 'var(--danger)';
+          msg.textContent = '保存失败：' + e.message;
+          btn.disabled = false;
+          return;
+        }
+      }
+      await doSync(btn);
+    };
+  } else {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const btn = document.createElement('button');
+    btn.className = f.enabled ? '' : 'primary';
+    btn.textContent = f.enabled ? '立即同步' : '启用并同步';
+    row.appendChild(btn);
+    card.appendChild(row);
+    msg.textContent = f.register_url ? '' : '这个源不需要 key，直接拉就行';
+    card.appendChild(msg);
+    btn.onclick = () => doSync(btn);
+  }
+  return card;
+}
+
+async function loadIntel() {
+  const r = await api('/api/v1/intel/feeds');
+  const box = $('intelfeeds');
+  box.innerHTML = '';
+  const on = r.feeds.filter(f => f.enabled).length;
+  $('intelstate').textContent = '　' + on + '/' + r.feeds.length + ' 个已启用 · 回填的 key 存在 ' + r.runtime_path;
+  for (const f of r.feeds) box.appendChild(intelCard(f));
+}
+
+function geoCard(g) {
+  const card = document.createElement('div');
+  card.className = 'rptcard';
+
+  const h = document.createElement('h3');
+  h.textContent = 'GeoLite2 Country';
+  const badge = document.createElement('span');
+  badge.textContent = g.present ? '　已装库' : '　未装库';
+  badge.className = g.present ? 'ok' : 'warn';
+  badge.style.fontWeight = '400';
+  h.appendChild(badge);
+  card.appendChild(h);
+
+  const stat = document.createElement('div');
+  stat.style.cssText = 'color:var(--muted);font-size:12.5px';
+  stat.textContent = g.present
+    ? '库文件 ' + g.data_file + ' · ' + (g.size_bytes / 1048576).toFixed(1) + ' MB · ' + g.modified_at
+    : '库文件 ' + g.data_file + '（还没下载）';
+  card.appendChild(stat);
+
+  const meta = document.createElement('div');
+  meta.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
+  meta.textContent = '模式 ' + g.mode + ' / 粒度 ' + g.granularity
+    + ' · 已生成集合：' + ((g.built_keys || []).join(', ') || '无')
+    + ' · 策略国家：' + ((g.countries || []).join(', ') || '未配置');
+  card.appendChild(meta);
+
+  const attr = document.createElement('div');
+  attr.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
+  attr.textContent = g.attribution;
+  card.appendChild(attr);
+
+  const row = document.createElement('div');
+  row.className = 'row';
+  const a = document.createElement('a');
+  a.href = g.register_url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.textContent = '① 去注册（免费） ↗';
+  a.style.cssText = 'color:var(--accent);align-self:center';
+  row.appendChild(a);
+
+  const acc = document.createElement('input');
+  acc.type = 'text';
+  acc.style.width = '140px';
+  acc.placeholder = g.account_id ? ('ID ' + g.account_id + '（留空=不改）') : 'Account ID（可留空）';
+  row.appendChild(acc);
+
+  const inp = document.createElement('input');
+  inp.type = 'password';
+  inp.style.width = '260px';
+  inp.placeholder = g.has_key ? '已配置 ' + g.key_hint + '，留空=不改' : '② 粘贴 License Key';
+  row.appendChild(inp);
+
+  const btn = document.createElement('button');
+  btn.className = 'primary';
+  btn.textContent = '③ 保存并下载';
+  row.appendChild(btn);
+  card.appendChild(row);
+
+  const msg = document.createElement('div');
+  msg.style.cssText = 'margin-top:8px;font-size:12.5px;color:var(--muted)';
+  msg.textContent = g.has_key ? '凭据已保存（只显示尾 4 位）· 点一次下载就够，别反复点（对方有每日次数限制）'
+                              : '还没有 key：先注册，把 License Key 粘回来';
+  card.appendChild(msg);
+
+  btn.onclick = async () => {
+    const key = inp.value.trim();
+    const accountId = acc.value.trim();
+    if (!key && !g.has_key) { alert('先粘 License Key'); return; }
+    btn.disabled = true;
+    msg.style.color = 'var(--muted)';
+    msg.textContent = '下载中（几 MB，最长等 4 分钟）…';
+    try {
+      if (key) {
+        await api('/api/v1/geo/key', { method: 'POST', json: true,
+          body: JSON.stringify({ account_id: accountId, license_key: key }) });
+        inp.value = '';
+      }
+      const r = await api('/api/v1/geo/download', { method: 'POST', json: true, body: '{}' });
+      let t = '完成：' + r.blocks + ' 个网段，库版本 ' + (r.build_date || '未知');
+      const ks = Object.keys(r.matches || {});
+      if (ks.length) t += '；已生成集合 ' + ks.map(k => k + '(' + r.matches[k] + ')').join('、');
+      if ((r.warnings || []).length) t += '　提示：' + r.warnings.join('；');
+      msg.style.color = 'var(--accent)';
+      msg.textContent = t;
+      await loadGeo();
+      btn.disabled = false;
+    } catch (e) {
+      msg.style.color = 'var(--danger)';
+      msg.textContent = '失败：' + e.message;
+      btn.disabled = false;
+    }
+  };
+  return card;
+}
+
+async function loadGeo() {
+  const g = await api('/api/v1/geo/status');
+  const box = $('geobox');
+  box.innerHTML = '';
+  $('geostate').textContent = '　' + (g.present ? '库已就绪' : '未安装')
+    + (g.has_key ? ' · 凭据已配置' : ' · 未配置凭据');
+  box.appendChild(geoCard(g));
+}
+
+let ipQuery = { source: '', family: '', q: '' };
+
+async function loadEntries() {
+  const qs = new URLSearchParams({ source: ipQuery.source, family: ipQuery.family, q: ipQuery.q, limit: '200' });
+  const r = await api('/api/v1/intel/entries?' + qs.toString());
+  const box = $('iptable');
+  box.innerHTML = '';
+  $('ipstate').textContent = '　共 ' + r.total + ' 条（v4 ' + r.v4 + ' / v6 ' + r.v6 + '）';
+
+  // 来源下拉：只在第一次或源列表变化时重建，避免把用户的选择冲掉
+  const sel = $('ipsource');
+  if (sel.options.length !== (r.sources || []).length + 1) {
+    sel.innerHTML = '';
+    const all = document.createElement('option');
+    all.value = ''; all.textContent = '全部来源';
+    sel.appendChild(all);
+    for (const s of (r.sources || [])) {
+      const o = document.createElement('option');
+      o.value = s.name;
+      o.textContent = s.name + '（' + s.count + '）';
+      sel.appendChild(o);
+    }
+    sel.value = ipQuery.source;
+  }
+
+  if (!r.total) {
+    box.textContent = '还没有条目：先在上面「情报源」里把某个源打开并同步一次，或检查筛选条件。';
+    return;
+  }
+  const t = document.createElement('table');
+  t.className = 'iptable';
+  const head = document.createElement('tr');
+  for (const h of ['CIDR', '族', '来源']) {
+    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+  }
+  t.appendChild(head);
+  for (const row of r.rows) {
+    const tr = document.createElement('tr');
+    const c1 = document.createElement('td'); c1.className = 'mono'; c1.textContent = row.cidr;
+    const c2 = document.createElement('td'); c2.textContent = row.family;
+    const c3 = document.createElement('td'); c3.textContent = row.source;
+    tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3);
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+  if (r.total > r.rows.length) {
+    const more = document.createElement('div');
+    more.style.cssText = 'color:var(--muted);font-size:12px;margin-top:6px';
+    more.textContent = '仅显示前 ' + r.rows.length + ' 条（共 ' + r.total + ' 条）；完整列表请导出。';
+    box.appendChild(more);
+  }
+}
+
+async function exportEntries(format) {
+  const qs = new URLSearchParams({ format, source: ipQuery.source, family: ipQuery.family, q: ipQuery.q });
+  const res = await fetch('/api/v1/intel/export?' + qs.toString(), { headers: headers() });
+  if (!res.ok) {
+    let msg = 'HTTP ' + res.status;
+    try { msg = (await res.json()).error || msg; } catch (e) {}
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'secops-malicious-ips.' + format;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+async function loadAll() {
+  try {
+    await loadStatus();
+    await loadSuggestions().catch(() => { $('suggestions').textContent = '建议加载失败（daemon 未启动？）'; });
+    await loadReports().catch(() => { $('rptarch').textContent = '报告计划加载失败（daemon 未启动？）'; });
+    await loadIntel().catch(() => { $('intelfeeds').textContent = '情报源加载失败（daemon 未启动？）'; });
+    await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });
+    await loadEntries().catch(() => { $('iptable').textContent = '本地恶意 IP 加载失败（daemon 未启动？）'; });
+    if (!$('spec').value.trim()) {
+      const cfg = await api('/api/v1/config');
+      $('spec').value = JSON.stringify({
+        table: cfg.table, allow: [], manual_deny: [], geo: [], allow_only: false,
+        allow_ports: [{ port: 22, proto: 'tcp', note: '运维 SSH' }],
+        deny_ports: [],
+        docker: { enabled: false, ifaces: ['docker0'], egress_deny: true },
+      }, null, 2);
+    }
+  } catch (e) {
+    $('status').innerHTML = '<b>错误</b><div class="bad">' + e.message + '</div>';
+  }
+}
+
+$('dkrefresh').onclick = () => loadDocker().catch(e => alert(e.message));
+$('dkattach').onclick = async () => {
+  if (!confirm('把当前所有"未纳管"的 docker 网桥写入 overlay 并 apply（会打开 docker 段），60 秒内未确认将自动回滚。继续？')) return;
+  try {
+    const res = await api('/api/v1/docker/attach', { method: 'POST', json: true, body: '{}' });
+    $('out').textContent = '已纳入: ' + res.added.join(', ') + '，令牌 ' + (res.pending ? res.pending.token : '(无)');
+    await loadStatus(); await loadDocker(); await loadSuggestions();
+  } catch (e) { alert('纳入失败: ' + e.message); }
+};
+$('dkprune').onclick = async () => {
+  if (!confirm('从编译视图移除所有已失效的 docker 网桥（fw.json 不动），60 秒内未确认将自动回滚。继续？')) return;
+  try {
+    const res = await api('/api/v1/docker/prune', { method: 'POST', json: true, body: '{}' });
+    $('out').textContent = '已清理: ' + res.removed.join(', ') + '，令牌 ' + (res.pending ? res.pending.token : '(无)');
+    await loadStatus(); await loadDocker(); await loadSuggestions();
+  } catch (e) { alert('清理失败: ' + e.message); }
+};
+$('refresh').onclick = loadAll;
+$('scan').onclick = async () => {
+  try { await api('/api/v1/suggestions/scan', { method: 'POST', json: true, body: '{}' });
+    await loadSuggestions();
+  } catch (e) { alert('扫描失败: ' + e.message); }
+};
+$('loadaudit').onclick = loadAudit;
+
+$('plan').onclick = async () => {
+  try {
+    const spec = JSON.parse($('spec').value);
+    const r = await api('/api/v1/fw/plan', { method: 'POST', json: true, body: JSON.stringify({
+      allow: spec.allow || [], deny: spec.manual_deny || spec.deny || [], geo: spec.geo || [],
+      allow_only: !!spec.allow_only, allow_ports: spec.allow_ports || [],
+      deny_ports: spec.deny_ports || [], docker: spec.docker || undefined }) });
+    $('planmsg').textContent = r.blocking ? '存在阻断级冲突' : '可应用';
+    $('planmsg').className = r.blocking ? 'bad' : 'ok';
+    $('out').textContent = JSON.stringify({ counts: r.counts, blocking: r.blocking,
+      deny_covers_allow: r.deny_covers_allow, allow_covers_deny: r.allow_covers_deny,
+      warnings: r.warnings }, null, 2) + '\n\n' + r.ruleset;
+  } catch (e) { $('out').textContent = '预览失败: ' + e.message; }
+};
+
+$('apply').onclick = async () => {
+  if (!confirm('应用后必须在确认窗口内确认，否则自动回滚。继续？')) return;
+  try {
+    const spec = JSON.parse($('spec').value);
+    const r = await api('/api/v1/fw/apply', { method: 'POST', json: true, body: JSON.stringify({
+      allow: spec.allow || [], deny: spec.manual_deny || spec.deny || [], geo: spec.geo || [],
+      allow_only: !!spec.allow_only, allow_ports: spec.allow_ports || [],
+      deny_ports: spec.deny_ports || [], docker: spec.docker || undefined }) });
+    $('out').textContent = '已应用，令牌 ' + (r.pending ? r.pending.token : '(无确认窗口)');
+    await loadStatus();
+  } catch (e) { $('out').textContent = '应用失败: ' + e.message; }
+};
+
+$('confirm').onclick = async () => {
+  const p = await api('/api/v1/status');
+  if (!p.pending) return;
+  try { await api('/api/v1/fw/confirm', { method: 'POST', json: true, body: JSON.stringify({ token: p.pending.token }) });
+    await loadStatus(); } catch (e) { alert(e.message); }
+};
+
+$('rollback').onclick = async () => {
+  const p = await api('/api/v1/status');
+  if (!p.pending) return;
+  if (!confirm('立即回滚到变更前快照？')) return;
+  try { await api('/api/v1/fw/rollback', { method: 'POST', json: true, body: JSON.stringify({ snapshot_id: p.pending.snapshot_id }) });
+    await loadStatus(); } catch (e) { alert(e.message); }
+};
+
+$('intelrefresh').onclick = () => loadIntel().catch(e => alert(e.message));
+$('georefresh').onclick = () => loadGeo().catch(e => alert(e.message));
+$('ipquery').onclick = () => {
+  ipQuery = { source: $('ipsource').value, family: $('ipfamily').value, q: $('ipq').value.trim() };
+  loadEntries().catch(e => alert(e.message));
+};
+$('ipsource').onchange = () => { ipQuery.source = $('ipsource').value; loadEntries().catch(e => alert(e.message)); };
+$('ipfamily').onchange = () => { ipQuery.family = $('ipfamily').value; loadEntries().catch(e => alert(e.message)); };
+$('ipcsv').onclick = () => exportEntries('csv').catch(e => alert('导出失败：' + e.message));
+$('iptxt').onclick = () => exportEntries('txt').catch(e => alert('导出失败：' + e.message));
+
+loadAll();
+setInterval(loadStatus, 2000);
+</script>
+</body>
+</html>

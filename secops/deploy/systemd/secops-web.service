@@ -1,0 +1,31 @@
+[Unit]
+Description=secops 管理面（静态页 + 反代 /api 到 unix socket）
+After=secopsd.service
+Requires=secopsd.service
+# 只监听回环，对外暴露交给 nginx/caddy + mTLS
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/secops web --config /etc/secops/config.json
+Restart=always
+RestartSec=3
+# 用专用非 root 用户；该 uid 必须同时在 config 的 api.allow_uids 里，
+# 否则反代连守护进程会被 SO_PEERCRED 拒绝（fail-closed）
+User=secops
+Group=secops
+SupplementaryGroups=secops
+StateDirectory=secops-web
+ReadOnlyPaths=/usr/share/secops/web
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryDenyWriteExecute=false
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=secops-web
+
+[Install]
+WantedBy=multi-user.target

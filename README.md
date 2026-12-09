@@ -1,0 +1,36 @@
+# secops-suite 交付包（2026-11-21）
+
+三件产物，对应"3 项同步推动"：
+
+| 目录/文件 | 内容 | 怎么用 |
+|-----------|------|--------|
+| `secops/` | **MVP 骨架代码**（Go，零第三方依赖，可编译/可单测/可交叉编译） | 先读 `secops/README.md` 的「已实现/未实现」清单，再 `make check && make build` |
+| `spike/` | **§13 的 10 项 Spike 执行包 + 容器端口治理（11）+ 重启自愈（12）**（13 个脚本 + 公共库 + README） | 在**目标机**（root + nft）逐项跑，FAIL 即该能力暂不上线；先读 `spike/README.md` 的"如实说明" |
+| `恶意IP举报站-PRD.md` | **举报站独立 PRD**（数据模型/API/反刷单/72h 申诉/合规/2 人月计划） | 立项评审用；与主产品解耦，主产品仅可选接入 |
+
+配套方案文档在项目根目录：`Linux服务器开源安全软件-可行性调研与方案完善.md`（FR 编号、风险 R1–R12、
+演练 E1–E8、Spike 10 项原文均在此）。
+
+## 30 秒自检（无需 root、无需 nft）
+
+```bash
+cd secops && make check          # gofmt + vet + go test -race，全绿
+./bin/secops env                 # 探测后端与待确认变更
+./bin/secops fw plan --policy etc/policy/fw.json    # 只渲染不落地
+cd ../spike && ./04-conflict.sh  # 黑白名单冲突 10 项断言
+sudo ./11-docker-forward.sh     # 容器 forward 链与现实暴露端口（非 root 只跑渲染校验）
+sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
+./07-quarantine-restore.sh       # 隔离→还原，权限/mtime 精确
+```
+
+## 本轮实测结论（开发机，非目标机）
+
+- Go：`make check` 全绿（11 个包有单测，`-race` 通过），amd64 + arm64 均编译通过。
+- 本轮新增并已单测通过：**端口级白名单 FR-14**（per-port 集合 + `priority -300` 守卫链，全局 allow 绕不过）、
+  **容器端口治理 FR-25**（`fwd_in`/`fwd_out` 挂 `forward priority -10`，出向只封黑名单）、
+  **容器暴露面探测**（`secops env` / `fw plan` / 管理台状态把 `0.0.0.0` 发布端口标红）、
+  **重启自愈**（apply 落盘 `active.nft`，`secopsd` 启动 `Boot` 恢复 + 30s 巡检 + 超期 pending 回滚）、
+  **管理入口识别**（`secops peers` 从 `/proc/net/tcp` 取真实 SSH 来源 IP，判云厂商并给控制台提示，不自动改策略）。
+- Spike：`00/04/07` 已实跑（04 十项断言全 PASS；07 隔离往返 PASS）；`01/02/03/08` 需 root+nft，
+  `06` 需 clamav/yara，`09/10` 需 fail2ban，`11` 的内核/容器段需 root+docker —— 这些**未验证**，是本包最大的不确定点。
+- 未做真机验证的部分已在 `secops/README.md` §3.2 第 8 条逐项列明，不做任何"已支持"的含糊表述。

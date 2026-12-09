@@ -1,0 +1,44 @@
+# fail2ban jail 模板
+
+本目录的 jail 由 `secops f2b render <模板名> --out <路径>` 生成，不要手工维护。
+
+内置 8 个模板（见 `internal/f2b/f2b.go` 的 Templates()）：
+
+| 模板 | 适用场景 | 说明 |
+|------|----------|------|
+| sshd | 通用 SSH 暴力破解 | maxretry 5 / findtime 10m / bantime 1h |
+| sshd-ddos | SSH 连接风暴 | 阈值更低，bantime 更长 |
+| nginx-http-auth | 后台口令爆破 | 依赖 nginx 的 401 日志格式 |
+| nginx-botsearch | 扫描器特征路径 | 命中 /.env、/wp-login 等 |
+| nginx-limit-req | 限流触发 | 需 nginx limit_req 日志 |
+| wordpress-auth | WP 登录爆破 | 只匹配 wp-login.php POST |
+| postfix-sasl | 邮件认证失败 | 需开启 postfix SASL 日志 |
+| mysql-auth | 数据库口令爆破 | 需 mysql 错误日志 |
+| **nginx-secops-scan** | 漏扫路径/扩展名指纹（`.env`/`.git`/`actuator`/`phpmyadmin`…） | 自建 filter；只匹配 4xx/5xx，maxretry 6 / findtime 5m / bantime 24h |
+| **nginx-secops-trap** | 蜜罐禁区（`/secops-trap/`） | 自建 filter；**maxretry=1**、bantime 30 天、单独日志 `secops-trap.log`，零误报 |
+| **nginx-secops-badbot** | 扫描器/采集器 UA（sqlmap/nuclei/xray/python-requests…） | 自建 filter；UA 可伪造，只做短封 1h（降噪） |
+
+三个 `nginx-secops-*` 是**自建 filter**（上游没有），必须先生成定义文件：
+
+```bash
+secops f2b filter --all --dir /etc/fail2ban/filter.d   # 或 make install 自动铺
+secops f2b render --out /etc/fail2ban/jail.d/nginx-secops-trap.local nginx-secops-trap
+```
+
+依赖前提（不满足则正则全部失效）：
+- nginx 使用 `deploy/nginx/secops-anti-scan.conf` 里的 `log_format secops`，日志路径
+  `/var/log/nginx/access.secops.log` 与蜜罐专用 `/var/log/nginx/secops-trap.log`；
+- 蜜罐 `location` 与该 `log_format` 同时生效；
+- 三条规则默认 `enabled=false`，先 `dryrun` + 影子期再开。
+
+已知注意：`wordpress-auth` 依赖发行版自带的同名 filter，部分版本没有此文件，启用前先确认
+`ls /etc/fail2ban/filter.d/wordpress-auth.conf`，缺失则需自建。
+
+## 上线纪律（AI 规则同样适用）
+
+1. 先干跑：`secops f2b dryrun --log /var/log/auth.log --filter sshd`
+   - 命中 0 条 → **禁止上线**（说明 filter 与日志格式不匹配，上线只会白跑）
+2. 只在 `jail.d/` 放 `.local` 文件，避免覆盖发行版自带的 `jail.conf`
+3. 先影子期（只 log 不 ban）再真封：`action = %(action_)s` 改为 `action = %(action_mwl)s` 观察 24h
+4. 版本适配：0.11.x / 1.0.2 / 1.1.x 的参数名与默认路径存在差异，改配置后必须
+   `fail2ban-client -t` 校验再 reload
