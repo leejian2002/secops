@@ -984,7 +984,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 | 黑白名单 / geo 增删 | 只能整段改 JSON | 按条添加/移除，自动规范化为 CIDR |
 | 端口规则增删 | 只能整段改 JSON | `allow_ports` / `deny_ports` 结构化增删 |
 | 审计查询/导出/校验 | 只显示最近 30 条 | 动作/操作者/结果/关键字/时间过滤、分页、CSV/JSONL 导出、哈希链校验 |
-| AV 手动扫描/隔离区、fail2ban、peers、geo 本地构建、`fw/av install` | CLI 有 | **本批不做**：分别需要异步任务框架、系统装包或只读面板，留给后续批次 |
+| AV 手动扫描/隔离区、fail2ban、peers、geo 本地构建、`fw/av install` | CLI 有 | 本批不做（异步任务/系统装包/只读面板）；前四项在 6.15 补齐，`fw/av install` 仍留给装包批次 |
 
 ### 6.14.2 接口
 
@@ -1045,6 +1045,71 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 - 完整 JSON 保存会由 Go 重新序列化，未知键会保留，但字段顺序与缩进会变化，手写注释请放在
   `_comment` 字符串里（JSON 本身不支持注释）。
 
+## 6.15 Web 管理能力补齐：AV 手动扫描/隔离区、fail2ban、peers、GeoIP 本地构建（2026-12-09）
+
+### 6.15.1 本批范围
+
+| 能力 | 补前 | 本批 |
+|---|---|---|
+| AV 手动扫描 | CLI `av scan` 有；Web 无入口，且扫描可能跑很久 | 新增"触发 + 状态轮询"入口；同类型扫描串行，不占住 HTTP 请求 |
+| 隔离区管理 | CLI `av quarantine ls/restore/purge` 有；Web 无 | 列表、还原（目标存在时可确认后强制覆盖）、永久删除（必须显式 `PURGE`） |
+| fail2ban | CLI `f2b ...` 有；Web 无 | 运行状态 + jail/封禁数只读展示；内置模板预览与启用/停用，写盘后 `-t` 校验失败自动回滚 |
+| peers | CLI `peers` 有；Web 无 | 只读 SSH 来源面板，标注是否已在策略 `allow`；加白仍走原有 60 秒确认 |
+| GeoIP 本地构建 | CLI `geo build` 有；Web 只有在线下载 | 选本机 CSV + 国家代码后台构建，结果写入 `state.Geo`；仍不联网 |
+| `fw/av install` | CLI 有 | 仍不做：装包/改系统服务不适合放进同步请求，留给独立批次 |
+
+### 6.15.2 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/av/status` | 引擎可用性、处置动作、隔离条数、调度游标、运行中/最近任务 |
+| POST | `/api/v1/av/scan` | `{path, action, dry_run}`；返回 202 + `job.id`，同类型扫描已在跑则 409 |
+| GET | `/api/v1/av/scan/status?id=` | 轮询任务；缺省 `id` 返回最近一次 |
+| GET | `/api/v1/av/quarantine` | 隔离记录（最多 500 条，按时间倒序） |
+| POST | `/api/v1/av/quarantine/restore` | `{id}`；`{id, force:true, confirm:"RESTORE"}` 才允许覆盖 |
+| POST | `/api/v1/av/quarantine/purge` | `{id, confirm:"PURGE"}`；永久删除不可恢复 |
+| GET | `/api/v1/f2b/status` | 是否安装/运行、版本、jail 封禁数、内置模板与当前文件状态 |
+| POST | `/api/v1/f2b/jail` | `{name, enabled, dry_run?, confirm?}`；`dry_run` 只渲染不落盘 |
+| GET | `/api/v1/peers` | 厂商/控制台提示、SSH 来源、rescue IP、是否在 `allow` |
+| POST | `/api/v1/geo/build` | `{csv_path?, countries?, province?, key?, skip_header?}`；返回 202 + `job.id` |
+| GET | `/api/v1/geo/build/status?id=` | 轮询本地构建任务 |
+
+### 6.15.3 安全语义
+
+- **异步边界**：手动扫描与本地 CSV 构建都返回任务号，前端 1 秒轮询；
+  扫描/构建各自串行，避免多个 `clamdscan` 或两次写 `state.Geo` 互相踩踏。
+- **不绕过确认/回滚**：Web 仍不直接执行 `nft`；peers 的"加入白名单"调用既有
+  `/api/v1/fw/policy/entries`，照旧快照 → 应用 → 60 秒确认。
+- **隔离区两步确认**：还原有覆盖风险时要求 `force + confirm=RESTORE`；
+  永久删除必须 `confirm=PURGE`；隔离记录 id 只允许字母数字与 `-_`，挡住路径穿越。
+- **fail2ban 可回滚**：只写 `jail.d/<name>.local` 与自建 `filter.d`，不覆盖发行版 filter；
+  写入前备份，`fail2ban-client -t` 失败自动恢复；`reload` 失败时保留已通过校验的文件并如实返回 warning。
+- **审计**：`av.scan`、`av.restore`、`av.purge`、`f2b.jail.update`、`geo.build`；
+  异步任务在完成/失败时写入，操作者仍取登录态会话。审计日志句柄增加了互斥锁，
+  避免调度器与后台任务并发追加时破坏哈希链的 `seq/last_hash`。
+- **登录态 / CSRF / 权限不变**：仍走登录会话 + `X-CSRF-Token` + unix socket `SO_PEERCRED`。
+
+### 6.15.4 已验证 / 未验证
+
+已验证（dev-122 干净 clone + `make check`，`gofmt`/`go vet`/`go test -race` 全绿）：
+
+- `internal/api`：扫描路径校验（相对路径/不存在/隔离区自身/非法动作均 400）；
+  隔离列表、还原往返、路径穿越 id 拒绝、缺少 `PURGE` 拒绝；
+  fail2ban 模板列表、dry-run 渲染、未知模板/非法阈值/缺少 confirm 拒绝；
+  peers 响应结构与 `in_allow` 网段/单 IP 匹配；
+  GeoIP 本地构建任务（样例 CSV → `state.Geo.cn` 有前缀）、非法国家代码/缺失 CSV 拒绝；
+- `internal/f2b`：模板/渲染/校验的既有单测继续通过；新增 Apply 的 dry-run 路径不写盘；
+- `internal/audit`：哈希链测试在加锁后继续通过。
+
+未验证 / 已知限制：
+
+- **dev-122 未安装 fail2ban**（`fail2ban-client` 不存在），因此只验证了状态页的"未安装"降级、
+  参数校验与 dry-run；真实写 `/etc/fail2ban` + `fail2ban-client -t/reload` 未在真机执行；
+- **AV 扫描只做了接口/单测**：dev-122 装有 `clamscan`/`clamdscan`，但未通过 Web
+  对真实目录做端到端点击回归；扫描引擎执行路径复用 6.7 已验证的 `av.Execute`；
+- **GeoIP 本地构建只用样例 CSV 验证**，未用完整 DB-IP/MaxMind 大文件压测耗时；
+- 浏览器自动化点击仍未做：本批做内联 JS 语法检查（`node`）+ API 级测试。
+
 ---
 
 ## 7. 测试与交叉编译
@@ -1062,6 +1127,7 @@ go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/
 go test ./internal/audit -v                  # 哈希链篡改检测
 go test ./internal/store -v                  # 状态库往返/整体替换/并发读写/旧 JSON 迁移
 go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/CSV/TXT 导出
+go test ./internal/api -run 'TestAV|TestF2B|TestPeers|TestGeoBuild' -v  # 手动扫描/隔离区、fail2ban、peers、本地构建
 go test ./internal/auth -v                   # PBKDF2 向量、账号库、会话过期、登录限流、CSRF 令牌
 ```
 

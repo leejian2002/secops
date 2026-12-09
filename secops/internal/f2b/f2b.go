@@ -6,12 +6,16 @@
 package f2b
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 )
 
 // Params 是一个 jail 的参数。
@@ -177,12 +181,20 @@ type Status struct {
 }
 
 func client(args ...string) (string, error) {
-	cmd := exec.Command("fail2ban-client", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "fail2ban-client", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("fail2ban-client %s 失败: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+// Available 判断本机是否装了 fail2ban-client；管理台据此区分"没装"和"装了但没跑"。
+func Available() bool {
+	_, err := exec.LookPath("fail2ban-client")
+	return err == nil
 }
 
 // GetStatus 读取整体状态与各 jail 的封禁情况。
@@ -309,4 +321,165 @@ func parseRegexOutput(text string) DryRunResult {
 		r.Matched = atoi(m[1])
 	}
 	return r
+}
+
+// ApplyOptions 描述一次"把模板落到 jail.d/filter.d"的操作。
+type ApplyOptions struct {
+	FilterDir string
+	JailDir   string
+	DryRun    bool
+	Reload    bool
+	Now       string
+}
+
+// ApplyResult 是落盘结果；DryRun 时只有 Rendered 与路径。
+type ApplyResult struct {
+	Name       string   `json:"name"`
+	Enabled    bool     `json:"enabled"`
+	FilterPath string   `json:"filter_path"`
+	JailPath   string   `json:"jail_path"`
+	Rendered   string   `json:"rendered,omitempty"`
+	Wrote      bool     `json:"wrote"`
+	Tested     bool     `json:"tested"`
+	Reloaded   bool     `json:"reloaded"`
+	Output     string   `json:"output,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
+
+// Apply 渲染并写入一个 jail，随后 `fail2ban-client -t` 校验；校验失败会回滚文件。
+//
+// 只写 jail.d/<name>.local；自建 filter（nginx-secops-*）同时写 filter.d/<name>.conf。
+// 发行版自带的 filter 不写、不覆盖，缺失时只给 warning（写空文件反而会让 jail 起不来）。
+func Apply(p Params, o ApplyOptions) (ApplyResult, error) {
+	if err := p.Validate(); err != nil {
+		return ApplyResult{}, err
+	}
+	if o.FilterDir == "" || o.JailDir == "" {
+		return ApplyResult{}, fmt.Errorf("filter_dir / jail_dir 未配置")
+	}
+	if o.Now == "" {
+		o.Now = time.Now().UTC().Format(time.RFC3339)
+	}
+	res := ApplyResult{
+		Name: p.Name, Enabled: p.Enabled,
+		JailPath: filepath.Join(o.JailDir, p.Name+".local"),
+	}
+	text, err := Render(p, o.Now)
+	if err != nil {
+		return res, err
+	}
+	res.Rendered = text
+
+	customFilter, hasCustom := Filters()[p.Filter]
+	res.FilterPath = filepath.Join(o.FilterDir, p.Filter+".conf")
+	if !hasCustom {
+		if _, err := os.Stat(res.FilterPath); err != nil {
+			res.Warnings = append(res.Warnings, "发行版可能没有 filter "+p.Filter+".conf，启用前请确认（缺 filter 时 fail2ban 会启动失败）")
+		}
+	}
+	if o.DryRun {
+		return res, nil
+	}
+
+	backups := map[string]*fileBackup{}
+	save := func(path string, data []byte, mode os.FileMode) error {
+		old, err := readBackup(path)
+		if err != nil {
+			return err
+		}
+		backups[path] = old
+		if err := writeAtomic(path, data, mode); err != nil {
+			return err
+		}
+		return nil
+	}
+	restoreAll := func() {
+		for path, old := range backups {
+			if old.exists {
+				_ = writeAtomic(path, old.data, old.mode)
+			} else {
+				_ = os.Remove(path)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(o.JailDir, 0o755); err != nil {
+		return res, err
+	}
+	if hasCustom {
+		if err := os.MkdirAll(o.FilterDir, 0o755); err != nil {
+			return res, err
+		}
+		if err := save(res.FilterPath, []byte(customFilter), 0o644); err != nil {
+			return res, err
+		}
+	}
+	if err := save(res.JailPath, []byte(text), 0o644); err != nil {
+		restoreAll()
+		return res, err
+	}
+	res.Wrote = true
+
+	out, err := client("-t")
+	res.Output = strings.TrimSpace(out)
+	res.Tested = err == nil
+	if err != nil {
+		restoreAll()
+		res.Wrote = false
+		return res, fmt.Errorf("fail2ban 配置校验失败，已恢复原文件: %w", err)
+	}
+	if !o.Reload {
+		return res, nil
+	}
+	out, err = client("reload")
+	if err != nil {
+		// 文件本身已通过 -t；reload 失败通常是服务没跑。保留文件，交给运维启动后生效。
+		res.Output = strings.TrimSpace(res.Output + "\n" + out)
+		res.Warnings = append(res.Warnings, "reload 失败（fail2ban 可能没在运行）：配置已落盘，启动/重载后生效")
+		return res, nil
+	}
+	res.Reloaded = true
+	res.Output = strings.TrimSpace(res.Output + "\n" + out)
+	return res, nil
+}
+
+type fileBackup struct {
+	exists bool
+	data   []byte
+	mode   os.FileMode
+}
+
+func readBackup(path string) (*fileBackup, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return &fileBackup{}, nil
+		}
+		return nil, err
+	}
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	return &fileBackup{exists: true, data: b, mode: mode}, nil
+}
+
+func writeAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".f2b-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(name, mode); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }

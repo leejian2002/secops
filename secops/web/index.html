@@ -219,6 +219,43 @@
   </section>
 
   <section class="wide">
+    <h2>手动扫描与隔离区 <span id="avstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>手动扫描</h3>
+        <label>路径（绝对路径；文件或目录）</label>
+        <input type="text" id="av-path" placeholder="/tmp/upload 或 /home/user/file">
+        <label>命中处置</label>
+        <select id="av-action">
+          <option value="quarantine">隔离（默认）</option>
+          <option value="alert">只告警</option>
+          <option value="delete">删除（系统路径自动降级为隔离）</option>
+        </select>
+        <label><input type="checkbox" id="av-dry"> 只演练（不搬文件、不删除）</label>
+        <div class="row">
+          <button class="primary" id="av-scan-btn">开始扫描</button>
+          <button id="av-refresh">刷新状态</button>
+        </div>
+        <div id="av-scan-msg" class="msg" style="margin-top:8px">尚未启动扫描</div>
+      </div>
+      <div class="rptcard">
+        <h3>最近一次手动扫描</h3>
+        <div id="av-result" style="color:var(--muted);font-size:12.5px">（无）</div>
+      </div>
+    </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">隔离区</h3>
+    <div class="row" style="margin-top:0">
+      <button id="av-q-refresh">刷新隔离区</button>
+      <span id="av-q-msg" class="msg"></span>
+    </div>
+    <div id="av-qtable" style="color:var(--muted);margin-top:10px">（未加载）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      扫描在后台执行，页面只轮询进度；隔离 payload 权限 0000，元数据保留原路径/属主/权限/mtime。
+      还原与永久删除都会写审计；<b>永久删除不可恢复</b>。系统路径的 delete 会自动降级为隔离。
+    </p>
+  </section>
+
+  <section class="wide">
     <h2>告警渠道 <span id="alertstate" style="color:var(--muted);font-weight:400"></span></h2>
     <div class="rptgrid">
       <div class="rptcard">
@@ -287,10 +324,56 @@
     </div>
     <div id="geobox" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="georefresh">刷新</button></div>
+    <div class="rptcard" style="margin-top:10px">
+      <h3>本地 CSV 构建（不联网）</h3>
+      <label>CSV 路径（留空 = 当前数据源指向的文件）</label>
+      <input type="text" id="geo-csv-path" placeholder="/var/lib/secops/geo/geolite2-country.csv">
+      <label>国家代码（逗号/空格分隔；留空 = config.json 的 geo.countries）</label>
+      <input type="text" id="geo-build-countries" placeholder="CN,US">
+      <label>省/州（可选，精确匹配）</label>
+      <input type="text" id="geo-build-province">
+      <label><input type="checkbox" id="geo-build-skip-header"> CSV 首行是表头</label>
+      <div class="row">
+        <button class="primary" id="geo-build-btn">开始构建</button>
+        <button id="geo-build-refresh">刷新构建状态</button>
+      </div>
+      <div id="geo-build-msg" class="msg" style="margin-top:8px">未启动构建</div>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      串行 + 状态轮询，避免大 CSV 解析把请求卡死；构建结果写入 state，防火墙规则仍需重新应用一次才生效。
+      本地文件由你自行准备（DB-IP City Lite 或同列序 CSV），程序不联网、不代下。
+    </p>
     <p style="color:var(--muted);margin:10px 0 0">
       地理封禁要先有一份国家归属库。GeoLite2 是免费的，但<b>必须你自己注册</b>——我们不代持账号、也不内置任何人的 key。
       下载后会在本机解包、转成 secops 自己的 CSV，再按 <code>geo.countries</code> 里点名的国家生成集合。
       使用与再分发受 MaxMind EULA 约束，界面与文档需保留署名。
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>fail2ban <span id="f2bstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptcard">
+      <h3>运行状态</h3>
+      <div id="f2bjails" style="color:var(--muted);font-size:12.5px">（未加载）</div>
+      <div class="row"><button id="f2b-refresh">刷新</button></div>
+    </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">内置 jail 模板</h3>
+    <div id="f2btemplates" style="color:var(--muted)">（未加载）</div>
+    <pre id="f2bpreview" style="display:none;margin-top:10px"></pre>
+    <p style="color:var(--muted);margin:10px 0 0">
+      写入 <code>jail.d/&lt;name&gt;.local</code>（自建 filter 同时写 <code>filter.d</code>）后执行
+      <code>fail2ban-client -t</code> 校验，失败会自动恢复原文件；不会覆盖发行版自带 filter。
+      预览只渲染不落盘。
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>管理入口（SSH 来源）<span id="peersstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="kv" id="peersmeta">（未加载）</div>
+    <div id="peertable" style="margin-top:10px;color:var(--muted)">（未加载）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      只读面板：从 <code>/proc/net/tcp{,6}</code> 解析当前已建立的 SSH 来源，并判断是否已在策略 allow 里。
+      「加入白名单」仍走防火墙策略的 60 秒确认窗口，不会绕过。云控制台走带外管理通道，通常不需要也不要试图加白。
     </p>
   </section>
 
@@ -1298,7 +1381,377 @@ async function loadGeo() {
     + (g.enabled ? '' : ' · 已关闭')
     + ' · 数据源 ' + (g.source || 'auto');
   box.appendChild(geoCard(g));
+  if (!$('geo-csv-path').value) $('geo-csv-path').value = g.data_file || '';
 }
+
+// ---------- 手动扫描 / 隔离区 ----------
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(1) + ' MB';
+}
+
+async function pollJob(path, id, onUpdate) {
+  for (let i = 0; i < 600; i++) {
+    const r = await api(path + '?id=' + encodeURIComponent(id));
+    if (onUpdate) onUpdate(r.job);
+    if (!r.job || r.job.status !== 'running') return r.job;
+    await new Promise(res => setTimeout(res, 1000));
+  }
+  throw new Error('等待任务超时（可稍后点刷新查看状态）');
+}
+
+function renderAVJob(j) {
+  const box = $('av-result');
+  box.innerHTML = '';
+  box.className = 'kv';
+  if (!j) { box.textContent = '（无）'; return; }
+  const status = j.status === 'running' ? '执行中…' : (j.status === 'error' ? '失败' : '完成');
+  const rows = [
+    ['任务', j.id],
+    ['状态', status, j.status === 'error' ? 'bad' : (j.status === 'running' ? 'warn' : 'ok')],
+  ];
+  if (j.status === 'error') rows.push(['错误', j.error || '', 'bad']);
+  const rep = (j.result && typeof j.result === 'object') ? j.result : null;
+  if (rep) {
+    rows.push(['模式', rep.mode || 'path']);
+    rows.push(['命中', String((rep.hits || []).length)]);
+    const disp = rep.disposition || {};
+    rows.push(['已隔离', String((disp.findings || []).length)]);
+    rows.push(['已删除', String((disp.deleted || []).length)]);
+    rows.push(['耗时', (rep.duration_ms || 0) + ' ms']);
+    if ((rep.errors || []).length) rows.push(['提示', rep.errors.slice(0, 5).join('；'), 'warn']);
+  }
+  kv(box, rows);
+  const hits = rep && (rep.disposition || {}).handled || [];
+  if (hits.length) {
+    const t = document.createElement('table');
+    t.className = 'iptable';
+    const head = document.createElement('tr');
+    for (const h of ['路径', '签名', '动作', '隔离 ID']) {
+      const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+    }
+    t.appendChild(head);
+    for (const h of hits.slice(0, 100)) {
+      const tr = document.createElement('tr');
+      for (const v of [h.path, h.signature, h.action + (h.note ? '（' + h.note + '）' : ''), h.id || '']) {
+        const td = document.createElement('td'); td.textContent = v || ''; tr.appendChild(td);
+      }
+      t.appendChild(tr);
+    }
+    box.appendChild(t);
+  }
+}
+
+async function loadAV() {
+  const r = await api('/api/v1/av/status');
+  const st = r.scan_state || {};
+  const parts = [];
+  parts.push(r.engine_available ? '引擎 ' + r.engine : '引擎不可用');
+  parts.push('处置 ' + r.action);
+  parts.push('隔离 ' + r.quarantine_count + ' 条');
+  if (st.last_incremental && String(st.last_incremental).indexOf('0001-01-01') !== 0) {
+    parts.push('上次增量 ' + fmtTime(st.last_incremental));
+  }
+  if (st.last_error) parts.push('上次错误：' + st.last_error);
+  const el = $('avstate');
+  el.textContent = '　' + parts.join(' · ');
+  el.className = r.engine_available ? '' : 'bad';
+  if (r.running) renderAVJob(r.running);
+  else if ((r.recent || []).length) renderAVJob(r.recent[0]);
+  if (r.action) $('av-action').value = r.action;
+}
+
+async function loadQuarantine() {
+  const r = await api('/api/v1/av/quarantine');
+  $('av-q-msg').textContent = r.total + ' 条 · ' + r.dir;
+  const box = $('av-qtable');
+  box.innerHTML = '';
+  if (!r.total) { box.textContent = '（隔离区为空）'; return; }
+  const t = document.createElement('table');
+  t.className = 'iptable';
+  const head = document.createElement('tr');
+  for (const h of ['ID', '原路径', '签名', '大小', '创建时间', '动作', '状态', '操作']) {
+    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+  }
+  t.appendChild(head);
+  for (const f of r.findings) {
+    const tr = document.createElement('tr');
+    const restored = !!f.restored_at;
+    const cells = [
+      f.id, f.path, f.signature, fmtBytes(f.size),
+      f.created_at ? new Date(f.created_at).toLocaleString() : '',
+      f.action, restored ? '已还原' : '隔离中'
+    ];
+    cells.forEach((v, i) => {
+      const td = document.createElement('td');
+      td.textContent = v || '';
+      if (i === 0) td.className = 'mono';
+      if (i === 6) td.className = restored ? 'ok' : 'warn';
+      tr.appendChild(td);
+    });
+    const ops = document.createElement('td');
+    const rb = document.createElement('button');
+    rb.textContent = '还原';
+    rb.disabled = restored;
+    rb.onclick = async () => {
+      if (!confirm('把 ' + f.path + ' 还原回原路径？')) return;
+      try {
+        try {
+          await api('/api/v1/av/quarantine/restore', { method: 'POST', json: true,
+            body: JSON.stringify({ id: f.id }) });
+        } catch (e) {
+          if (!confirm('还原失败：' + e.message + '\n\n目标已存在时会拒绝覆盖。是否强制覆盖？')) throw e;
+          await api('/api/v1/av/quarantine/restore', { method: 'POST', json: true,
+            body: JSON.stringify({ id: f.id, force: true, confirm: 'RESTORE' }) });
+        }
+        await loadQuarantine(); await loadAV();
+      } catch (e) { alert('还原失败：' + e.message); }
+    };
+    const pb = document.createElement('button');
+    pb.className = 'danger';
+    pb.textContent = '永久删除';
+    pb.onclick = async () => {
+      if (!confirm('永久删除隔离记录 ' + f.id + '？\n文件内容将不可恢复，只保留审计记录。')) return;
+      try {
+        await api('/api/v1/av/quarantine/purge', { method: 'POST', json: true,
+          body: JSON.stringify({ id: f.id, confirm: 'PURGE' }) });
+        await loadQuarantine(); await loadAV();
+      } catch (e) { alert('删除失败：' + e.message); }
+    };
+    ops.appendChild(rb); ops.appendChild(document.createTextNode(' ')); ops.appendChild(pb);
+    tr.appendChild(ops);
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+}
+
+$('av-scan-btn').onclick = async () => {
+  const path = $('av-path').value.trim();
+  if (!path) { setMsg('av-scan-msg', '先填要扫描的绝对路径', 'bad'); return; }
+  setMsg('av-scan-msg', '启动中…', '');
+  const btn = $('av-scan-btn');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/v1/av/scan', { method: 'POST', json: true,
+      body: JSON.stringify({ path: path, action: $('av-action').value, dry_run: $('av-dry').checked }) });
+    setMsg('av-scan-msg', '已启动任务 ' + r.job.id + '，后台扫描中…', '');
+    const j = await pollJob('/api/v1/av/scan/status', r.job.id, function (cur) {
+      if (cur && cur.status === 'running') setMsg('av-scan-msg', '扫描中…已运行 ' +
+        Math.round((Date.now() - new Date(cur.started_at).getTime()) / 1000) + ' 秒', '');
+    });
+    renderAVJob(j);
+    if (j && j.status === 'error') setMsg('av-scan-msg', '扫描失败：' + j.error, 'bad');
+    else setMsg('av-scan-msg', '扫描完成', 'ok');
+    await loadAV(); await loadQuarantine();
+  } catch (e) {
+    setMsg('av-scan-msg', '启动失败：' + e.message, 'bad');
+  }
+  btn.disabled = false;
+};
+$('av-refresh').onclick = () => { loadAV().catch(e => setMsg('av-scan-msg', '加载失败：' + e.message, 'bad')); loadQuarantine().catch(() => {}); };
+$('av-q-refresh').onclick = () => loadQuarantine().catch(e => setMsg('av-q-msg', '加载失败：' + e.message, 'bad'));
+
+// ---------- fail2ban ----------
+function renderF2BTemplates(v) {
+  const box = $('f2btemplates');
+  box.innerHTML = '';
+  if (!(v.templates || []).length) { box.textContent = '（没有内置模板）'; return; }
+  const t = document.createElement('table');
+  t.className = 'iptable';
+  const head = document.createElement('tr');
+  for (const h of ['模板', 'filter', '日志', '阈值（重试/窗口/封禁）', '文件', '状态', '操作']) {
+    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+  }
+  t.appendChild(head);
+  for (const p of v.templates) {
+    const tr = document.createElement('tr');
+    const cur = p.jail_present ? p.current_enabled : p.enabled;
+    const cells = [
+      p.name, p.filter, p.logpath,
+      p.maxretry + ' / ' + p.findtime + 's / ' + p.bantime + 's',
+      p.jail_present ? '已写入' : (p.filter_present ? '未写入' : 'filter 缺失'),
+      cur ? '启用' : '停用'
+    ];
+    cells.forEach((x, i) => {
+      const td = document.createElement('td'); td.textContent = x || '';
+      if (i === 5) td.className = cur ? 'ok' : 'warn';
+      tr.appendChild(td);
+    });
+    const ops = document.createElement('td');
+    const pv = document.createElement('button');
+    pv.textContent = '预览';
+    pv.onclick = async () => {
+      try {
+        const r = await api('/api/v1/f2b/jail', { method: 'POST', json: true,
+          body: JSON.stringify({ name: p.name, enabled: cur, dry_run: true }) });
+        const pre = $('f2bpreview');
+        pre.style.display = 'block';
+        pre.textContent = (r.result.warnings || []).join('\n') +
+          (r.result.warnings && r.result.warnings.length ? '\n\n' : '') + r.result.rendered;
+      } catch (e) { alert('预览失败：' + e.message); }
+    };
+    const tg = document.createElement('button');
+    tg.className = cur ? '' : 'primary';
+    tg.textContent = cur ? '停用' : '启用';
+    tg.disabled = !v.available;
+    tg.onclick = async () => {
+      if (!confirm((cur ? '停用' : '启用') + ' jail ' + p.name + '？\n会写 /etc/fail2ban 并用 fail2ban-client reload 重载。')) return;
+      try {
+        const r = await api('/api/v1/f2b/jail', { method: 'POST', json: true,
+          body: JSON.stringify({ name: p.name, enabled: !cur, confirm: true }) });
+        const w = (r.result.warnings || []).join('；');
+        alert((!cur ? '已启用 ' : '已停用 ') + p.name + (w ? '\n提示：' + w : ''));
+        await loadF2B();
+      } catch (e) { alert('操作失败：' + e.message); }
+    };
+    ops.appendChild(pv); ops.appendChild(document.createTextNode(' ')); ops.appendChild(tg);
+    tr.appendChild(ops);
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+}
+
+async function loadF2B() {
+  const r = await api('/api/v1/f2b/status');
+  const el = $('f2bstate');
+  el.textContent = '　' + (r.available ? (r.running ? '已运行 ' + (r.version || '') : '已安装但未运行') : '未安装')
+    + ' · ' + (r.templates || []).length + ' 个模板'
+    + (r.error ? ' · ' + r.error : '');
+  el.className = (r.available && r.running) ? 'ok' : 'warn';
+  const box = $('f2bjails');
+  box.innerHTML = '';
+  if (!r.available) {
+    box.textContent = '未找到 fail2ban-client：先安装 fail2ban（CLI 也有 f2b 模板与 dryrun 命令）';
+    renderF2BTemplates(r);
+    return;
+  }
+  if (!(r.jails || []).length) { box.textContent = '没有运行中的 jail'; renderF2BTemplates(r); return; }
+  const t = document.createElement('table');
+  t.className = 'iptable';
+  const head = document.createElement('tr');
+  for (const h of ['jail', '失败数', '当前封禁', '封禁 IP']) {
+    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+  }
+  t.appendChild(head);
+  for (const j of r.jails) {
+    const tr = document.createElement('tr');
+    for (const v of [j.name, String(j.failed || 0), String(j.banned || 0), (j.banned_ips || []).join(', ')]) {
+      const td = document.createElement('td'); td.textContent = v; tr.appendChild(td);
+    }
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+  renderF2BTemplates(r);
+}
+
+$('f2b-refresh').onclick = () => loadF2B().catch(e => alert('加载失败：' + e.message));
+
+// ---------- 管理入口 peers ----------
+async function loadPeers() {
+  const r = await api('/api/v1/peers');
+  $('peersstate').textContent = '　' + (r.vendor || 'unknown');
+  const rows = [
+    ['云厂商', r.vendor || 'unknown'],
+    ['控制台提示', r.console_hint || '-'],
+    ['rescue_ips', (r.rescue_ips || []).join(', ') || '未配置', (r.rescue_ips || []).length ? '' : 'warn'],
+  ];
+  if ((r.warnings || []).length) rows.push(['提示', r.warnings.join('；'), 'warn']);
+  if (r.policy_error) rows.push(['策略读取', r.policy_error, 'bad']);
+  kv($('peersmeta'), rows);
+
+  const box = $('peertable');
+  box.innerHTML = '';
+  if (!(r.peers || []).length) {
+    box.textContent = '未发现已建立的 SSH 连接（请在正在 SSH 的会话里查看；或守护进程与 SSH 不在同一 netns）';
+    return;
+  }
+  const t = document.createElement('table');
+  t.className = 'iptable';
+  const head = document.createElement('tr');
+  for (const h of ['来源 IP', '连接数', '来源', '策略 allow', '操作']) {
+    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+  }
+  t.appendChild(head);
+  for (const p of r.peers) {
+    const tr = document.createElement('tr');
+    [p.ip, String(p.count || 0), p.source || '', p.in_allow ? '已在 allow' : '未在 allow'].forEach((x, i) => {
+      const td = document.createElement('td'); td.textContent = x;
+      if (i === 0) td.className = 'mono';
+      if (i === 3) td.className = p.in_allow ? 'ok' : 'warn';
+      tr.appendChild(td);
+    });
+    const ops = document.createElement('td');
+    const cp = document.createElement('button');
+    cp.textContent = '复制';
+    cp.onclick = () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(p.ip).then(() => {}).catch(() => prompt('复制该 IP：', p.ip));
+      } else { prompt('复制该 IP：', p.ip); }
+    };
+    const add = document.createElement('button');
+    add.className = p.in_allow ? '' : 'primary';
+    add.textContent = p.in_allow ? '已在白名单' : '加入白名单';
+    add.disabled = !!p.in_allow;
+    add.onclick = async () => {
+      if (await policyEntry('allow', [p.ip], [])) await loadPeers();
+    };
+    ops.appendChild(cp); ops.appendChild(document.createTextNode(' ')); ops.appendChild(add);
+    tr.appendChild(ops);
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+}
+
+// ---------- GeoIP 本地构建 ----------
+function renderGeoBuildJob(j) {
+  if (!j) { setMsg('geo-build-msg', '没有构建任务', ''); return; }
+  if (j.status === 'running') {
+    setMsg('geo-build-msg', '构建中…（任务 ' + j.id + '）', '');
+    return;
+  }
+  if (j.status === 'error') {
+    setMsg('geo-build-msg', '构建失败：' + (j.error || ''), 'bad');
+    return;
+  }
+  const r = j.result || {};
+  const parts = (r.countries || []).map(function (x) {
+    return x.country + '→' + x.key + '（' + x.prefixes + ' 个前缀）';
+  });
+  let text = '完成：' + (parts.join('、') || (r.built || []).join(', '));
+  if ((r.warnings || []).length) text += '　提示：' + r.warnings.join('；');
+  setMsg('geo-build-msg', text, 'ok');
+}
+
+$('geo-build-btn').onclick = async () => {
+  const btn = $('geo-build-btn');
+  btn.disabled = true;
+  setMsg('geo-build-msg', '启动中…', '');
+  try {
+    const body = {
+      csv_path: $('geo-csv-path').value.trim(),
+      countries: splitLines($('geo-build-countries').value),
+      province: $('geo-build-province').value.trim(),
+      skip_header: $('geo-build-skip-header').checked
+    };
+    const r = await api('/api/v1/geo/build', { method: 'POST', json: true, body: JSON.stringify(body) });
+    setMsg('geo-build-msg', '已启动任务 ' + r.job.id + '，后台构建中…', '');
+    const j = await pollJob('/api/v1/geo/build/status', r.job.id, renderGeoBuildJob);
+    renderGeoBuildJob(j);
+    await loadGeo();
+  } catch (e) {
+    setMsg('geo-build-msg', '构建失败：' + e.message, 'bad');
+  }
+  btn.disabled = false;
+};
+$('geo-build-refresh').onclick = async () => {
+  try {
+    const r = await api('/api/v1/geo/build/status');
+    renderGeoBuildJob(r.job);
+    await loadGeo();
+  } catch (e) { setMsg('geo-build-msg', '刷新失败：' + e.message, 'bad'); }
+};
 
 let ipQuery = { source: '', family: '', q: '' };
 
@@ -1375,10 +1828,14 @@ async function loadAll() {
     await loadStatus();
     await loadSuggestions().catch(() => { $('suggestions').textContent = '建议加载失败（daemon 未启动？）'; });
     await loadScanSettings().catch(() => { setMsg('scan-msg', '扫描计划加载失败（daemon 未启动？）', 'bad'); });
+    await loadAV().catch(() => { $('avstate').textContent = '　扫描状态加载失败（daemon 未启动？）'; });
+    await loadQuarantine().catch(() => { $('av-qtable').textContent = '隔离区加载失败（daemon 未启动？）'; });
     await loadAlertSettings().catch(() => { setMsg('alert-msg', '告警渠道加载失败（daemon 未启动？）', 'bad'); });
     await loadReports().catch(() => { $('rptarch').textContent = '报告计划加载失败（daemon 未启动？）'; });
     await loadIntel().catch(() => { $('intelfeeds').textContent = '情报源加载失败（daemon 未启动？）'; });
     await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });
+    await loadF2B().catch(() => { $('f2btemplates').textContent = 'fail2ban 状态加载失败（daemon 未启动？）'; });
+    await loadPeers().catch(() => { $('peertable').textContent = '管理入口加载失败（daemon 未启动？）'; });
     await loadEntries().catch(() => { $('iptable').textContent = '本地恶意 IP 加载失败（daemon 未启动？）'; });
     await loadPolicy().catch(e => { $('polmeta').textContent = '策略加载失败：' + e.message; });
     await loadAudit(true).catch(e => { $('audittable').textContent = '审计加载失败：' + e.message; });

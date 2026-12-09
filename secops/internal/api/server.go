@@ -36,6 +36,9 @@ type Server struct {
 	intelMu sync.Mutex
 	// settingsMu 串行化运行期设置的读-改-写，避免两个浏览器同时保存时后写覆盖前写
 	settingsMu sync.Mutex
+	// jobs 是异步任务（手动扫描 / 本地构建）的进程内状态
+	jobs     *jobRegistry
+	jobsOnce sync.Once
 }
 
 // New 构造服务（同时打开审计日志）。
@@ -152,6 +155,17 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/geo/settings", s.auth(s.handleGeoSettings))
 	mux.HandleFunc("/api/v1/geo/key", s.auth(s.handleGeoKey))
 	mux.HandleFunc("/api/v1/geo/download", s.auth(s.handleGeoDownload))
+	mux.HandleFunc("/api/v1/geo/build", s.auth(s.handleGeoBuild))
+	mux.HandleFunc("/api/v1/geo/build/status", s.auth(s.handleGeoBuildStatus))
+	mux.HandleFunc("/api/v1/av/status", s.auth(s.handleAVStatus))
+	mux.HandleFunc("/api/v1/av/scan", s.auth(s.handleAVScan))
+	mux.HandleFunc("/api/v1/av/scan/status", s.auth(s.handleAVScanStatus))
+	mux.HandleFunc("/api/v1/av/quarantine", s.auth(s.handleQuarantine))
+	mux.HandleFunc("/api/v1/av/quarantine/restore", s.auth(s.handleQuarantineRestore))
+	mux.HandleFunc("/api/v1/av/quarantine/purge", s.auth(s.handleQuarantinePurge))
+	mux.HandleFunc("/api/v1/f2b/status", s.auth(s.handleF2BStatus))
+	mux.HandleFunc("/api/v1/f2b/jail", s.auth(s.handleF2BJail))
+	mux.HandleFunc("/api/v1/peers", s.auth(s.handlePeers))
 	mux.HandleFunc("/api/v1/settings/scan", s.auth(s.handleScanSettings))
 	mux.HandleFunc("/api/v1/settings/alert", s.auth(s.handleAlertSettings))
 	mux.HandleFunc("/api/v1/reports", s.auth(s.handleReports))

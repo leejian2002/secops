@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -29,7 +30,11 @@ type Entry struct {
 }
 
 // Log 是审计日志句柄。
+//
+// mu 串行化并发写入：管理 API、扫描调度器与后台任务会同时写同一条链，
+// 不加锁时 seq/lastHash 会互相覆盖，导致链本身自相矛盾。
 type Log struct {
+	mu       sync.Mutex
 	path     string
 	seq      int64
 	lastHash string
@@ -117,6 +122,8 @@ func trimSpace(b []byte) []byte {
 
 // Append 追加一条记录并返回写入后的内容（含 hash）。
 func (l *Log) Append(e Entry) (Entry, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.seq++
 	e.Seq = l.seq
 	if e.TS == "" {
