@@ -1098,7 +1098,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
   fail2ban 模板列表、dry-run 渲染、未知模板/非法阈值/缺少 confirm 拒绝；
   peers 响应结构与 `in_allow` 网段/单 IP 匹配；
   GeoIP 本地构建任务（样例 CSV → `state.Geo.cn` 有前缀）、非法国家代码/缺失 CSV 拒绝；
-- `internal/f2b`：模板/渲染/校验的既有单测继续通过；新增 Apply 的 dry-run 路径不写盘；
+- `internal/f2b`：模板/渲染/校验的既有单测继续通过；新增 `Apply` 的 dry-run 由 API 测试覆盖，不写盘；
 - `internal/audit`：哈希链测试在加锁后继续通过。
 
 未验证 / 已知限制：
