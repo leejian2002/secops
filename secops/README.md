@@ -122,7 +122,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 重启自愈与巡检：apply/rollback 落盘 `active.nft`（内核真实规则 dump）；`secopsd` 启动 `Boot` 恢复被清掉的表、回滚超期变更；`guard.reconcile_seconds`（默认 30s）巡检，网桥漂移只告警 | `internal/reconcile` `internal/fw/active.go` | 单测覆盖可恢复判定、漂移、超期 pending；真机验证见 spike 12 |
 | 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
-| Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 8 组；2026-12-09 dev-122 端到端验证（见 6.12） |
+| Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 9 组（认证 8 + 审计写入 1）；2026-12-09 dev-122 端到端验证（见 6.12） |
 | 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）；本机验证收发与拒绝明文路径，见 6.7.8 |
 | API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + 登录会话/Bearer 反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 认证登录已做端到端验证（6.12）；`secopsd` 常驻启动仍未验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
@@ -863,7 +863,8 @@ Web 仍只监听 `127.0.0.1`，危险操作仍然走"apply + 60 秒确认 + 超�
 ### 6.12.6 已验证 / 未验证（dev-122，2026-12-09）
 
 单测（`go test ./internal/auth`）：PBKDF2 公开测试向量、哈希往返/错误密码、账号文件 0600 与无明文、
-首次初始化只能一次、坏 JSON 拒绝启动、会话创建/过期/删除、限流锁定与窗口过期。
+首次初始化只能一次、坏 JSON 拒绝启动、会话创建/过期/删除、限流锁定与窗口过期；
+`internal/api` 另有一组测试校验登录审计动作白名单与哈希链写入（非白名单动作不写链）。
 
 端到端（临时 root，`secops web` 前台起在 127.0.0.1:18443，curl 真跑）：
 
