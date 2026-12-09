@@ -220,6 +220,18 @@ func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// csvSafe 防止审计字段以 = + - @ 开头时被 Excel/Sheets 当公式执行。
+func csvSafe(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
@@ -255,8 +267,8 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 			func(e audit.Entry, raw string) error {
 				detail, _ := json.Marshal(e.Detail)
 				return cw.Write([]string{
-					strconv.FormatInt(e.Seq, 10), e.TS, e.Actor, e.Action, e.Target, e.Result,
-					string(detail), e.Prev, e.Hash,
+					strconv.FormatInt(e.Seq, 10), csvSafe(e.TS), csvSafe(e.Actor), csvSafe(e.Action),
+					csvSafe(e.Target), csvSafe(e.Result), csvSafe(string(detail)), csvSafe(e.Prev), csvSafe(e.Hash),
 				})
 			})
 		cw.Flush()

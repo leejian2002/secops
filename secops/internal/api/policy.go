@@ -51,7 +51,7 @@ type policyView struct {
 	Path           string            `json:"path"`
 	OverlayPath    string            `json:"overlay_path"`
 	Exists         bool              `json:"exists"`
-	Base           json.RawMessage   `json:"base"`
+	Base           string            `json:"base"`
 	BaseSpec       policy.Spec       `json:"base_spec"`
 	Effective      policy.Spec       `json:"effective"`
 	Overlay        policy.Overlay    `json:"overlay"`
@@ -98,7 +98,9 @@ func (s *Server) buildPolicyView() policyView {
 		raw = s.defaultPolicyRaw()
 		v.CompileError = "读取策略文件失败: " + err.Error()
 	}
-	v.Base = json.RawMessage(raw)
+	// 用字符串回传原文：文件里就算有语法错误，也要让编辑器能拿到原文去修，
+	// 而不是用一个无法序列化的 json.RawMessage 把整个 GET 响应弄坏。
+	v.Base = string(raw)
 
 	var base policy.Spec
 	if err := json.Unmarshal(raw, &base); err != nil {

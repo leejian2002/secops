@@ -90,6 +90,22 @@ func TestAuditVerifyDetectsTamper(t *testing.T) {
 	}
 }
 
+func TestAuditExportEscapesCSVFormula(t *testing.T) {
+	s := newSettingsTestServer(t)
+	if _, err := s.Log.Append(audit.Entry{Actor: "=cmd|' /C calc'!A0", Action: "test.formula", Target: "t", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/audit/export?format=csv", nil)
+	rec := httptest.NewRecorder()
+	s.handleAuditExport(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("导出应 200，实际 %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `'=cmd|' /C calc'!A0`) {
+		t.Fatalf("公式开头的字段应加单引号转义: %s", rec.Body.String())
+	}
+}
+
 func TestAuditExportCSVAndJSONL(t *testing.T) {
 	s := newSettingsTestServer(t)
 	appendAuditForTest(t, s)

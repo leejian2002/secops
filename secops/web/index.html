@@ -803,7 +803,7 @@ function renderPolicyPorts(id, items, kind) {
 async function loadPolicy() {
   const r = await api('/api/v1/fw/policy');
   policyData = r;
-  $('spec').value = JSON.stringify(r.base || {}, null, 2);
+  $('spec').value = r.base || '';
   $('polstate').textContent = '　' + (r.exists ? '策略文件已加载' : '策略文件不存在（保存后创建）') +
     ' · 确认窗口 ' + r.confirm_seconds + ' 秒';
   const ov = r.overlay || {};

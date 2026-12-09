@@ -65,6 +65,28 @@ func TestPolicyViewAndSaveOnly(t *testing.T) {
 	}
 }
 
+func TestPolicyViewSurvivesInvalidJSON(t *testing.T) {
+	s := newSettingsTestServer(t)
+	p := policy.BasePolicyPath(s.Paths.PolicyDir)
+	if err := os.MkdirAll(s.Paths.PolicyDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("{not json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := getJSON(t, s.handlePolicy, "/api/v1/fw/policy")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("坏策略文件也应 200 让用户修，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	var v policyView
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatalf("响应必须可解析: %v: %s", err, rec.Body.String())
+	}
+	if v.Base != "{not json\n" || v.CompileError == "" {
+		t.Fatalf("应回传原文并给出编译错误，base=%q err=%q", v.Base, v.CompileError)
+	}
+}
+
 func TestPolicyRejectsBlockingConflictAndWrongTable(t *testing.T) {
 	s := newSettingsTestServer(t)
 	blocking := `{"policy":{"allow":["10.1.2.3/32"],"manual_deny":["10.0.0.0/8"]},"apply":false}`
