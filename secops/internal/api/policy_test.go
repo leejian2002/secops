@@ -133,6 +133,24 @@ func TestPolicyEntriesAddRemoveAndValidate(t *testing.T) {
 	}
 }
 
+func TestPolicyPortsRemoveIsExact(t *testing.T) {
+	s := newSettingsTestServer(t)
+	for _, cidr := range []string{"203.0.113.7", "203.0.113.8"} {
+		body := `{"kind":"allow_ports","add":[{"port":22,"proto":"tcp","cidrs":["` + cidr + `"]}],"apply":false}`
+		if rec := postJSON(t, s.handlePolicyPorts, body); rec.Code != http.StatusOK {
+			t.Fatalf("添加 %s 应 200，实际 %d: %s", cidr, rec.Code, rec.Body.String())
+		}
+	}
+	rec := postJSON(t, s.handlePolicyPorts, `{"kind":"allow_ports","remove":[{"port":22,"cidrs":["203.0.113.7"]}],"apply":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("移除单个来源应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	v := s.buildPolicyView()
+	if len(v.BaseSpec.AllowPorts) != 1 || len(v.BaseSpec.AllowPorts[0].CIDRs) != 1 || v.BaseSpec.AllowPorts[0].CIDRs[0] != "203.0.113.8/32" {
+		t.Fatalf("只应移除指定来源，实际 %+v", v.BaseSpec.AllowPorts)
+	}
+}
+
 func TestPolicyPortsAddRemoveAndValidate(t *testing.T) {
 	s := newSettingsTestServer(t)
 
@@ -150,7 +168,7 @@ func TestPolicyPortsAddRemoveAndValidate(t *testing.T) {
 	if rec := postJSON(t, s.handlePolicyPorts, `{"kind":"deny_ports","add":[{"port":70000}],"apply":false}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("越界端口应 400，实际 %d", rec.Code)
 	}
-	rec = postJSON(t, s.handlePolicyPorts, `{"kind":"allow_ports","remove":[{"port":22}],"apply":false}`)
+	rec = postJSON(t, s.handlePolicyPorts, `{"kind":"allow_ports","remove":[{"port":22,"cidrs":["203.0.113.7"]}],"apply":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("移除端口规则应 200，实际 %d: %s", rec.Code, rec.Body.String())
 	}

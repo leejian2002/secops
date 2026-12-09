@@ -645,12 +645,13 @@ func portExact(a, b policyPortInput, kind string) bool {
 	return true
 }
 
-// portMatches 用于"移除时匹配"：来源留空表示移除该端口/协议的全部规则。
+// portMatches 用于"移除时匹配"：allow 必须端口/协议/来源都一致，
+// 避免在表格里删一条规则时误删同端口的其它来源规则。
 func portMatches(a, b policyPortInput, kind string) bool {
 	if !portKeyEqual(a, b) {
 		return false
 	}
-	if kind == "allow_ports" && len(b.CIDRs) > 0 {
+	if kind == "allow_ports" {
 		return sameStringSet(a.CIDRs, b.CIDRs)
 	}
 	return true
