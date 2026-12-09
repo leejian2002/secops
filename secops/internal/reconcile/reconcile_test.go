@@ -60,9 +60,16 @@ func TestCheckDockerDrift(t *testing.T) {
 	if !st.DockerEnabled {
 		t.Fatal("元数据里有 docker_ifaces，应标记 docker 已启用")
 	}
-	// 规则里有 docker0，本机（无 docker）发现不到 → 应报 -docker0 漂移
+	// 规则里有 docker0，本机（无 docker）发现不到 → 应报 -docker0 漂移。
+	// 反过来，测试机本身有 docker0（CI/开发机常见）时构造不出这个漂移，直接跳过；
+	// 否则会被宿主上其它 br-* 网桥的 + 漂移误导成"漂移存在但缺 -docker0"。
+	for _, iface := range st.DockerIfacesNow {
+		if iface == "docker0" {
+			t.Skip("测试机存在 docker0，无法构造 -docker0 漂移")
+		}
+	}
 	if len(st.DockerDrift) == 0 {
-		t.Skip("测试机存在 docker0，无法构造漂移")
+		t.Skip("测试机未报告漂移")
 	}
 	found := false
 	for _, d := range st.DockerDrift {

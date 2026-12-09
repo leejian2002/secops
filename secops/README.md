@@ -106,6 +106,7 @@ systemctl status secopsd secops-web
 | 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
 | 重启自愈与巡检：apply/rollback 落盘 `active.nft`（内核真实规则 dump）；`secopsd` 启动 `Boot` 恢复被清掉的表、回滚超期变更；`guard.reconcile_seconds`（默认 30s）巡检，网桥漂移只告警 | `internal/reconcile` `internal/fw/active.go` | 单测覆盖可恢复判定、漂移、超期 pending；真机验证见 spike 12 |
 | 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
+| 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
 | 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）；本机验证收发与拒绝明文路径，见 6.7.8 |
 | API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + Bearer 令牌反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 编译通过，未做端到端启动验证（见 3.2 第 8 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
@@ -123,7 +124,8 @@ systemctl status secopsd secops-web
    人工审核 + 影子期尚未实现。
 5. **防火墙缺则安装**：`fw install` 未实现（只做探测与提示）。
 6. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
-7. **举报站**：只有独立 PRD（`../恶意IP举报站-PRD.md`），没有代码。定位是**独立立项**，不与本仓库耦合。
+7. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
+   仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
 8. **端到端启动验证缺口**：本轮开发环境没有 `nft`/`ipset`/`clamd`/`fail2ban`，且以非 root 演练，
    因此 `fw apply`（真实写内核）、`secopsd`/`secops web` 的常驻启动、SMTP 成功发信**都未做真机验证**
    （报告模块已在非 root 临时根下跑通 daemon 调度、归档、webhook 投递与"拒绝明文 SMTP"三条路径）；
@@ -607,6 +609,8 @@ POST /api/v1/geo/download      下载 + 解包 + 转 CSV + 按国家生成集合
 - 导出：`GET /api/v1/intel/export?format=csv|txt[&source=&family=&q=]`。CSV 带 `source_license` 与 `feed_updated_at` 两列，防止文件离开上下文后被人当成"我们的数据"再分发；TXT 是每行一个 CIDR，可直接喂给别的防火墙。
 - 列表：`GET /api/v1/intel/entries`，返回 `total/v4/v6/rows/sources`。
 - 口径：导出的是**聚合后的 CIDR**，跟 nft 集合里存的完全一致；不是原始散 IP。单次导出上限 30 万条，超了要求按来源收窄。
+- 数据来源：只读 `state.json` 里各情报源的 `entries`（经清洗、聚合后落盘），不读原始响应、不改任何状态；没同步过的源不会出现在列表里。
+- 已验证：`TestIntelEntriesFilterAndPaging`（来源/族筛选、分页、total=v4+v6）与 `TestIntelExportCSVAndTXT`（CSV 列含许可与更新时间、TXT 行数、非法 format 400）。未做浏览器点击回归，与 3.2 第 8 条同一限制。
 
 ## 7. 测试与交叉编译
 
@@ -618,6 +622,7 @@ go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
 go test ./internal/av -v                     # 隔离-还原往返、系统路径保护
 go test ./internal/audit -v                  # 哈希链篡改检测
+go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/CSV/TXT 导出
 ```
 
 单测覆盖的安全不变量：黑白名单双向冲突、`allow_only` 空白名单拒绝、阻断级冲突拒绝应用、
