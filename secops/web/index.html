@@ -679,7 +679,7 @@ async function loadAlertSettings() {
   $('alertstate').textContent = '　生效通道：' + ((r.effective_channels || []).join(', ') || '无')
     + (r.has_password ? ' · 密码已配置' : '');
   const w = r.warnings || [];
-  if (w.length) setMsg('alert-msg', '⚠ ' + w.join('；'), 'bad');
+  if (w.length) setMsg('alert-msg', '注意：' + w.join('；'), 'bad');
 }
 
 $('alert-save').onclick = async () => {
