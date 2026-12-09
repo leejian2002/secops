@@ -40,7 +40,7 @@
 ## 2. 快速开始（3 条命令看效果）
 
 ```bash
-make check          # gofmt + go vet + go test -race（零第三方依赖，离线可跑）
+make check          # gofmt + go vet + go test -race（纯 Go 依赖，无 cgo）
 make build          # 产出 bin/secops
 ./bin/secops env    # 探测：nft/ipset/clamdscan/fail2ban 是否存在、有无待确认变更
 ```
@@ -98,6 +98,7 @@ systemctl status secopsd secops-web
 | 防火墙缺则安装（`fw install`）：发行版识别与 `av install` 共用 `internal/distro`，按家族生成 nftables 安装计划；已有 nft 幂等短路；**不启用** nftables.service（默认配置常含 `flush ruleset`） | `internal/fw/install.go` `cmd/secops/main.go` | 单测覆盖六家族、幂等与 root 路径；2026-12-09 dev-122 真机验证 dry-run/幂等/只读验证（见 6.10） |
 | 变更事务：快照 → `nft -f` 原子应用 → `pending.json` → 60s 确认 / 自动回滚 / 重启补检 | `internal/fw` `internal/rollback` `internal/policy` | 单测覆盖过期回滚与幂等 |
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
+| 运行期状态持久化：SQLite（WAL + 事务原子替换）、进程锁；旧版 `state.json` 首次读取自动导入并保留 `state.json.migrated` 备份 | `internal/store` `internal/config` | 单测覆盖往返、整体替换、并发读写、旧 JSON 迁移与损坏保护；纯 Go 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 交叉编译通过（见 6.11） |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
 | ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪 | `internal/av/install.go` `cmd/secops/main.go` | 单测覆盖发行版识别与安装计划；2026-12-09 在 Ubuntu 24.04 真机实装通过（见 6.9） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
@@ -111,7 +112,7 @@ systemctl status secopsd secops-web
 | 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
 | 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）；本机验证收发与拒绝明文路径，见 6.7.8 |
-| API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + Bearer 令牌反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 编译通过，未做端到端启动验证（见 3.2 第 8 条） |
+| API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + Bearer 令牌反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 编译通过，未做端到端启动验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
 
 ### 3.2 未实现（明确缺口，按优先级）
@@ -120,10 +121,9 @@ systemctl status secopsd secops-web
    容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
 2. **AI 规则工厂**：只有 fail2ban 模板与"干跑必须命中"的硬闸门，日志聚类 + LLM 生成 filter +
    人工审核 + 影子期尚未实现。
-3. **状态持久化**：用 JSON（`state.json`，原子写 + O_EXCL 锁），不是 SQLite；规模大时应换 SQLite（v0.3）。
-4. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
+3. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
-5. **端到端启动验证缺口**：`secopsd`/`secops web` 的常驻启动、SMTP 成功发信仍未做真机验证；
+4. **端到端启动验证缺口**：`secopsd`/`secops web` 的常驻启动、SMTP 成功发信仍未做真机验证；
    `fw install` 的真实装包路径也没跑过（dev-122 已预装 nft，移除它会破坏现网 ufw 依赖）；
    `fw apply` 的 60 秒确认窗口与超时自动回滚已在 dev-122 真机验证（见 6.10）。
    病毒扫描这一轮已在 Ubuntu 24.04 真机完成安装、EICAR 命中/隔离、webhook 告警
@@ -137,14 +137,14 @@ systemctl status secopsd secops-web
 
 ```
 secops/
-├── go.mod                 # module secops, go 1.21, 零第三方依赖
+├── go.mod                 # module secops, go 1.21, 纯 Go 依赖（SQLite 驱动，无 cgo）
 ├── Makefile               # check/build/arm64/dist/install/uninstall
 ├── cmd/secops/            # CLI 入口（main.go 命令分发；web.go 管理面）
 ├── internal/
 │   ├── netutil/           # CIDR 解析/聚合/前缀树/区间转前缀/冲突
 │   ├── config/            # JSON 配置 + 硬校验 + Rebase（演练目录）
 │   ├── audit/             # 哈希链审计
-│   ├── store/             # state.json 原子读写 + 进程锁
+│   ├── store/             # state.db（SQLite/WAL）读写 + 旧 JSON 迁移 + 进程锁
 │   ├── fw/                # nft 后端探测、渲染、应用、快照
 │   ├── rollback/          # 待确认状态 + 超时回滚
 │   ├── policy/            # 策略编译 + 变更事务（CLI 与 API 共用）
@@ -576,7 +576,7 @@ mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS�
 
 ### 6.8.4 MaxMind GeoLite2：为什么下载 CSV 而不是 mmdb
 
-读 `.mmdb` 要第三方库（maxminddb-golang），和"零第三方依赖"的红线冲突。MaxMind 同时发布 CSV 包，用标准库 `archive/zip` + `encoding/csv` 就能解：读 `Locations-en.csv` 建 `geoname_id → 国家` 映射，读 `Blocks-IPv4/IPv6.csv` 把 `network`（本来就是 CIDR）换算成首/末地址，输出成 secops 自己的 CSV 列序，下游 `geo.Build` 一行不改。
+读 `.mmdb` 要额外第三方库（maxminddb-golang），和"无 cgo、尽量少依赖"的约束冲突。MaxMind 同时发布 CSV 包，用标准库 `archive/zip` + `encoding/csv` 就能解：读 `Locations-en.csv` 建 `geoname_id → 国家` 映射，读 `Blocks-IPv4/IPv6.csv` 把 `network`（本来就是 CIDR）换算成首/末地址，输出成 secops 自己的 CSV 列序，下游 `geo.Build` 一行不改。
 
 下载同时支持两种鉴权：填了 Account ID 走 basic auth + 永久链接；只填 License Key 走旧的 `geoip_download?...&license_key=` 口子（MaxMind 仍在重定向支持）。下载完若 `geo.countries` 已点名国家，顺手把集合写进 `state.geo`（**规则要再应用一次才生效**），没点名就只装库。
 
@@ -614,8 +614,8 @@ POST /api/v1/geo/download      下载 + 解包 + 转 CSV + 按国家生成集合
 - 导出：`GET /api/v1/intel/export?format=csv|txt[&source=&family=&q=]`。CSV 带 `source_license` 与 `feed_updated_at` 两列，防止文件离开上下文后被人当成"我们的数据"再分发；TXT 是每行一个 CIDR，可直接喂给别的防火墙。
 - 列表：`GET /api/v1/intel/entries`，返回 `total/v4/v6/rows/sources`。
 - 口径：导出的是**聚合后的 CIDR**，跟 nft 集合里存的完全一致；不是原始散 IP。单次导出上限 30 万条，超了要求按来源收窄。
-- 数据来源：只读 `state.json` 里各情报源的 `entries`（经清洗、聚合后落盘），不读原始响应、不改任何状态；没同步过的源不会出现在列表里。
-- 已验证：`TestIntelEntriesFilterAndPaging`（来源/族筛选、分页、total=v4+v6）与 `TestIntelExportCSVAndTXT`（CSV 列含许可与更新时间、TXT 行数、非法 format 400）。未做浏览器点击回归，与 3.2 第 8 条同一限制。
+- 数据来源：只读状态库（`state.db`）里各情报源的 `entries`（经清洗、聚合后落盘），不读原始响应、不改任何状态；没同步过的源不会出现在列表里。
+- 已验证：`TestIntelEntriesFilterAndPaging`（来源/族筛选、分页、total=v4+v6）与 `TestIntelExportCSVAndTXT`（CSV 列含许可与更新时间、TXT 行数、非法 format 400）。未做浏览器点击回归，与 3.2 第 4 条同一限制。
 
 ## 6.9 病毒扫描：安装、定时全盘、10 分钟增量与即时告警
 
@@ -738,6 +738,48 @@ apply（不确认）      → guard-watch 睡到 deadline 后自动回滚：
 `systemd-run --on-active` 定时器变体（本次直接调用同一个 `guard-watch` 代码路径）、
 Ubuntu 之外的发行版实装。
 
+## 6.11 状态持久化：SQLite 与旧 state.json 升级（v0.3）
+
+### 6.11.1 存储与语义
+
+- 位置：`<root>/state.db`（`config.Paths.StatePath`）；WAL 模式、`busy_timeout=10s`、`synchronous=FULL`。
+- 原子性：一次 `Save` 在单个事务里整体替换 feeds / geo / apply / meta；失败回滚，读者看不到半更新，
+  等价于旧版临时文件 + rename 的"要么全有、要么全无"。
+- 进程锁：`store.Lock(dir)` 仍是 `.state.lock`（O_EXCL + 30s 陈旧锁回收），语义未变。
+- 对外 API 未变：`store.Load(path)` / `(*State).Save(path)` / `store.Lock(dir)`；CLI、Web、daemon
+  调用点没有改读写方式。
+- 审计 JSONL 哈希链、`report-state.json`、`av-scan-state.json`、`pending.json` 等其他存储均未改动。
+
+### 6.11.2 从 state.json 升级
+
+1. 新版本第一次 `Load` 发现 `state.db` 不存在、同目录 `state.json` 存在时，读取并校验旧 JSON；
+2. 在一个事务里全量写入 `state.db`；
+3. 成功后才把 `state.json` 改名为 `state.json.migrated`（保留备份，不删除）；
+4. 若 JSON 损坏或写入失败：不覆盖、不删除旧文件，返回错误；下次 `Load` 会重试（数据库未初始化时）；
+5. 数据库一旦初始化，后续读取只看 `state.db`，不会重复导入。
+
+回退方式：停服务后移走 `state.db` 及 `state.db-wal/-shm`，把 `state.json.migrated` 改回 `state.json` 即可回到旧版。
+
+已验证：单测覆盖完整字段迁移、迁移后二次读取、损坏 JSON 保留原文件且不建库；写入失败时事务回滚、
+旧文件保留，下次读取会重试；
+dev-122 上用真实 CLI 跑过一遍端到端升级（临时 root 放旧 `state.json` →
+`secops intel list --root ...` 触发迁移 → 生成 0600 的 `state.db`、保留 `state.json.migrated`，
+第二次读取结果一致）。
+未验证：真实生产大状态（数十万条 entries）的升级耗时没有压测；建议先在预发执行一次
+`secops intel list` 触发迁移并确认 `.migrated` 备份与条数一致。
+
+### 6.11.3 新增依赖与构建影响
+
+- 新增 `modernc.org/sqlite v1.34.5` 及其间接依赖，**纯 Go 实现、不依赖 cgo**，`CGO_ENABLED=0` 可编译。
+- 首次构建需要访问 Go module proxy 拉取依赖（dev-122 使用 `GOPROXY=https://goproxy.cn,direct`）；
+  `go.sum` 入库且模块缓存就绪后可离线构建。
+- 二进制体积与编译时间会上升（SQLite 引擎静态链接进程序）；项目不再满足"零第三方依赖"，
+  但仍满足"无 cgo、可交叉编译"。
+- 已验证：dev-122（go1.22.2 linux/amd64）`make build`、`make arm64`（`GOOS=linux GOARCH=arm64
+  CGO_ENABLED=0`）通过；额外用 `CGO_ENABLED=0 go build` 产出静态 amd64 二进制，
+  纯 Go SQLite 在无 cgo 环境下运行并返回版本 3.46.0。
+- 未验证：Windows / macOS 本机构建；本次验收只在 dev-122 Linux 上执行。
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -751,6 +793,7 @@ go test ./internal/av -v                     # 隔离-还原往返、系统路�
 go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
 go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/Next
 go test ./internal/audit -v                  # 哈希链篡改检测
+go test ./internal/store -v                  # 状态库往返/整体替换/并发读写/旧 JSON 迁移
 go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/CSV/TXT 导出
 ```
 
@@ -764,7 +807,7 @@ go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/C
 | 版本 | 内容 |
 |------|------|
 | v0.2 | 容器端口 → `deny_ports` 自动生成（当前需手写）、无 nft 机器的 `fw install` 实装验证、RHEL/SUSE/Arch/Alpine 安装实机验证 |
-| v0.3 | 日志聚类 + LLM 规则工厂（人审 + 影子期）、SQLite 状态、真实 nft 集成测试（netns）、k8s/CNI 网桥自动发现 |
+| v0.3 | 日志聚类 + LLM 规则工厂（人审 + 影子期）、真实 nft 集成测试（netns）、k8s/CNI 网桥自动发现 |
 | v0.4 | 多机集中管理（拉模式主动上报，避免开放入站端口）、等保 2.0 三级条款映射报表 |
 
 ## 9. 许可与署名

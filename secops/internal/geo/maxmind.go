@@ -2,8 +2,8 @@ package geo
 
 // MaxMind GeoLite2（Country）接入。
 //
-// 为什么不用 .mmdb：读 mmdb 需要第三方库（maxminddb-golang），与本项目
-// "零第三方依赖"的红线冲突。MaxMind 同时提供 CSV 包，用标准库 zip+csv 就能解，
+// 为什么不用 .mmdb：读 mmdb 需要额外的第三方库（maxminddb-golang），与本项目
+// "无 cgo、尽量少依赖"的约束冲突。MaxMind 同时提供 CSV 包，用标准库 zip+csv 就能解，
 // 解完转成我们自己的 CSV 列序（first_ip,last_ip,...,country_code,...），
 // 下游 geo.Build 一行都不用改。
 //

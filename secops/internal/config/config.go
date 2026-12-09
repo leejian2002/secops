@@ -1,7 +1,7 @@
 // Package config 负责加载与校验 secops 的配置。
 //
-// 为什么用 JSON 而不是 YAML：本项目的硬约束是"零第三方依赖 + 可离线交叉编译"，
-// 因此配置读写只用 encoding/json。v0.3 计划引入 gopkg.in/yaml.v3（需先解决离线构建）。
+// 为什么用 JSON 而不是 YAML：项目约束是"无 cgo + 可离线交叉编译、尽量少依赖"，
+// 因此配置读写只用 encoding/json，不为 YAML 再引入一份解析器。
 package config
 
 import (
@@ -374,7 +374,7 @@ func (c *Config) Paths() Paths {
 		QuarDir:     quar,
 		PolicyDir:   filepath.Join(root, "policy"),
 		PendingPath: filepath.Join(root, "pending.json"),
-		StatePath:   filepath.Join(root, "state.json"),
+		StatePath:   filepath.Join(root, "state.db"),
 		AuditPath:   filepath.Join(root, "audit.jsonl"),
 	}
 }
