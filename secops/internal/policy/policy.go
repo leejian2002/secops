@@ -324,6 +324,9 @@ func Confirm(paths config.Paths, token, actor string, lg *audit.Log) error {
 
 // Rollback 回到指定快照。
 func Rollback(paths config.Paths, snapshotID, table, actor, why string, lg *audit.Log) error {
+	if _, err := safeSnapshotID(snapshotID); err != nil {
+		return err
+	}
 	// 快照里的表名是权威：CLI/Web 手工回滚传的是配置默认表名，
 	// 与策略文件里的自定义表名不一致时会删错表。
 	if t, err := fw.SnapshotTable(paths.SnapDir, snapshotID); err == nil && t != "" {
@@ -336,6 +339,15 @@ func Rollback(paths config.Paths, snapshotID, table, actor, why string, lg *audi
 		alog(lg, audit.Entry{Actor: actor, Action: "fw.rollback", Target: table, Result: "error",
 			Detail: map[string]any{"snapshot": snapshotID, "why": why, "error": err.Error()}})
 		return err
+	}
+	// Web 策略编辑产生的快照带 policy.before.json：内核回滚后把 fw.json 一并恢复，
+	// 避免"内核已回退、文件还是新策略"的长期漂移。其它来源的快照没有该文件，行为不变。
+	if restored, rerr := restoreBasePolicy(paths, snapshotID); rerr != nil {
+		alog(lg, audit.Entry{Actor: actor, Action: "fw.policy.restore", Target: BasePolicyName, Result: "error",
+			Detail: map[string]any{"snapshot": snapshotID, "error": rerr.Error()}})
+	} else if restored {
+		alog(lg, audit.Entry{Actor: actor, Action: "fw.policy.restore", Target: BasePolicyName, Result: "ok",
+			Detail: map[string]any{"snapshot": snapshotID}})
 	}
 	_ = rollback.ClearPending(paths.PendingPath)
 	// 回滚后 active.nft 必须跟着内核走，否则下次重启会把已撤销的规则又装回来

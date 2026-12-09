@@ -55,6 +55,10 @@
   .iptable td.mono { font-family: ui-monospace, Consolas, monospace; }
   .rptch { display: flex; gap: 12px; flex-wrap: wrap; }
   .rptch label { margin: 0; color: var(--text); }
+  .iplist { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow: auto; font-size: 12.5px; }
+  .iplist .pitem { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); padding: 3px 0; }
+  .iplist .pitem code { flex: 1; font-family: ui-monospace, Consolas, monospace; }
+  .iplist .pitem button { padding: 2px 8px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -81,7 +85,11 @@
       <button class="primary" id="confirm" disabled>确认生效</button>
       <button class="danger" id="rollback" disabled>立即回滚</button>
     </div>
-    <p style="color:var(--muted);margin:10px 0 0">守卫进程会在窗口到期后自动回滚；这里的按钮只是让变更立刻生效或提前撤销。</p>
+    <p style="color:var(--muted);margin:10px 0 0">
+      危险操作会先落快照再应用，并在这里倒计时。<b>截止时间前不点“确认生效”，到期会自动回滚到上一版内核规则</b>；
+      由策略编辑器发起的变更还会把 <code>policy/fw.json</code> 恢复到应用前的内容。
+      这里的按钮只是让变更立刻生效或提前撤销。
+    </p>
   </section>
 
   <section class="wide">
@@ -306,13 +314,78 @@
   </section>
 
   <section class="wide">
-    <h2>防火墙策略（JSON）</h2>
-    <textarea id="spec" rows="12" style="width:100%"></textarea>
-    <div class="row">
-      <button id="plan">预览规则</button>
-      <button class="primary" id="apply">应用（进入确认窗口）</button>
-      <span id="planmsg" style="color:var(--muted)"></span>
+    <h2>防火墙策略 <span id="polstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="kv" id="polmeta">（未加载）</div>
+
+    <div class="rptgrid" style="margin-top:12px">
+      <div class="rptcard">
+        <h3>白名单 allow</h3>
+        <div id="allowlist" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="allow-add" placeholder="IP 或 CIDR，如 203.0.113.7">
+          <button class="primary" id="allow-add-btn">添加并应用</button>
+        </div>
+      </div>
+      <div class="rptcard">
+        <h3>黑名单 manual_deny</h3>
+        <div id="denylist" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="deny-add" placeholder="IP 或 CIDR">
+          <button class="primary" id="deny-add-btn">添加并应用</button>
+        </div>
+        <p class="msg">黑名单覆盖白名单会被拒绝；白名单覆盖黑名单时，该条黑名单不生效。</p>
+      </div>
+      <div class="rptcard">
+        <h3>geo 集合</h3>
+        <div id="geolist" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="geo-add" placeholder="CIDR（来自 geo 构建/下载的集合）">
+          <button class="primary" id="geo-add-btn">添加并应用</button>
+        </div>
+        <p class="msg">这里编辑的是 fw.json 的 geo 前缀集合，不是国家代码。</p>
+      </div>
     </div>
+
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">端口规则</h3>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>端口白名单 allow_ports</h3>
+        <div id="allowports" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="ap-port" placeholder="端口" style="width:80px">
+          <select id="ap-proto"><option value="tcp">tcp</option><option value="udp">udp</option></select>
+          <input type="text" id="ap-cidrs" placeholder="来源 CIDR（留空=全局 allow）" style="width:230px">
+          <input type="text" id="ap-note" placeholder="备注">
+          <button class="primary" id="ap-add">添加并应用</button>
+        </div>
+        <p class="msg">来源留空时回退全局 allow；全局 allow 也为空会被拒绝，避免把端口对所有人关死。</p>
+      </div>
+      <div class="rptcard">
+        <h3>端口封禁 deny_ports</h3>
+        <div id="denyports" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="dp-port" placeholder="端口" style="width:80px">
+          <select id="dp-proto"><option value="tcp">tcp</option><option value="udp">udp</option></select>
+          <input type="text" id="dp-note" placeholder="备注">
+          <button class="primary" id="dp-add">添加并应用</button>
+        </div>
+        <p class="msg">端口守卫链先于全局白名单执行：白名单里的地址访问这些端口也会被丢弃。</p>
+      </div>
+    </div>
+
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">完整策略（JSON）</h3>
+    <textarea id="spec" rows="14" style="width:100%"></textarea>
+    <div class="row">
+      <button id="polreload">重新加载</button>
+      <button id="plan">预览规则</button>
+      <button id="polsave">保存（不应用）</button>
+      <button class="primary" id="apply">保存并应用（60 秒确认）</button>
+      <span id="planmsg" class="msg"></span>
+    </div>
+    <p class="msg">
+      “保存并应用”会先落快照再改内核，60 秒内不确认将自动回滚；到期后内核规则和 <code>policy/fw.json</code>
+      都会恢复到这个快照之前。上面的条目编辑同样先保存再应用，不会绕过确认窗口。
+    </p>
     <h2 style="margin-top:16px">预览输出</h2>
     <pre id="out">（未预览）</pre>
   </section>
@@ -337,9 +410,30 @@
   </section>
 
   <section class="wide">
-    <h2>审计日志（最近 30 条，哈希链）</h2>
-    <pre id="audit">（未加载）</pre>
-    <div class="row"><button id="loadaudit">加载</button></div>
+    <h2>审计日志（查询 / 导出 / 哈希链校验）</h2>
+    <div class="row" style="margin-top:0">
+      <input id="audit-action" type="text" placeholder="动作包含，如 fw." autocomplete="off">
+      <input id="audit-actor" type="text" placeholder="操作者包含，如 web" autocomplete="off">
+      <select id="audit-result" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px">
+        <option value="">全部结果</option><option value="ok">ok</option><option value="error">error</option>
+      </select>
+      <input id="audit-q" type="text" placeholder="全文关键字" autocomplete="off">
+      <input id="audit-limit" type="text" value="50" style="width:70px" title="每页条数（1..1000）">
+      <button id="loadaudit" class="primary">查询</button>
+      <button id="auditverify">校验哈希链</button>
+      <button id="auditexport-csv">导出 CSV</button>
+      <button id="auditexport-jsonl">导出 JSONL</button>
+      <span id="auditmsg" class="msg"></span>
+    </div>
+    <div id="audittable" style="margin-top:10px;color:var(--muted)">（未加载）</div>
+    <div class="row">
+      <button id="auditprev">上一页</button>
+      <button id="auditnext">下一页</button>
+      <span id="auditpage" class="msg"></span>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      审计是追加写 + 哈希链，任何一条被改动都会让后续校验失败。导出会把“谁在什么时候导出了审计”本身记进链里。
+    </p>
   </section>
 </main>
 
@@ -440,9 +534,11 @@ async function loadStatus() {
   if (!p) { kv($('pending'), [['状态', '无待确认变更', 'ok']]); return; }
   const left = Math.max(0, Math.round((new Date(p.deadline) - Date.now()) / 1000));
   kv($('pending'), [
-    ['快照', p.snapshot_id], ['来源', (p.actor || '') + ' / ' + (p.reason || '')],
-    ['到期', p.deadline, left <= 10 ? 'bad' : 'warn'],
+    ['快照', p.snapshot_id], ['表', p.table || '-'],
+    ['来源', (p.actor || '') + ' / ' + (p.reason || '')],
+    ['到期', new Date(p.deadline).toLocaleString() + '（' + p.deadline + '）', left <= 10 ? 'bad' : 'warn'],
     ['剩余', `<span class="countdown">${left}</span> 秒`, left <= 10 ? 'bad' : 'warn'],
+    ['回滚后果', '删除本次新建的规则表或恢复上一版规则；策略编辑会同时把 fw.json 恢复到应用前', 'warn'],
   ]);
 }
 
@@ -514,9 +610,219 @@ async function loadDocker() {
   $('dkprune').disabled = stale.length === 0;
 }
 
-async function loadAudit() {
-  const r = await api('/api/v1/audit?limit=30');
-  $('audit').textContent = (r.entries || []).map(e => JSON.stringify(e)).join('\n') || '（空）';
+// ---------- 审计查询 / 导出 / 哈希链校验 ----------
+let auditPage = { offset: 0, limit: 50, total: 0 };
+
+function auditQueryParams() {
+  return new URLSearchParams({
+    action: $('audit-action').value.trim(),
+    actor: $('audit-actor').value.trim(),
+    result: $('audit-result').value,
+    q: $('audit-q').value.trim(),
+    limit: String(auditPage.limit),
+    offset: String(auditPage.offset)
+  });
+}
+
+async function loadAudit(reset) {
+  if (reset) auditPage.offset = 0;
+  const n = parseInt($('audit-limit').value, 10);
+  auditPage.limit = isNaN(n) ? 50 : Math.min(1000, Math.max(1, n));
+  const r = await api('/api/v1/audit?' + auditQueryParams().toString());
+  auditPage.total = r.total || 0;
+  const box = $('audittable');
+  box.innerHTML = '';
+  if (!(r.entries || []).length) {
+    box.textContent = '（没有匹配的审计记录）';
+  } else {
+    const t = document.createElement('table');
+    t.className = 'iptable';
+    const head = document.createElement('tr');
+    for (const h of ['#', '时间', '操作者', '动作', '对象', '结果', '详情']) {
+      const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+    }
+    t.appendChild(head);
+    for (const e of r.entries) {
+      const tr = document.createElement('tr');
+      const cells = [
+        String(e.seq || ''),
+        e.ts ? new Date(e.ts).toLocaleString() : '',
+        e.actor || '',
+        e.action || '',
+        e.target || '',
+        e.result || ''
+      ];
+      cells.forEach((v, i) => {
+        const td = document.createElement('td');
+        td.textContent = v;
+        if (i === 0 || i === 2 || i === 3) td.className = 'mono';
+        if (i === 5 && v === 'error') td.className = 'bad';
+        if (i === 5 && v === 'ok') td.className = 'ok';
+        tr.appendChild(td);
+      });
+      const dt = document.createElement('td');
+      const detail = e.detail ? JSON.stringify(e.detail) : '';
+      dt.textContent = detail.length > 160 ? detail.slice(0, 160) + '…' : detail;
+      if (detail) dt.title = detail;
+      tr.appendChild(dt);
+      t.appendChild(tr);
+    }
+    box.appendChild(t);
+  }
+  $('auditmsg').textContent = r.truncated
+    ? '审计行数过多已截断，请用动作/关键字收窄'
+    : '匹配 ' + r.total + ' 条';
+  $('auditmsg').className = 'msg ' + (r.truncated ? 'bad' : '');
+  const from = r.total ? auditPage.offset + 1 : 0;
+  const to = auditPage.offset + r.returned;
+  $('auditpage').textContent = '第 ' + from + '–' + to + ' 条 / 共 ' + r.total + ' 条';
+  $('auditprev').disabled = auditPage.offset === 0;
+  $('auditnext').disabled = auditPage.offset + r.returned >= auditPage.total;
+}
+
+async function exportAudit(format) {
+  const p = auditQueryParams();
+  p.set('format', format);
+  p.delete('limit');
+  p.delete('offset');
+  const res = await fetch('/api/v1/audit/export?' + p.toString(), { credentials: 'same-origin' });
+  if (res.status === 401) { location.href = '/login'; throw new Error('会话已过期，请重新登录'); }
+  if (!res.ok) {
+    let msg = 'HTTP ' + res.status;
+    try { msg = (await res.json()).error || msg; } catch (e) {}
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'secops-audit.' + format;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ---------- 防火墙策略：黑白名单 / geo / 端口 / 完整 JSON ----------
+let policyData = null;
+
+function policyConfirmText(action) {
+  const secs = (policyData && policyData.confirm_seconds) || 60;
+  return '确认' + action + '？\n' +
+    '这会写入 policy/fw.json 并立即应用内核规则；' + secs +
+    ' 秒内未在“待确认变更”里确认将自动回滚。\n' +
+    '到期后内核规则和策略文件都会恢复到应用前的内容。';
+}
+
+function showPolicyResult(r) {
+  const parts = [];
+  if (r.applied && r.pending) {
+    const left = Math.max(0, Math.round((new Date(r.pending.deadline) - Date.now()) / 1000));
+    parts.push('已应用，确认截止 ' + new Date(r.pending.deadline).toLocaleString() +
+      '（约 ' + left + ' 秒）；到期未确认将自动回滚。');
+  } else if (r.applied) {
+    parts.push('已应用（无确认窗口）。');
+  } else {
+    parts.push('已保存到 fw.json（内核未变）。');
+  }
+  if ((r.warnings || []).length) parts.push('提示：' + r.warnings.join('；'));
+  if (r.hint) parts.push(r.hint);
+  $('planmsg').textContent = parts.join(' ');
+  $('planmsg').className = 'msg ' + (r.applied ? 'ok' : '');
+}
+
+async function policyEntry(list, add, remove) {
+  const label = list === 'allow' ? '白名单' : (list === 'deny' ? '黑名单' : 'geo 集合');
+  if (!confirm(policyConfirmText((add && add.length ? '添加' : '移除') + label))) return false;
+  try {
+    const r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
+      body: JSON.stringify({ list, add: add || [], remove: remove || [], apply: true }) });
+    showPolicyResult(r);
+    await loadPolicy(); await loadStatus();
+    return true;
+  } catch (e) {
+    $('planmsg').textContent = '操作失败：' + e.message;
+    $('planmsg').className = 'msg bad';
+    return false;
+  }
+}
+
+async function policyPort(kind, add, remove) {
+  const label = kind === 'allow_ports' ? '端口白名单' : '端口封禁';
+  if (!confirm(policyConfirmText((add && add.length ? '添加' : '移除') + label))) return false;
+  try {
+    const r = await api('/api/v1/fw/policy/ports', { method: 'POST', json: true,
+      body: JSON.stringify({ kind, add: add || [], remove: remove || [], apply: true }) });
+    showPolicyResult(r);
+    await loadPolicy(); await loadStatus();
+    return true;
+  } catch (e) {
+    $('planmsg').textContent = '操作失败：' + e.message;
+    $('planmsg').className = 'msg bad';
+    return false;
+  }
+}
+
+function renderPolicyList(id, items, list) {
+  const box = $(id);
+  box.innerHTML = '';
+  if (!items || !items.length) { box.textContent = '（空）'; return; }
+  const shown = items.slice(0, 500);
+  for (const it of shown) {
+    const row = document.createElement('div');
+    row.className = 'pitem';
+    const code = document.createElement('code');
+    code.textContent = it;
+    const btn = document.createElement('button');
+    btn.textContent = '移除';
+    btn.onclick = () => policyEntry(list, [], [it]);
+    row.appendChild(code); row.appendChild(btn); box.appendChild(row);
+  }
+  if (items.length > shown.length) {
+    const d = document.createElement('div');
+    d.className = 'msg';
+    d.textContent = '仅显示前 ' + shown.length + ' 条（共 ' + items.length + ' 条），完整内容见下方 JSON';
+    box.appendChild(d);
+  }
+}
+
+function renderPolicyPorts(id, items, kind) {
+  const box = $(id);
+  box.innerHTML = '';
+  if (!items || !items.length) { box.textContent = '（空）'; return; }
+  for (const p of items.slice(0, 500)) {
+    const row = document.createElement('div');
+    row.className = 'pitem';
+    const code = document.createElement('code');
+    const src = p.cidrs && p.cidrs.length ? p.cidrs.join(', ') : '全局 allow';
+    code.textContent = p.port + '/' + (p.proto || 'tcp') + ' ← ' + src + (p.note ? '  # ' + p.note : '');
+    const btn = document.createElement('button');
+    btn.textContent = '移除';
+    btn.onclick = () => policyPort(kind, [], [{ port: p.port, proto: p.proto, cidrs: p.cidrs || [] }]);
+    row.appendChild(code); row.appendChild(btn); box.appendChild(row);
+  }
+}
+
+async function loadPolicy() {
+  const r = await api('/api/v1/fw/policy');
+  policyData = r;
+  $('spec').value = JSON.stringify(r.base || {}, null, 2);
+  $('polstate').textContent = '　' + (r.exists ? '策略文件已加载' : '策略文件不存在（保存后创建）') +
+    ' · 确认窗口 ' + r.confirm_seconds + ' 秒';
+  const ov = r.overlay || {};
+  const rows = [
+    ['策略文件', r.path],
+    ['overlay', r.overlay_path + '（' + ((ov.origins || []).length) + ' 条来源记录）'],
+    ['规则计数', JSON.stringify(r.counts || {})]
+  ];
+  if (r.pending) rows.push(['待确认', r.pending.snapshot_id + ' / 截止 ' + new Date(r.pending.deadline).toLocaleString(), 'warn']);
+  if (r.compile_error) rows.push(['编译问题', r.compile_error, 'bad']);
+  if ((r.blocking || []).length) rows.push(['阻断冲突', r.blocking.join('；'), 'bad']);
+  if ((r.warnings || []).length) rows.push(['提示', r.warnings.join('；'), 'warn']);
+  kv($('polmeta'), rows);
+  const b = r.base_spec || {};
+  renderPolicyList('allowlist', b.allow, 'allow');
+  renderPolicyList('denylist', b.manual_deny, 'deny');
+  renderPolicyList('geolist', b.geo, 'geo');
+  renderPolicyPorts('allowports', b.allow_ports, 'allow_ports');
+  renderPolicyPorts('denyports', b.deny_ports, 'deny_ports');
 }
 
 // ---------- 运行报告（日报/周报/月报） ----------
@@ -1074,15 +1380,8 @@ async function loadAll() {
     await loadIntel().catch(() => { $('intelfeeds').textContent = '情报源加载失败（daemon 未启动？）'; });
     await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });
     await loadEntries().catch(() => { $('iptable').textContent = '本地恶意 IP 加载失败（daemon 未启动？）'; });
-    if (!$('spec').value.trim()) {
-      const cfg = await api('/api/v1/config');
-      $('spec').value = JSON.stringify({
-        table: cfg.table, allow: [], manual_deny: [], geo: [], allow_only: false,
-        allow_ports: [{ port: 22, proto: 'tcp', note: '运维 SSH' }],
-        deny_ports: [],
-        docker: { enabled: false, ifaces: ['docker0'], egress_deny: true },
-      }, null, 2);
-    }
+    await loadPolicy().catch(e => { $('polmeta').textContent = '策略加载失败：' + e.message; });
+    await loadAudit(true).catch(e => { $('audittable').textContent = '审计加载失败：' + e.message; });
   } catch (e) {
     $('status').innerHTML = '<b>错误</b><div class="bad">' + e.message + '</div>';
   }
@@ -1111,34 +1410,111 @@ $('scan').onclick = async () => {
     await loadSuggestions();
   } catch (e) { alert('扫描失败: ' + e.message); }
 };
-$('loadaudit').onclick = loadAudit;
+// 审计
+$('loadaudit').onclick = () => loadAudit(true).catch(e => { $('audittable').textContent = '审计加载失败：' + e.message; });
+$('auditprev').onclick = () => {
+  auditPage.offset = Math.max(0, auditPage.offset - auditPage.limit);
+  loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
+};
+$('auditnext').onclick = () => {
+  if (auditPage.offset + auditPage.limit >= auditPage.total) return;
+  auditPage.offset += auditPage.limit;
+  loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
+};
+$('auditverify').onclick = async () => {
+  try {
+    const r = await api('/api/v1/audit/verify');
+    setMsg('auditmsg', r.valid
+      ? '哈希链有效，共 ' + r.entries + ' 条'
+      : '校验失败（前 ' + r.entries + ' 条有效）：' + r.error, r.valid ? 'ok' : 'bad');
+  } catch (e) { setMsg('auditmsg', '校验失败：' + e.message, 'bad'); }
+};
+$('auditexport-csv').onclick = () => exportAudit('csv').catch(e => setMsg('auditmsg', '导出失败：' + e.message, 'bad'));
+$('auditexport-jsonl').onclick = () => exportAudit('jsonl').catch(e => setMsg('auditmsg', '导出失败：' + e.message, 'bad'));
+
+// 策略
+$('polreload').onclick = () => loadPolicy().catch(e => setMsg('planmsg', '加载失败：' + e.message, 'bad'));
+$('allow-add-btn').onclick = async () => {
+  const v = $('allow-add').value.trim();
+  if (!v) { setMsg('planmsg', '先填一个 IP 或 CIDR', 'bad'); return; }
+  if (await policyEntry('allow', [v], [])) $('allow-add').value = '';
+};
+$('deny-add-btn').onclick = async () => {
+  const v = $('deny-add').value.trim();
+  if (!v) { setMsg('planmsg', '先填一个 IP 或 CIDR', 'bad'); return; }
+  if (await policyEntry('deny', [v], [])) $('deny-add').value = '';
+};
+$('geo-add-btn').onclick = async () => {
+  const v = $('geo-add').value.trim();
+  if (!v) { setMsg('planmsg', '先填一个 CIDR', 'bad'); return; }
+  if (await policyEntry('geo', [v], [])) $('geo-add').value = '';
+};
+$('ap-add').onclick = async () => {
+  const port = parseInt($('ap-port').value, 10);
+  if (isNaN(port)) { setMsg('planmsg', '端口必须是数字', 'bad'); return; }
+  const cidrs = $('ap-cidrs').value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+  const ok = await policyPort('allow_ports', [{
+    port, proto: $('ap-proto').value, cidrs, note: $('ap-note').value.trim()
+  }], []);
+  if (ok) { $('ap-port').value = ''; $('ap-cidrs').value = ''; $('ap-note').value = ''; }
+};
+$('dp-add').onclick = async () => {
+  const port = parseInt($('dp-port').value, 10);
+  if (isNaN(port)) { setMsg('planmsg', '端口必须是数字', 'bad'); return; }
+  const ok = await policyPort('deny_ports', [{
+    port, proto: $('dp-proto').value, note: $('dp-note').value.trim()
+  }], []);
+  if (ok) { $('dp-port').value = ''; $('dp-note').value = ''; }
+};
+
+function specFromEditor() {
+  let spec;
+  try { spec = JSON.parse($('spec').value); }
+  catch (e) { throw new Error('JSON 解析失败：' + e.message); }
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error('策略必须是 JSON 对象');
+  return spec;
+}
 
 $('plan').onclick = async () => {
   try {
-    const spec = JSON.parse($('spec').value);
+    const spec = specFromEditor();
     const r = await api('/api/v1/fw/plan', { method: 'POST', json: true, body: JSON.stringify({
       allow: spec.allow || [], deny: spec.manual_deny || spec.deny || [], geo: spec.geo || [],
       allow_only: !!spec.allow_only, allow_ports: spec.allow_ports || [],
       deny_ports: spec.deny_ports || [], docker: spec.docker || undefined }) });
     $('planmsg').textContent = r.blocking ? '存在阻断级冲突' : '可应用';
-    $('planmsg').className = r.blocking ? 'bad' : 'ok';
+    $('planmsg').className = 'msg ' + (r.blocking ? 'bad' : 'ok');
     $('out').textContent = JSON.stringify({ counts: r.counts, blocking: r.blocking,
       deny_covers_allow: r.deny_covers_allow, allow_covers_deny: r.allow_covers_deny,
       warnings: r.warnings }, null, 2) + '\n\n' + r.ruleset;
   } catch (e) { $('out').textContent = '预览失败: ' + e.message; }
 };
 
-$('apply').onclick = async () => {
-  if (!confirm('应用后必须在确认窗口内确认，否则自动回滚。继续？')) return;
+$('polsave').onclick = async () => {
+  let spec;
+  try { spec = specFromEditor(); } catch (e) { setMsg('planmsg', e.message, 'bad'); return; }
+  if (!confirm('只保存到 policy/fw.json，不应用内核？\n内核规则不会变化，下次“保存并应用”或 CLI fw apply 才生效。')) return;
   try {
-    const spec = JSON.parse($('spec').value);
-    const r = await api('/api/v1/fw/apply', { method: 'POST', json: true, body: JSON.stringify({
-      allow: spec.allow || [], deny: spec.manual_deny || spec.deny || [], geo: spec.geo || [],
-      allow_only: !!spec.allow_only, allow_ports: spec.allow_ports || [],
-      deny_ports: spec.deny_ports || [], docker: spec.docker || undefined }) });
-    $('out').textContent = '已应用，令牌 ' + (r.pending ? r.pending.token : '(无确认窗口)');
-    await loadStatus();
-  } catch (e) { $('out').textContent = '应用失败: ' + e.message; }
+    const r = await api('/api/v1/fw/policy', { method: 'POST', json: true,
+      body: JSON.stringify({ policy: spec, apply: false }) });
+    showPolicyResult(r);
+    await loadPolicy();
+  } catch (e) { setMsg('planmsg', '保存失败：' + e.message, 'bad'); }
+};
+
+$('apply').onclick = async () => {
+  let spec;
+  try { spec = specFromEditor(); } catch (e) { setMsg('planmsg', e.message, 'bad'); return; }
+  if (!confirm(policyConfirmText('保存并应用'))) return;
+  try {
+    const r = await api('/api/v1/fw/policy', { method: 'POST', json: true,
+      body: JSON.stringify({ policy: spec, apply: true }) });
+    showPolicyResult(r);
+    $('out').textContent = '已应用。' + (r.pending
+      ? '确认令牌 ' + r.pending.token + '，截止 ' + new Date(r.pending.deadline).toLocaleString()
+      : '');
+    await loadStatus(); await loadPolicy();
+  } catch (e) { setMsg('planmsg', '应用失败：' + e.message, 'bad'); }
 };
 
 $('confirm').onclick = async () => {

@@ -37,6 +37,13 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
   SMTP 密码只回 `has_password`，webhook 只回 host；改配置与改密均写哈希链审计。
   dev-122 上 `make check` 全绿；新增单测覆盖运行期设置往返/0600、参数校验、密码与 webhook 不回显、
   GeoIP 下载门禁。未做真实浏览器点击、真实 SMTP/webhook 投递与 systemd 权限回归，详见 `secops/README.md` 6.13。
+- Web 管理能力补齐（2026-12-09）：管理台现在读取真实 `policy/fw.json`，支持**白名单/黑名单/geo 按条增删**、
+  **端口白/黑名单按端口+协议+来源增删**、**完整策略 JSON 保存/保存并应用**；所有触碰内核的改动统一走
+  `apply → 60 秒确认 → 超时自动回滚`，回滚时策略文件随快照恢复。审计日志新增**动作/操作者/结果/关键字/时间过滤、
+  分页、CSV/JSONL 导出、哈希链校验**。报告手动触发与待确认变更确认/回滚是既有能力，本批未重复实现。
+  dev-122 上 `make check` 全绿；新增单测覆盖策略备份/恢复、条目/端口增删校验、审计过滤/导出/篡改检测。
+  **未在真实 root+nft 环境从 Web 点“保存并应用”做端到端演练**（API 测试走 `apply=false`），也未做浏览器自动化点击，
+  详见 `secops/README.md` 6.14。
 - 本轮新增并已单测通过：**端口级白名单 FR-14**（per-port 集合 + `priority -300` 守卫链，全局 allow 绕不过）、
   **容器端口治理 FR-25**（`fwd_in`/`fwd_out` 挂 `forward priority -10`，出向只封黑名单）、
   **容器暴露面探测**（`secops env` / `fw plan` / 管理台状态把 `0.0.0.0` 发布端口标红）、

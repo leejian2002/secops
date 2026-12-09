@@ -906,7 +906,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 - **GeoIP**：总开关与数据源（`auto|maxmind|local`）；
 - **账号改密**：只改当前登录账号的密码。
 
-刻意不做：策略/黑白名单/端口规则的增删改（下一批），也不做增删账号与角色。
+刻意不做：策略/黑白名单/端口规则的增删改（已在 6.14 补上），也不做增删账号与角色。
 
 ### 6.13.2 配置写在哪（不写 config.json）
 
@@ -971,6 +971,79 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 - `secops-web.service`（`User=secops`、`ProtectSystem=strict`）下改密写 `users.json`
   与守护进程写 `runtime-settings.json` 的 systemd 权限回归；
 - 浏览器点击回归：本批做了内联 JS 语法检查与 curl API 验证，未做真实浏览器自动化点击。
+
+## 6.14 Web 管理能力补齐：策略编辑 / 黑白名单 / 端口规则 / 审计查询（2026-12-09）
+
+### 6.14.1 先盘点：CLI 有、Web 缺什么
+
+| 能力 | 盘点前 | 本批 |
+|---|---|---|
+| 运行状态、待确认变更确认/回滚 | 已有 | 不动，只补充截止时间与回滚后果说明 |
+| 报告计划/预览/立即发送 | 已有 | 不动（报告手动触发已经在 6.11 提供） |
+| 策略事实源 | Web 的策略文本框是合成示例，不读 `policy/fw.json`，也不落盘 | 读取真实文件；保存/应用都写回 |
+| 黑白名单 / geo 增删 | 只能整段改 JSON | 按条添加/移除，自动规范化为 CIDR |
+| 端口规则增删 | 只能整段改 JSON | `allow_ports` / `deny_ports` 结构化增删 |
+| 审计查询/导出/校验 | 只显示最近 30 条 | 动作/操作者/结果/关键字/时间过滤、分页、CSV/JSONL 导出、哈希链校验 |
+| AV 手动扫描/隔离区、fail2ban、peers、geo 本地构建、`fw/av install` | CLI 有 | **本批不做**：分别需要异步任务框架、系统装包或只读面板，留给后续批次 |
+
+### 6.14.2 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/fw/policy` | 真实 `fw.json` + overlay + 合并后的 effective、计数、告警、阻断冲突、待确认 |
+| POST | `/api/v1/fw/policy` | `{policy, apply}`；`apply=false` 只写文件，`apply=true` 走快照→应用→60s 确认 |
+| POST | `/api/v1/fw/policy/entries` | `{list:allow\|deny\|geo, add, remove, apply}`，按条增删 |
+| POST | `/api/v1/fw/policy/ports` | `{kind:allow_ports\|deny_ports, add, remove, apply}`，按端口/协议/来源增删 |
+| GET | `/api/v1/audit` | `action/actor/result/q/since/until/limit/offset` 查询，返回总数与分页 |
+| GET | `/api/v1/audit/export` | `format=csv\|jsonl` + 同一组过滤条件；导出动作记审计 |
+| GET | `/api/v1/audit/verify` | 校验 JSONL 哈希链，返回有效条数/首个断点 |
+
+### 6.14.3 安全语义
+
+- **没有旁路**：所有触碰内核的改动统一走 `policy.Apply`，即快照 → 原子应用 → `pending.json` →
+  60 秒确认，超时由守卫进程/`guard-watch` 自动回滚；Web 不直接执行 `nft`。
+- **只操作配置里的表**：Web 拒绝策略文件里出现与 `firewall.table` 不一致的 `table`，
+  防止借编辑策略去建/删别的 nft 表；改表名仍走 CLI 并同步 `config.json`。
+- **不把自己关在门外**：`deny_covers_allow` 冲突在保存和应用两个入口都直接 409；
+  `allow_ports` 来源为空且全局 `allow` 为空时编译失败，避免把端口对所有人关死。
+- **策略文件随回滚恢复**：应用成功后把旧 `fw.json` 备份进本次快照目录；
+  手动/超时回滚恢复内核后，`policy.Rollback` 会一并恢复文件。其它来源（docker/建议）的快照
+  没有该备份，行为保持不变。这样不会出现"内核已回退、文件还是新策略"的长期漂移。
+- **审计**：策略保存/应用 `fw.policy.update`，黑白名单 `fw.allow.update` / `fw.deny.update` /
+  `fw.geo.update`，端口 `fw.port.update`，回滚恢复文件 `fw.policy.restore`，
+  审计导出 `audit.export`；写入失败也会在返回体里明确说明。
+- **会话 / CSRF / 权限不变**：继续用登录会话 + `X-CSRF-Token`，经 unix socket 交给守护进程，
+  `SO_PEERCRED` uid 白名单不变；审计查询/校验是只读，不写链。
+
+### 6.14.4 页面变化
+
+- **防火墙策略**：加载真实 `fw.json`；白名单/黑名单/geo 按条移除，输入框添加；
+  端口白/黑名单按端口+协议+来源增删；完整 JSON 可"只保存"或"保存并应用"。
+- **待确认变更**：同时显示快照、表、来源、本地到期时间、剩余秒数和回滚后果；
+  明确写出"策略编辑会同时恢复 `fw.json`"。
+- **审计日志**：动作/操作者/结果/关键字过滤，分页，哈希链校验，CSV/JSONL 导出。
+  表格用 `textContent` 渲染，避免把审计字段当 HTML 执行。
+
+### 6.14.5 已验证 / 未验证
+
+已验证（本地单测 + dev-122 `make check`）：
+
+- `internal/policy`：策略文件备份/恢复、文件原本不存在时回滚删除、无备份时回滚不误删、
+  快照 ID 目录穿越拒绝、空策略拒绝；
+- `internal/api`：策略读取/只保存、未知键（如 `_comment`）保留、0600 权限、
+  黑名单覆盖白名单 409、非配置表名 400、黑白名单增删与 CIDR 规范化、
+  端口规则增删/越界端口/重复规则、审计过滤/分页/CSV/JSONL/篡改检测；
+- 内联 JS 通过 `node --check`；`make check` 在 dev-122 上执行（见 7 节）。
+
+未验证 / 已知限制：
+
+- **没有在真实 root + nft 环境从 Web 点“保存并应用”做端到端演练**：本批单测与 API 测试走
+  `apply=false`，避免测试机规则被改；`apply=true` 复用 6.4/6.5 已验证的 `policy.Apply` 路径；
+- **超时自动回滚时的文件恢复**只对"策略编辑"快照生效；docker/建议类 overlay 变更仍只回滚内核，
+  这是既有语义，本批没有扩大改动面；
+- 浏览器自动化点击回归仍未做；只做了内联 JS 语法检查与 API 级验证；
+- 完整 JSON 保存会由 Go 重新序列化，未知键会保留，但字段顺序与缩进会变化，手写注释请放在
+  `_comment` 字符串里（JSON 本身不支持注释）。
 
 ---
 

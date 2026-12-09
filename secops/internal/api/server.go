@@ -130,7 +130,12 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/fw/apply", s.auth(s.handleApply))
 	mux.HandleFunc("/api/v1/fw/confirm", s.auth(s.handleConfirm))
 	mux.HandleFunc("/api/v1/fw/rollback", s.auth(s.handleRollback))
-	mux.HandleFunc("/api/v1/audit", s.auth(s.handleAudit))
+	mux.HandleFunc("/api/v1/fw/policy", s.auth(s.handlePolicy))
+	mux.HandleFunc("/api/v1/fw/policy/entries", s.auth(s.handlePolicyEntries))
+	mux.HandleFunc("/api/v1/fw/policy/ports", s.auth(s.handlePolicyPorts))
+	mux.HandleFunc("/api/v1/audit", s.auth(s.handleAuditQuery))
+	mux.HandleFunc("/api/v1/audit/verify", s.auth(s.handleAuditVerify))
+	mux.HandleFunc("/api/v1/audit/export", s.auth(s.handleAuditExport))
 	mux.HandleFunc("/api/v1/suggestions", s.auth(s.handleSuggestions))
 	mux.HandleFunc("/api/v1/suggestions/scan", s.auth(s.handleSuggestScan))
 	mux.HandleFunc("/api/v1/suggestions/accept", s.auth(s.handleSuggestAccept))
@@ -410,29 +415,4 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"rolled_back": true})
-}
-
-func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	n := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if x, err := strconv.Atoi(v); err == nil && x > 0 && x <= 500 {
-			n = x
-		}
-	}
-	b, err := os.ReadFile(s.Paths.AuditPath)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	var out []json.RawMessage
-	for _, l := range lines {
-		if strings.TrimSpace(l) != "" {
-			out = append(out, json.RawMessage(l))
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": out})
 }
