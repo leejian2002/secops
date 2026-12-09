@@ -148,7 +148,70 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/reports/plan", s.auth(s.handleReportPlan))
 	mux.HandleFunc("/api/v1/reports/run", s.auth(s.handleReportRun))
 	mux.HandleFunc("/api/v1/reports/archive", s.auth(s.handleReportArchive))
+	mux.HandleFunc("/api/v1/auth/audit", s.auth(s.handleAuthAudit))
 	return mux
+}
+
+// authAuditActions 是管理面允许写入的登录审计动作白名单。
+// 管理面以非 root 运行、写不了 audit.jsonl，登录事件通过 unix socket 交给守护进程写链。
+var authAuditActions = map[string]bool{
+	"web.setup":         true,
+	"web.login":         true,
+	"web.logout":        true,
+	"web.login_limited": true,
+}
+
+type authAuditReq struct {
+	Action string         `json:"action"`
+	User   string         `json:"user"`
+	Result string         `json:"result"`
+	IP     string         `json:"ip"`
+	Detail map[string]any `json:"detail"`
+}
+
+func (s *Server) handleAuthAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req authAuditReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	if !authAuditActions[req.Action] {
+		writeErr(w, http.StatusBadRequest, "不支持的登录审计动作")
+		return
+	}
+	if req.Result != "ok" && req.Result != "error" {
+		req.Result = "error"
+	}
+	detail := map[string]any{}
+	for k, v := range req.Detail {
+		detail[k] = v
+	}
+	if req.IP != "" {
+		detail["ip"] = truncateStr(req.IP, 64)
+	}
+	entry := audit.Entry{
+		Actor:  "web",
+		Action: req.Action,
+		Target: truncateStr(req.User, 64),
+		Result: req.Result,
+		Detail: detail,
+	}
+	if _, err := s.Log.Append(entry); err != nil {
+		writeErr(w, http.StatusInternalServerError, "审计写入失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func truncateStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }
 
 // auth 校验 SO_PEERCRED 的 uid 是否在允许列表内。

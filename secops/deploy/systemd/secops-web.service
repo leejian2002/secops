@@ -16,6 +16,8 @@ Group=secops
 SupplementaryGroups=secops
 StateDirectory=secops-web
 ReadOnlyPaths=/usr/share/secops/web
+# 账号库（只存密码哈希）放在数据目录的 web/ 子目录，仅该服务账号可写。
+ReadWritePaths=/var/lib/secops/web
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

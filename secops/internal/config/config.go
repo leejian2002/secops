@@ -49,7 +49,16 @@ type Config struct {
 		// Listen 必须保持 127.0.0.1：对外暴露应交给 nginx/caddy + mTLS
 		Listen    string `json:"listen"`
 		StaticDir string `json:"static_dir"`
+		// TokenFile 是 Bearer 令牌文件；仅在 BearerEnabled=true 时读取。
 		TokenFile string `json:"token_file"`
+		// UsersFile 是管理台账号库（只存密码哈希，0600）。首次初始化由 /setup 写入。
+		UsersFile string `json:"users_file"`
+		// SessionTTLMinutes 是浏览器会话有效期（默认 480 分钟 = 8 小时）。
+		SessionTTLMinutes int `json:"session_ttl_minutes"`
+		// BearerEnabled 默认 false：浏览器走用户名密码登录，脚本可显式开启 Bearer。
+		BearerEnabled bool `json:"bearer_enabled"`
+		// CookieSecure 置 true 时会话 Cookie 带 Secure（经 nginx/caddy 提供 HTTPS 时开启）。
+		CookieSecure bool `json:"cookie_secure"`
 	} `json:"web"`
 
 	API struct {
@@ -164,6 +173,9 @@ func Default() *Config {
 	c.Web.Listen = "127.0.0.1:8443"
 	c.Web.StaticDir = "/usr/share/secops/web"
 	c.Web.TokenFile = "/etc/secops/web.token"
+	c.Web.UsersFile = DefaultRoot + "/web/users.json"
+	c.Web.SessionTTLMinutes = 480
+	c.Web.BearerEnabled = false
 	c.API.SocketMode = "0660"
 	c.API.AllowUIDs = []int{0}
 	c.Firewall.Backend = "auto"
@@ -306,6 +318,15 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("intel.feeds[%d] accept 含换行", i)
 		}
 	}
+	if c.Web.UsersFile == "" {
+		c.Web.UsersFile = DefaultRoot + "/web/users.json"
+	}
+	if c.Web.SessionTTLMinutes == 0 {
+		c.Web.SessionTTLMinutes = 480
+	}
+	if c.Web.SessionTTLMinutes < 5 || c.Web.SessionTTLMinutes > 10080 {
+		return fmt.Errorf("web.session_ttl_minutes 必须在 5..10080（7 天）之间")
+	}
 	// 管理面绝不直接监听公网：对外暴露必须走 nginx/caddy + mTLS + 额外认证
 	if c.Web.Listen != "" {
 		host, _, err := net.SplitHostPort(c.Web.Listen)
@@ -331,7 +352,7 @@ func (c *Config) Rebase(root string) {
 		prefixes = append([]string{old}, prefixes...)
 	}
 	// 前缀迁移是幂等的：路径本来就落在 root 下时，join 后不变。
-	for _, p := range []*string{&c.AV.QuarantineDir, &c.Geo.DataFile, &c.Web.TokenFile} {
+	for _, p := range []*string{&c.AV.QuarantineDir, &c.Geo.DataFile, &c.Web.TokenFile, &c.Web.UsersFile} {
 		for _, pre := range prefixes {
 			if strings.HasPrefix(*p, pre) {
 				*p = filepath.Join(root, strings.TrimPrefix(*p, pre))

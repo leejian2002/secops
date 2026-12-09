@@ -25,7 +25,12 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
 
 ## 本轮实测结论（开发机，非目标机）
 
-- Go：`make check` 全绿（11 个包有单测，`-race` 通过），amd64 + arm64 均编译通过。
+- Go：`make check` 全绿（19 个包有单测，`-race` 通过），amd64 + arm64 均编译通过。
+- Web 登录认证（2026-12-09）：浏览器改为用户名密码登录（PBKDF2-HMAC-SHA256 只存哈希、
+  HttpOnly/SameSite=Strict 会话 Cookie + 非安全方法强制 CSRF、5 次/15 分钟失败限流、
+  首次 `/setup` 初始化、登出）；Bearer 保留但默认关闭，仅作脚本调用开关。
+  dev-122 上 `make check` 全绿，并用临时 root 起 `secops web` 做过端到端 curl 验证
+  （setup/login/logout/CSRF/限流/Bearer 开关），详见 `secops/README.md` 6.12。
 - 本轮新增并已单测通过：**端口级白名单 FR-14**（per-port 集合 + `priority -300` 守卫链，全局 allow 绕不过）、
   **容器端口治理 FR-25**（`fwd_in`/`fwd_out` 挂 `forward priority -10`，出向只封黑名单）、
   **容器暴露面探测**（`secops env` / `fw plan` / 管理台状态把 `0.0.0.0` 发布端口标红）、

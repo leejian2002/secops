@@ -22,7 +22,7 @@
               └───────────────┬────────────────────────────────────┘
                               │ unix socket + SO_PEERCRED（只认 uid）
                      ┌────────┴────────┐
-                secops CLI        secops web（非 root，只听 127.0.0.1，Bearer 令牌）
+                secops CLI        secops web（非 root，只听 127.0.0.1，用户名密码登录；Bearer 可选）
 ```
 
 三条纪律（写在代码里，不只是文档）：
@@ -79,9 +79,20 @@ systemd-run --on-active=60s --unit=secops-guard --collect secops guard-watch --t
 Web 管理面：
 
 ```bash
-# install.sh 已生成 /etc/secops/web.token 并 enable+start 两个服务；升级只需重跑同一条命令
+# install.sh 已 enable+start 两个服务；升级只需重跑同一条命令
 systemctl status secopsd secops-web
-# 浏览器打开 http://127.0.0.1:8443 ，把令牌粘到页头
+# 管理面只监听回环：本机浏览器直接打开，远程用 SSH 隧道
+ssh -L 8443:127.0.0.1:8443 <你>@<服务器>   # 然后打开 http://127.0.0.1:8443
+# 首次部署会跳到 /setup 设置第一个账号（密码只存 PBKDF2 哈希）
+# 之后用 /login 登录；会话 Cookie 为 HttpOnly + SameSite=Strict，写操作另带 CSRF 令牌
+```
+
+Bearer 令牌仍然保留，但**默认关闭**，只给脚本调用用：
+
+```bash
+sudo secops token-init                       # 生成/轮换 /etc/secops/web.token（0640 root:secops）
+# config.json 设 "web": {"bearer_enabled": true} 后重启 secops-web
+curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0.1:8443/api/v1/status
 ```
 
 ---
@@ -111,8 +122,9 @@ systemctl status secopsd secops-web
 | 重启自愈与巡检：apply/rollback 落盘 `active.nft`（内核真实规则 dump）；`secopsd` 启动 `Boot` 恢复被清掉的表、回滚超期变更；`guard.reconcile_seconds`（默认 30s）巡检，网桥漂移只告警 | `internal/reconcile` `internal/fw/active.go` | 单测覆盖可恢复判定、漂移、超期 pending；真机验证见 spike 12 |
 | 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
+| Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 8 组；2026-12-09 dev-122 端到端验证（见 6.12） |
 | 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）；本机验证收发与拒绝明文路径，见 6.7.8 |
-| API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + Bearer 令牌反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 编译通过，未做端到端启动验证（见 3.2 第 4 条） |
+| API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + 登录会话/Bearer 反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 认证登录已做端到端验证（6.12）；`secopsd` 常驻启动仍未验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
 
 ### 3.2 未实现（明确缺口，按优先级）
@@ -123,7 +135,8 @@ systemctl status secopsd secops-web
    人工审核 + 影子期尚未实现。
 3. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
-4. **端到端启动验证缺口**：`secopsd`/`secops web` 的常驻启动、SMTP 成功发信仍未做真机验证；
+4. **端到端启动验证缺口**：`secopsd`/`secops web` 的 **systemd 常驻启动**、SMTP 成功发信仍未做真机验证
+   （登录认证本身已在 dev-122 用临时 root 端到端验证，见 6.12）；
    `fw install` 的真实装包路径也没跑过（dev-122 已预装 nft，移除它会破坏现网 ufw 依赖）；
    `fw apply` 的 60 秒确认窗口与超时自动回滚已在 dev-122 真机验证（见 6.10）。
    病毒扫描这一轮已在 Ubuntu 24.04 真机完成安装、EICAR 命中/隔离、webhook 告警
@@ -152,7 +165,8 @@ secops/
 │   ├── intel/             # 情报拉取/清洗/异常拒绝
 │   ├── geo/               # GeoIP CSV → 集合（含合成样本）
 │   ├── f2b/               # fail2ban 参数校验/模板渲染/干跑
-│   └── api/               # unix socket API + SO_PEERCRED 鉴权
+│   ├── api/               # unix socket API + SO_PEERCRED 鉴权
+│   └── auth/              # Web 账号（PBKDF2 哈希）、内存会话、CSRF、登录限流
 ├── etc/                   # config.json、policy/fw.json 样例
 ├── deploy/                # systemd units、nft 参考规则集、fail2ban 模板说明
 └── web/index.html         # 管理台单页（无外部依赖、无 CDN）
@@ -178,6 +192,10 @@ secops/
 | `geo.mode` | `deny-only`（封这些国家）/ `allow-only`（只允许这些国家） | `deny-only` |
 | `api.allow_uids` | 允许连 unix socket 的 uid | `[0]`（root）；`secops-web` 的 uid 需加入 |
 | `web.listen` | 管理面监听地址 | `127.0.0.1:8443`，**校验强制回环**，填 0.0.0.0 会拒绝启动 |
+| `web.users_file` | 管理台账号库（只存密码哈希） | `/var/lib/secops/web/users.json`（0600，仅 `secops` 可写） |
+| `web.session_ttl_minutes` | 浏览器会话有效期 | 480（5..10080 分钟） |
+| `web.bearer_enabled` | 是否启用 Bearer 令牌（脚本调用） | `false`；浏览器默认走用户名密码登录 |
+| `web.cookie_secure` | 会话 Cookie 是否带 Secure（HTTPS 反代时开启） | `false` |
 
 ---
 
@@ -192,7 +210,7 @@ secops/
 | FR-13/14 | 国家省市黑白名单、冲突检查、端口级 allow | ✅ 冲突双向检查（含端口白名单被黑名单覆盖）；✅ per-port 集合 + 守卫链 |
 | FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板（含 3 条自建漏扫/蜜罐/坏爬虫）+ 干跑闸门已做；AI 生成未做 |
 | FR-20 | 无防火墙则安装 | ✅ `fw install`（debian/rhel/fedora/suse/arch/alpine 计划 + 幂等短路 + 只读验证）；dev-122 验证幂等与 dry-run，无 nft 机器的真实装包未验证 |
-| FR-21..24 | Web 管理面 | ⚠️ 单页 + 只读状态 + 策略预览/应用/确认/回滚 + 审计查看 |
+| FR-21..24 | Web 管理面 | ⚠️ 登录认证（用户名密码/会话/CSRF/限流）+ 单页只读状态 + 策略预览/应用/确认/回滚 + 审计查看；账号与配置管理留到下一批 |
 | FR-25 | Docker 容器端口治理 | ✅ `fwd_in`/`fwd_out`（forward priority -10）+ 探测 0.0.0.0 发布端口并告警 |
 
 ---
@@ -780,6 +798,102 @@ dev-122 上用真实 CLI 跑过一遍端到端升级（临时 root 放旧 `state
   纯 Go SQLite 在无 cgo 环境下运行并返回版本 3.46.0。
 - 未验证：Windows / macOS 本机构建；本次验收只在 dev-122 Linux 上执行。
 
+## 6.12 Web 登录认证（用户名密码 / 会话 / CSRF / 限流，2026-12-09）
+
+### 6.12.1 为什么改
+
+原来管理面只有一个长期 Bearer 令牌：无法区分是谁在操作、无法主动登出、令牌泄露即长期有效，
+也不适合直接给浏览器用。本批把浏览器入口换成用户名密码登录；Bearer **保留但默认关闭**，
+只作为脚本调用的可选开关，原有 API 能力不变。
+
+Web 仍只监听 `127.0.0.1`，危险操作仍然走"apply + 60 秒确认 + 超时回滚"，本次没有动这两条边界。
+
+### 6.12.2 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/auth/session` | 当前登录状态、是否需要首次初始化、CSRF 令牌、Bearer 是否开启 |
+| POST | `/api/v1/auth/setup` | 仅当账号库为空时创建第一个账号，成功后直接建立会话 |
+| POST | `/api/v1/auth/login` | 用户名密码登录；失败 401，触发限流返回 429 + `Retry-After` |
+| POST | `/api/v1/auth/logout` | 需会话 + CSRF；删除服务端会话并清 Cookie |
+
+`/api/*` 的其它请求：带会话 Cookie 时必须通过 CSRF 校验（非 GET/HEAD/OPTIONS 校验
+`X-CSRF-Token`）；Bearer 请求凭显式 `Authorization` 头鉴权，不参与 CSRF（浏览器无法跨域伪造该头）。
+
+### 6.12.3 密码、会话与 CSRF
+
+- **只存哈希**：`pbkdf2-sha256$600000$<salt>$<key>`，随机 16 字节 salt、32 字节 key；
+  校验用常量时间比较；账号文件 `<root>/web/users.json` 权限 0600，原子写入（临时文件 + rename）。
+- **会话**：服务端内存表，默认 480 分钟绝对过期；登录成功即新建会话 ID（避免会话固定）。
+  Cookie 名 `secops_session`，`HttpOnly` + `SameSite=Strict` + `Path=/`；
+  经 HTTPS 反代时把 `web.cookie_secure` 设为 true。
+- **CSRF**：每个会话一个独立随机令牌，由 `/api/v1/auth/session` 返回；所有写操作必须带
+  `X-CSRF-Token`。登录/初始化接口只接受 `application/json`，避免表单跨站提交。
+- **限流**：同一用户名或同一来源 IP 在 15 分钟内失败 5 次即锁定，返回 429；
+  成功登录只清用户名计数，IP 计数保留，防止换账号撞库。计数只在内存，进程重启清零。
+- **审计**：登录相关事件（`web.setup` / `web.login` / `web.logout` / `web.login_limited`）
+  由 `secops-web` 通过 unix socket 交给守护进程写入同一条 JSONL 哈希链，管理面本身仍不写
+  `audit.jsonl`，审计链保持"只有守护进程一个写入者"。审计失败不影响登录，但会在 stderr 留痕。
+
+### 6.12.4 首次部署与权限
+
+1. `install.sh` 创建 `<data>/web`（0700，属主 `secops`），并让 `secops` 能穿过数据根目录；
+2. `secops-web.service` 增加 `ReadWritePaths=/var/lib/secops/web`（`ProtectSystem=strict` 下唯一可写目录）；
+3. 浏览器打开 `http://127.0.0.1:8443/setup` 创建第一个账号；之后再访问 `/setup` 会跳回 `/login`；
+4. 账号管理（改密、增删账号、角色）不在本批范围，留到下一批。
+
+远程机器通过 SSH 隧道访问：`ssh -L 8443:127.0.0.1:8443 <你>@<服务器>`，不要在云安全组里放行 8443。
+
+### 6.12.5 配置
+
+```json
+"web": {
+  "listen": "127.0.0.1:8443",
+  "users_file": "/var/lib/secops/web/users.json",
+  "session_ttl_minutes": 480,
+  "bearer_enabled": false,
+  "cookie_secure": false,
+  "token_file": "/etc/secops/web.token"
+}
+```
+
+`bearer_enabled=false` 时管理面连令牌文件都不读，没有令牌也能正常登录；
+设为 `true` 后需先 `secops token-init` 生成 `/etc/secops/web.token`（0640 root:secops）。
+
+### 6.12.6 已验证 / 未验证（dev-122，2026-12-09）
+
+单测（`go test ./internal/auth`）：PBKDF2 公开测试向量、哈希往返/错误密码、账号文件 0600 与无明文、
+首次初始化只能一次、坏 JSON 拒绝启动、会话创建/过期/删除、限流锁定与窗口过期。
+
+端到端（临时 root，`secops web` 前台起在 127.0.0.1:18443，curl 真跑）：
+
+```
+GET  /api/v1/auth/session            → setup_required=true
+POST /api/v1/auth/setup              → 200，Set-Cookie，返回 csrf_token；账号文件 0600 且无明文
+POST /api/v1/auth/setup（第二次）     → 409
+GET  /  (未登录)                     → 302 /login；/login 返回登录页；/setup 已初始化后 302
+POST /api/v1/auth/logout（无 CSRF）   → 403
+POST /api/v1/auth/logout（带 CSRF）   → 200，随后访问 / 再次 302 /login
+POST /api/v1/auth/login（正确）       → 200
+POST /api/v1/fw/plan（无 CSRF）       → 403（在反代之前拦截）
+POST /api/v1/fw/plan（带 CSRF）       → 502（守护进程未启动，证明已进入反代）
+连续 5 次错误密码                    → 每次 401；第 6 次 → 429 + retry_after
+Bearer 默认关闭                      → 带令牌仍 401
+Bearer 打开后                        → 带令牌通过认证（无守护进程则 502）
+```
+
+未验证 / 已知限制：
+
+- **systemd 常驻下的权限与 `ReadWritePaths`**：本次用临时 root + 前台进程验证，没有在真实
+  `secops-web.service`（`User=secops`、`ProtectSystem=strict`）下跑一遍；
+- **会话/限流不跨重启**：进程重启后所有会话失效、失败计数清零；这是有意的取舍，不是持久化缺陷；
+- **反向代理后的来源 IP**：限流按 `RemoteAddr` 计数，经 nginx 时所有客户端都记为 127.0.0.1；
+  用户名维度仍生效，若要按真实客户端 IP 限流需要下一批加可信代理配置；
+- **单账号、无改密/账号管理 UI**：本批只做认证，配置与管理入口留到下一批；
+- **没有 2FA、没有密码复杂度字典校验**：只有长度下限（10 位）与 PBKDF2 成本。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -795,6 +909,7 @@ go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/
 go test ./internal/audit -v                  # 哈希链篡改检测
 go test ./internal/store -v                  # 状态库往返/整体替换/并发读写/旧 JSON 迁移
 go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/CSV/TXT 导出
+go test ./internal/auth -v                   # PBKDF2 向量、账号库、会话过期、登录限流、CSRF 令牌
 ```
 
 单测覆盖的安全不变量：黑白名单双向冲突、`allow_only` 空白名单拒绝、阻断级冲突拒绝应用、

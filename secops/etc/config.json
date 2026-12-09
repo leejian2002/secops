@@ -125,6 +125,10 @@
   "web": {
     "listen": "127.0.0.1:8443",
     "static_dir": "/usr/share/secops/web",
-    "token_file": "/etc/secops/web.token"
+    "token_file": "/etc/secops/web.token",
+    "users_file": "/var/lib/secops/web/users.json",
+    "session_ttl_minutes": 480,
+    "bearer_enabled": false,
+    "cookie_secure": false
   }
 }

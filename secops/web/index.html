@@ -59,9 +59,8 @@
   <h1>secops <span>管理台</span></h1>
   <span id="backend" class="kv" style="color:var(--muted)">后端探测中…</span>
   <div class="tok">
-    <label for="token" style="color:var(--muted)">管理令牌</label>
-    <input id="token" type="password" placeholder="粘贴 /etc/secops/web.token 内容">
-    <button id="save">保存</button>
+    <span id="who" style="color:var(--muted)"></span>
+    <button id="logout">登出</button>
   </div>
 </header>
 
@@ -238,24 +237,51 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const tokenKey = 'secops_token';
+let csrfToken = '';
 
-$('token').value = localStorage.getItem(tokenKey) || '';
-$('save').onclick = () => {
-  localStorage.setItem(tokenKey, $('token').value.trim());
-  $('status').textContent = '令牌已保存';
+async function bootstrap() {
+  let s;
+  try {
+    const res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+    s = await res.json();
+  } catch (e) {
+    document.body.insertAdjacentHTML('afterbegin',
+      '<p style="padding:24px;color:#c0392b">无法连接管理面，请检查 secops-web 是否在运行。</p>');
+    return;
+  }
+  if (s.setup_required) { location.href = '/setup'; return; }
+  if (!s.authenticated) { location.href = '/login'; return; }
+  csrfToken = s.csrf_token || '';
+  $('who').textContent = '已登录：' + s.user;
   loadAll();
+  setInterval(loadStatus, 2000);
+}
+
+$('logout').onclick = async () => {
+  try {
+    await fetch('/api/v1/auth/logout', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+  } finally { location.href = '/login'; }
 };
 
 function headers(extra) {
-  return Object.assign({ 'Authorization': 'Bearer ' + (localStorage.getItem(tokenKey) || '') }, extra || {});
+  return Object.assign({}, extra || {});
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, Object.assign({ headers: headers(opts && opts.json ? { 'Content-Type': 'application/json' } : null) }, opts || {}));
+  opts = Object.assign({ credentials: 'same-origin' }, opts || {});
+  const h = Object.assign({}, opts.headers || {});
+  if (opts.json) h['Content-Type'] = 'application/json';
+  if (opts.method && opts.method !== 'GET' && opts.method !== 'HEAD') h['X-CSRF-Token'] = csrfToken;
+  opts.headers = h;
+  const res = await fetch(path, opts);
   const text = await res.text();
   let body;
   try { body = JSON.parse(text); } catch (e) { body = { raw: text }; }
+  if (res.status === 401) { location.href = '/login'; throw new Error('会话已过期，请重新登录'); }
   if (!res.ok) throw new Error((body && body.error) || ('HTTP ' + res.status));
   return body;
 }
@@ -747,7 +773,8 @@ async function loadEntries() {
 
 async function exportEntries(format) {
   const qs = new URLSearchParams({ format, source: ipQuery.source, family: ipQuery.family, q: ipQuery.q });
-  const res = await fetch('/api/v1/intel/export?' + qs.toString(), { headers: headers() });
+  const res = await fetch('/api/v1/intel/export?' + qs.toString(), { headers: headers(), credentials: 'same-origin' });
+  if (res.status === 401) { location.href = '/login'; throw new Error('会话已过期，请重新登录'); }
   if (!res.ok) {
     let msg = 'HTTP ' + res.status;
     try { msg = (await res.json()).error || msg; } catch (e) {}
@@ -862,8 +889,7 @@ $('ipfamily').onchange = () => { ipQuery.family = $('ipfamily').value; loadEntri
 $('ipcsv').onclick = () => exportEntries('csv').catch(e => alert('导出失败：' + e.message));
 $('iptxt').onclick = () => exportEntries('txt').catch(e => alert('导出失败：' + e.message));
 
-loadAll();
-setInterval(loadStatus, 2000);
+bootstrap();
 </script>
 </body>
 </html>

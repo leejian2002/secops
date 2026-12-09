@@ -213,6 +213,20 @@ else
 	WEBUID=$(id -u)
 fi
 
+# ---------- 5.1 账号库目录（Web 登录） ----------
+# 账号文件默认 <data>/web/users.json（只存密码哈希）。secops-web 以非 root 运行，
+# 需要自己的可写目录；同时要能穿过数据根目录。
+if [ "$IS_ROOT" -eq 1 ] && [ "$WITH_SYSTEMD" -eq 1 ]; then
+	install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$DATA_DIR/web"
+	chgrp "$SERVICE_USER" "$DATA_DIR" 2>/dev/null || true
+	chmod 0750 "$DATA_DIR" 2>/dev/null || true
+	info "账号库目录：$DATA_DIR/web（$SERVICE_USER 可写，0700）"
+else
+	mkdir -p "$DATA_DIR/web"
+	chmod 0700 "$DATA_DIR/web" 2>/dev/null || true
+	info "账号库目录：$DATA_DIR/web（当前用户可写，0700）"
+fi
+
 # secops-web 以该 uid 连 unix socket，必须出现在 api.allow_uids 否则被 SO_PEERCRED 拒绝
 "$BIN_DIR/secops" config allow-uid --uid "$WEBUID" --config "$CFG" >/dev/null \
 	|| die "写入 api.allow_uids 失败（$CFG 不可解析？）"
@@ -284,15 +298,17 @@ say "配置       : $CFG"
 say "策略文件   : $POL（守护进程就读这一份；/etc/secops/policy 不参与运行）"
 say "数据目录   : $DATA_DIR"
 say "Web 页面   : $WEB_DIR/index.html"
+say "Web 登录   : http://127.0.0.1:8443/setup （首次打开设置第一个账号）"
 if [ "$WITH_SYSTEMD" -eq 1 ]; then
-	say "Web 令牌   : $TOKEN_FILE（0640 root:secops，粘贴到管理台右上角）"
+	say "Web 令牌   : $TOKEN_FILE（0640 root:secops；Bearer 默认关闭，需在 config.json 设 web.bearer_enabled=true）"
 else
-	say "Web 令牌   : $TOKEN_FILE（0600，粘贴到管理台右上角）"
+	say "Web 令牌   : $TOKEN_FILE（0600；Bearer 默认关闭，需在 config.json 设 web.bearer_enabled=true）"
 fi
 if [ "$WITH_SYSTEMD" -eq 1 ] && [ "$START" -eq 1 ]; then
 	say "服务状态   : secopsd=$(systemctl is-active secopsd 2>/dev/null || echo unknown) / secops-web=$(systemctl is-active secops-web 2>/dev/null || echo unknown)"
 	say ""
-	say "接下来三步："
+	say "接下来四步："
+	say "  0) 登录：  ssh -L 8443:127.0.0.1:8443 <你>@<本机> 后浏览器打开 http://127.0.0.1:8443/setup 设置第一个账号"
 	say "  1) 改策略：sudo vi $POL   # 把 allow 换成你的运维 IP（占位值 203.0.113.7 是文档示例）"
 	say "  2) 预览：  sudo $BIN_DIR/secops fw plan | tail -5   # 必须看到 nft_check: ok 且 blocking: false"
 	say "  3) 上线：  sudo $BIN_DIR/secops fw apply          # 60 秒内不确认会自动回滚"
