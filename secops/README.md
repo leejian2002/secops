@@ -840,7 +840,7 @@ Web 仍只监听 `127.0.0.1`，危险操作仍然走"apply + 60 秒确认 + 超�
 1. `install.sh` 创建 `<data>/web`（0700，属主 `secops`），并让 `secops` 能穿过数据根目录；
 2. `secops-web.service` 增加 `ReadWritePaths=/var/lib/secops/web`（`ProtectSystem=strict` 下唯一可写目录）；
 3. 浏览器打开 `http://127.0.0.1:8443/setup` 创建第一个账号；之后再访问 `/setup` 会跳回 `/login`；
-4. 账号管理（改密、增删账号、角色）不在本批范围，留到下一批。
+4. 账号管理（改密、增删账号、角色）不在本批范围，留到下一批；其中"当前登录账号改密"已在 6.13 补上。
 
 远程机器通过 SSH 隧道访问：`ssh -L 8443:127.0.0.1:8443 <你>@<服务器>`，不要在云安全组里放行 8443。
 
@@ -890,8 +890,87 @@ Bearer 打开后                        → 带令牌通过认证（无守护进
 - **会话/限流不跨重启**：进程重启后所有会话失效、失败计数清零；这是有意的取舍，不是持久化缺陷；
 - **反向代理后的来源 IP**：限流按 `RemoteAddr` 计数，经 nginx 时所有客户端都记为 127.0.0.1；
   用户名维度仍生效，若要按真实客户端 IP 限流需要下一批加可信代理配置；
-- **单账号、无改密/账号管理 UI**：本批只做认证，配置与管理入口留到下一批；
+- **单账号**：本批新增"当前登录账号改密"（6.13）；增删账号、角色与权限仍不在范围；
 - **没有 2FA、没有密码复杂度字典校验**：只有长度下限（10 位）与 PBKDF2 成本。
+
+## 6.13 Web 配置入口：情报源 / 扫描计划 / 告警渠道 / GeoIP / 改密（2026-12-09）
+
+### 6.13.1 目标与边界
+
+Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"，不必再 SSH 回 CLI。
+本批新增：
+
+- **情报源**：沿用 6.8 的注册/回填 key 流程，并给每个源加上启用/停用开关；
+- **扫描计划**：全盘扫描开关与时间、全盘/增量扫描根、基础扫描根、排除目录、增量间隔；
+- **告警渠道**：webhook URL、SMTP 主机/端口/用户名/密码/发件人/接收人，以及 `mail|webhook` 通道选择；
+- **GeoIP**：总开关与数据源（`auto|maxmind|local`）；
+- **账号改密**：只改当前登录账号的密码。
+
+刻意不做：策略/黑白名单/端口规则的增删改（下一批），也不做增删账号与角色。
+
+### 6.13.2 配置写在哪（不写 config.json）
+
+| 文件 | 内容 | 权限 | 谁改 |
+|---|---|---|---|
+| `/etc/secops/config.json` | 出厂基线（含全部字段与注释） | 0640 root:secops | 人，手工编辑 |
+| `<root>/intel-feeds.json` | 每个情报源的 `auth_key` / `enabled` | 0600 | Web / 管理 API |
+| `<root>/maxmind.json` | MaxMind `account_id` / `license_key` | 0600 | Web / 管理 API |
+| `<root>/runtime-settings.json` | 扫描计划、告警渠道（含 SMTP 密码）、GeoIP 开关与数据源 | 0600 | Web / 管理 API |
+| `<root>/report-plan.json` | 日报/周报/月报计划 | 0640 | Web / CLI |
+
+优先级均为"运行期文件 > config.json"；删掉运行期文件即回到基线。程序仍然不回写
+`config.json`，因此不必把一个 0640 的基线文件改成高频写目标。`runtime-settings.json`
+可能包含 SMTP 密码，所以固定 0600（不给组读），界面与接口只回 `has_password` / `has_webhook`。
+
+### 6.13.3 接口
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET/POST | `/api/v1/settings/scan` | 查看/修改扫描计划 |
+| GET/POST | `/api/v1/settings/alert` | 查看/修改告警渠道与 SMTP/webhook |
+| GET/POST | `/api/v1/geo/settings` | 查看/修改 GeoIP 开关与数据源 |
+| GET | `/api/v1/geo/status` | 库文件、凭据状态、已生成集合（新增 `enabled/source/download_allowed`） |
+| POST | `/api/v1/intel/key` | 回填/更新情报源 key 或启停（已存在） |
+| POST | `/api/v1/auth/password` | 当前登录账号改密（由 `secops-web` 直接处理，不反代） |
+
+所有 `/api/v1/*` 写接口仍然走会话/Bearer 鉴权、非安全方法校验 `X-CSRF-Token`，
+并经过 unix socket 的 `SO_PEERCRED` uid 白名单。改配置写审计：
+`av.plan.update`、`notify.update`、`geo.settings.update`、`web.password`；
+情报源仍为 `intel.key.set`。
+
+### 6.13.4 校验与安全
+
+- **扫描根/排除目录**：必须是 Linux 绝对路径（`/` 开头），拒绝换行与空字节，
+  去重并限制数量（根 ≤64、排除 ≤256）；全盘时间沿用 `HH:MM` 或 `SUN 03:00` 语法，
+  增量间隔限 1..1440 分钟。校验失败返回 400 + 明确原因。
+- **告警渠道**：只接受 `mail|webhook`；webhook 只允许合法 `http(s)` URL；
+  SMTP 主机/用户/发件人拒绝 CRLF 与空字节；接收人复用报告模块的邮箱校验（≤50 人）；
+  端口 0..65535（0 = 默认 587）。配置不完整（例如选了 mail 但没填主机/接收人）
+  会以 `warnings` 如实返回，而不是假装保存后就能发。
+- **密钥不回显**：情报源 key 只显示尾 4 位；SMTP 密码只回 `has_password`；
+  webhook 只回 `scheme://host/…`，查询串（常含 token）不回显。审计里也不写明文。
+- **GeoIP 开关**：关闭开关或选择 `local` 时，管理台禁止 MaxMind 在线下载；
+  它**不会**自动改动已有策略里的 `geo` 规则，避免"改一个配置把线上封禁悄悄撤掉"。
+- **改密**：要求当前密码正确、新密码 ≥10 字符；只存 PBKDF2 哈希；改密后同账号的其它会话
+  立即失效（当前会话保留），改密事件写哈希链审计。
+
+### 6.13.5 已验证 / 未验证
+
+已验证（本地单测 + dev-122）：
+
+- 运行期设置往返与 0600 权限、覆盖优先级、缺失文件不改变基线；
+- 扫描计划非法相对路径/非法时间/越界间隔返回 400，合法修改落盘并写审计；
+- 告警配置响应不含 SMTP 明文密码与 webhook 查询串，运行期文件持久化完整值；
+- GeoIP 关闭/本地 CSV 时 `download_allowed=false`，下载接口明确拒绝；
+- 改密：旧密码错误、弱新密码被拒绝，改密后旧密码失效、新密码可登录。
+
+未验证：
+
+- 真实 SMTP 投递与真实 webhook 端点的线上连通（仍沿用 6.7.8 的结论：只验证了"拒绝明文"路径）；
+- 真实 MaxMind 账号整包下载（沙箱无可用凭据，沿用 6.8.7）；
+- `secops-web.service`（`User=secops`、`ProtectSystem=strict`）下改密写 `users.json`
+  与守护进程写 `runtime-settings.json` 的 systemd 权限回归；
+- 浏览器点击回归：本批做了内联 JS 语法检查与 curl API 验证，未做真实浏览器自动化点击。
 
 ---
 

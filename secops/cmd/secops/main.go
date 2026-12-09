@@ -172,6 +172,13 @@ func loadBase(configPath, root string) (*base, error) {
 	if err := cfg.ApplyRuntimeFeeds(p.StateDir); err != nil {
 		return nil, err
 	}
+	// 管理台改的扫描计划 / 告警通道 / GeoIP 开关（同一个数据目录，0600）
+	if err := cfg.ApplyRuntimeSettings(p.StateDir); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	if err := p.EnsureDirs(); err != nil {
 		return nil, err
 	}
@@ -1289,10 +1296,9 @@ func cmdDaemon(args []string) int {
 	if b.cfg.Report.Enabled {
 		go report.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
 	}
-	// 病毒扫描调度：全盘（默认周日 03:00）+ 增量（默认 10 分钟）
-	if b.cfg.AV.Enabled {
-		go av.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
-	}
+	// 病毒扫描调度：全盘（默认周日 03:00）+ 增量（默认 10 分钟）。
+	// 计划可在管理台随时改，所以始终启动调度器（未启用时每轮空转一次）。
+	go av.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
 
 	fmt.Printf("secops daemon 监听 unix://%s\n", b.cfg.APISocket)
 	if err := srv.Serve(); err != nil {

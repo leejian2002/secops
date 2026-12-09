@@ -1,0 +1,189 @@
+package config
+
+// 管理台可改的运行期设置（扫描计划 / 告警通道 / GeoIP 开关）。
+//
+// 与 intel-feeds.json、maxmind.json 同一条原则：config.json 是 root:secops 0640 的
+// 基线文件，守护进程只有读权限；程序绝不回写它。经常改、且可能含凭据（SMTP 密码）
+// 的设置单独放一个 0600 文件，优先级高于 config.json，删掉即回基线。
+//
+// 字段用指针区分"没改"和"显式改成零值"：Web 表单只提交用户动过的项，
+// 未提交的项保持 config.json 里的值，避免一次保存把没显示的字段清空。
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// ScanSettings 是扫描计划的覆盖项。
+type ScanSettings struct {
+	ScanRoots          *[]string `json:"scan_roots,omitempty"`
+	ExcludeDirs        *[]string `json:"exclude_dirs,omitempty"`
+	FullScanEnabled    *bool     `json:"full_scan_enabled,omitempty"`
+	FullScanAt         *string   `json:"full_scan_at,omitempty"`
+	FullScanRoots      *[]string `json:"full_scan_roots,omitempty"`
+	IncrementalEnabled *bool     `json:"incremental_enabled,omitempty"`
+	IncrementalMinutes *int      `json:"incremental_minutes,omitempty"`
+	IncrementalRoots   *[]string `json:"incremental_roots,omitempty"`
+}
+
+// AlertSettings 是告警渠道（webhook / SMTP）的覆盖项。
+type AlertSettings struct {
+	Channels     *[]string `json:"channels,omitempty"`
+	SMTPHost     *string   `json:"smtp_host,omitempty"`
+	SMTPPort     *int      `json:"smtp_port,omitempty"`
+	SMTPUser     *string   `json:"smtp_user,omitempty"`
+	SMTPPassword *string   `json:"smtp_password,omitempty"`
+	From         *string   `json:"from,omitempty"`
+	To           *[]string `json:"to,omitempty"`
+	Webhook      *string   `json:"webhook,omitempty"`
+}
+
+// GeoSettings 是 GeoIP 的总开关与数据源覆盖项。
+type GeoSettings struct {
+	Enabled *bool   `json:"enabled,omitempty"`
+	Source  *string `json:"source,omitempty"`
+}
+
+// RuntimeSettings 是 runtime-settings.json 的内容。
+type RuntimeSettings struct {
+	Version int           `json:"version"`
+	Scan    ScanSettings  `json:"scan"`
+	Alert   AlertSettings `json:"alert"`
+	Geo     GeoSettings   `json:"geo"`
+}
+
+// RuntimeSettingsPath 返回运行期设置文件路径（放在数据目录，0600）。
+func RuntimeSettingsPath(stateDir string) string {
+	return filepath.Join(stateDir, "runtime-settings.json")
+}
+
+// LoadRuntimeSettings 读设置文件；不存在时返回空覆盖集合。
+func LoadRuntimeSettings(stateDir string) (*RuntimeSettings, error) {
+	r := &RuntimeSettings{Version: 1}
+	b, err := os.ReadFile(RuntimeSettingsPath(stateDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return r, nil
+		}
+		return nil, err
+	}
+	if len(b) > 128<<10 {
+		return nil, fmt.Errorf("%s 异常过大（%d 字节），拒绝加载", RuntimeSettingsPath(stateDir), len(b))
+	}
+	if err := json.Unmarshal(b, r); err != nil {
+		return nil, fmt.Errorf("解析 %s 失败: %w", RuntimeSettingsPath(stateDir), err)
+	}
+	if r.Version == 0 {
+		r.Version = 1
+	}
+	return r, nil
+}
+
+// Save 原子写入（临时文件 + rename），权限固定 0600。
+// 文件可能包含 SMTP 密码，因此不给组读权限，也不走 0640。
+func (r *RuntimeSettings) Save(stateDir string) error {
+	r.Version = 1
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if err := os.MkdirAll(stateDir, 0o750); err != nil {
+		return err
+	}
+	dst := RuntimeSettingsPath(stateDir)
+	tmp := dst + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// ApplyRuntimeSettings 把覆盖值合进配置。必须在 Rebase 之后调用。
+func (c *Config) ApplyRuntimeSettings(stateDir string) error {
+	r, err := LoadRuntimeSettings(stateDir)
+	if err != nil {
+		return err
+	}
+	sc := r.Scan
+	if sc.ScanRoots != nil {
+		c.AV.ScanRoots = append([]string(nil), (*sc.ScanRoots)...)
+	}
+	if sc.ExcludeDirs != nil {
+		c.AV.ExcludeDirs = append([]string(nil), (*sc.ExcludeDirs)...)
+	}
+	if sc.FullScanEnabled != nil {
+		c.AV.FullScanEnabled = *sc.FullScanEnabled
+	}
+	if sc.FullScanAt != nil {
+		c.AV.FullScanAt = *sc.FullScanAt
+	}
+	if sc.FullScanRoots != nil {
+		c.AV.FullScanRoots = append([]string(nil), (*sc.FullScanRoots)...)
+	}
+	if sc.IncrementalEnabled != nil {
+		c.AV.IncrementalEnabled = *sc.IncrementalEnabled
+	}
+	if sc.IncrementalMinutes != nil {
+		c.AV.IncrementalMinutes = *sc.IncrementalMinutes
+	}
+	if sc.IncrementalRoots != nil {
+		c.AV.IncrementalRoots = append([]string(nil), (*sc.IncrementalRoots)...)
+	}
+
+	al := r.Alert
+	if al.Channels != nil {
+		c.AV.AlertChannels = append([]string(nil), (*al.Channels)...)
+	}
+	if al.SMTPHost != nil {
+		c.Notify.SMTPHost = *al.SMTPHost
+	}
+	if al.SMTPPort != nil {
+		c.Notify.SMTPPort = *al.SMTPPort
+	}
+	if al.SMTPUser != nil {
+		c.Notify.SMTPUser = *al.SMTPUser
+	}
+	if al.SMTPPassword != nil {
+		c.Notify.SMTPPassword = *al.SMTPPassword
+	}
+	if al.From != nil {
+		c.Notify.From = *al.From
+	}
+	if al.To != nil {
+		c.Notify.To = append([]string(nil), (*al.To)...)
+	}
+	if al.Webhook != nil {
+		c.Notify.Webhook = *al.Webhook
+	}
+
+	if r.Geo.Enabled != nil {
+		v := *r.Geo.Enabled
+		c.Geo.Enabled = &v
+	}
+	if r.Geo.Source != nil {
+		c.Geo.Source = *r.Geo.Source
+	}
+	return nil
+}

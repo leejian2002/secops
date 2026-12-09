@@ -53,12 +53,21 @@ func TestAuthAuditAppendAndAllowlist(t *testing.T) {
 		t.Fatalf("审计 detail 不对: %+v", e.Detail)
 	}
 
+	// 改密事件也走同一条链（密码本身不写入 detail）
+	rr = post(`{"action":"web.password","user":"admin","result":"ok"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("改密审计应返回 200，实际 %d: %s", rr.Code, rr.Body.String())
+	}
+	if n, err := audit.Verify(path); err != nil || n != 2 {
+		t.Fatalf("审计链应有两行，n=%d err=%v", n, err)
+	}
+
 	// 白名单之外的动作必须拒绝，且不能写链
 	rr = post(`{"action":"fw.apply","user":"admin","result":"ok"}`)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("非白名单动作应返回 400，实际 %d", rr.Code)
 	}
-	if n, err := audit.Verify(path); err != nil || n != 1 {
+	if n, err := audit.Verify(path); err != nil || n != 2 {
 		t.Fatalf("被拒绝的动作不应写链，n=%d err=%v", n, err)
 	}
 }

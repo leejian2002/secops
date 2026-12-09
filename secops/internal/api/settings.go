@@ -1,0 +1,603 @@
+package api
+
+// 管理台的配置入口：扫描计划 / 告警通道 / GeoIP 开关。
+//
+// 与情报源 key 同一套边界：
+//   - 写接口只在 unix socket 上，且 SO_PEERCRED uid 在白名单内（server.auth）；
+//   - 配置写入数据目录的 runtime-settings.json（0600），绝不回写 /etc/secops/config.json；
+//   - 每次修改写审计；密钥/密码类字段只回“是否已配置”，不回明文；
+//   - 改的是"下次扫描/告警用什么参数"，不碰策略、不进 60 秒确认窗口。
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+
+	"secops/internal/audit"
+	"secops/internal/av"
+	"secops/internal/config"
+	"secops/internal/report"
+	"secops/internal/scansched"
+)
+
+// ---------- 扫描计划 ----------
+
+type scanSettingsView struct {
+	ScanRoots              []string  `json:"scan_roots"`
+	ExcludeDirs            []string  `json:"exclude_dirs"`
+	FullScanEnabled        bool      `json:"full_scan_enabled"`
+	FullScanAt             string    `json:"full_scan_at"`
+	FullScanRoots          []string  `json:"full_scan_roots"`
+	FullScanRootsEffective []string  `json:"full_scan_roots_effective"`
+	IncrementalEnabled     bool      `json:"incremental_enabled"`
+	IncrementalMinutes     int       `json:"incremental_minutes"`
+	IncrementalRoots       []string  `json:"incremental_roots"`
+	IncRootsEffective      []string  `json:"incremental_roots_effective"`
+	LastFull               time.Time `json:"last_full,omitempty"`
+	LastIncremental        time.Time `json:"last_incremental,omitempty"`
+	LastHits               int       `json:"last_hits"`
+	LastError              string    `json:"last_error,omitempty"`
+	RuntimePath            string    `json:"runtime_path"`
+}
+
+func firstList(lists ...[]string) []string {
+	for _, l := range lists {
+		if len(l) > 0 {
+			return l
+		}
+	}
+	return nil
+}
+
+func (s *Server) scanSettingsView() scanSettingsView {
+	v := scanSettingsView{
+		ScanRoots:              s.Cfg.AV.ScanRoots,
+		ExcludeDirs:            s.Cfg.AV.ExcludeDirs,
+		FullScanEnabled:        s.Cfg.AV.FullScanEnabled,
+		FullScanAt:             s.Cfg.AV.FullScanAt,
+		FullScanRoots:          s.Cfg.AV.FullScanRoots,
+		FullScanRootsEffective: firstList(s.Cfg.AV.FullScanRoots, s.Cfg.AV.ScanRoots),
+		IncrementalEnabled:     s.Cfg.AV.IncrementalEnabled,
+		IncrementalMinutes:     s.Cfg.AV.IncrementalMinutes,
+		IncrementalRoots:       s.Cfg.AV.IncrementalRoots,
+		IncRootsEffective:      firstList(s.Cfg.AV.IncrementalRoots, s.Cfg.AV.FullScanRoots, s.Cfg.AV.ScanRoots),
+		RuntimePath:            config.RuntimeSettingsPath(s.Paths.StateDir),
+	}
+	if st, err := av.LoadScanState(av.ScanStatePath(s.Paths.StateDir)); err == nil {
+		v.LastFull = st.LastFull
+		v.LastIncremental = st.LastIncremental
+		v.LastHits = st.LastHits
+		v.LastError = st.LastError
+	}
+	return v
+}
+
+type scanSettingsReq struct {
+	ScanRoots          *[]string `json:"scan_roots"`
+	ExcludeDirs        *[]string `json:"exclude_dirs"`
+	FullScanEnabled    *bool     `json:"full_scan_enabled"`
+	FullScanAt         *string   `json:"full_scan_at"`
+	FullScanRoots      *[]string `json:"full_scan_roots"`
+	IncrementalEnabled *bool     `json:"incremental_enabled"`
+	IncrementalMinutes *int      `json:"incremental_minutes"`
+	IncrementalRoots   *[]string `json:"incremental_roots"`
+}
+
+func (s *Server) handleScanSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.scanSettingsView())
+	case http.MethodPost:
+		s.updateScanSettings(w, r)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET/POST")
+	}
+}
+
+func (s *Server) updateScanSettings(w http.ResponseWriter, r *http.Request) {
+	var req scanSettingsReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+
+	// 先全部校验，再落盘/改内存，避免"校验到一半已经把前几项改了"。
+	var roots, excludes, fullRoots, incRoots []string
+	var at string
+	if req.ScanRoots != nil {
+		v, err := cleanPathList(*req.ScanRoots, 64, "扫描根")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		roots = v
+	}
+	if req.ExcludeDirs != nil {
+		v, err := cleanPathList(*req.ExcludeDirs, 256, "排除目录")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		excludes = v
+	}
+	if req.FullScanRoots != nil {
+		v, err := cleanPathList(*req.FullScanRoots, 64, "全盘扫描根")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		fullRoots = v
+	}
+	if req.IncrementalRoots != nil {
+		v, err := cleanPathList(*req.IncrementalRoots, 64, "增量扫描根")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		incRoots = v
+	}
+	if req.FullScanAt != nil {
+		at = strings.TrimSpace(*req.FullScanAt)
+		if _, err := scansched.Parse(at); err != nil {
+			writeErr(w, http.StatusBadRequest, "全盘扫描时间无效: "+err.Error())
+			return
+		}
+	}
+	if req.IncrementalMinutes != nil {
+		if *req.IncrementalMinutes < 1 || *req.IncrementalMinutes > 1440 {
+			writeErr(w, http.StatusBadRequest, "增量扫描间隔必须在 1..1440 分钟")
+			return
+		}
+	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	rt, err := config.LoadRuntimeSettings(s.Paths.StateDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取运行期设置失败: "+err.Error())
+		return
+	}
+
+	if req.ScanRoots != nil {
+		s.Cfg.AV.ScanRoots = roots
+		rt.Scan.ScanRoots = &roots
+	}
+	if req.ExcludeDirs != nil {
+		s.Cfg.AV.ExcludeDirs = excludes
+		rt.Scan.ExcludeDirs = &excludes
+	}
+	if req.FullScanRoots != nil {
+		s.Cfg.AV.FullScanRoots = fullRoots
+		rt.Scan.FullScanRoots = &fullRoots
+	}
+	if req.IncrementalRoots != nil {
+		s.Cfg.AV.IncrementalRoots = incRoots
+		rt.Scan.IncrementalRoots = &incRoots
+	}
+	if req.FullScanEnabled != nil {
+		s.Cfg.AV.FullScanEnabled = *req.FullScanEnabled
+		rt.Scan.FullScanEnabled = req.FullScanEnabled
+	}
+	if req.FullScanAt != nil {
+		s.Cfg.AV.FullScanAt = at
+		rt.Scan.FullScanAt = &at
+	}
+	if req.IncrementalEnabled != nil {
+		s.Cfg.AV.IncrementalEnabled = *req.IncrementalEnabled
+		rt.Scan.IncrementalEnabled = req.IncrementalEnabled
+	}
+	if req.IncrementalMinutes != nil {
+		s.Cfg.AV.IncrementalMinutes = *req.IncrementalMinutes
+		rt.Scan.IncrementalMinutes = req.IncrementalMinutes
+	}
+	if err := rt.Save(s.Paths.StateDir); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存运行期设置失败: "+err.Error())
+		return
+	}
+	s.Log.Append(audit.Entry{
+		Actor: remoteActor(r), Action: "av.plan.update", Target: "scan-schedule", Result: "ok",
+		Detail: map[string]any{
+			"full_enabled": s.Cfg.AV.FullScanEnabled, "full_at": s.Cfg.AV.FullScanAt,
+			"full_roots":  len(s.Cfg.AV.FullScanRoots),
+			"inc_enabled": s.Cfg.AV.IncrementalEnabled, "inc_minutes": s.Cfg.AV.IncrementalMinutes,
+			"inc_roots":  len(s.Cfg.AV.IncrementalRoots),
+			"scan_roots": len(s.Cfg.AV.ScanRoots), "excludes": len(s.Cfg.AV.ExcludeDirs),
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": s.scanSettingsView()})
+}
+
+// cleanPathList 校验 Linux 绝对路径列表：去空、去重、限制数量，挡住换行/空字节。
+func cleanPathList(in []string, max int, what string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, p := range in {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if len(p) > 4096 {
+			return nil, fmt.Errorf("%s过长（>4096）：%s", what, p[:32]+"…")
+		}
+		if strings.ContainsAny(p, "\r\n\x00") {
+			return nil, fmt.Errorf("%s含换行或空字节：%q", what, p)
+		}
+		if !path.IsAbs(p) {
+			return nil, fmt.Errorf("%s必须是绝对路径（以 / 开头）：%q", what, p)
+		}
+		p = path.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if len(out) > max {
+		return nil, fmt.Errorf("%s过多（%d > %d）", what, len(out), max)
+	}
+	return out, nil
+}
+
+// ---------- 告警渠道 ----------
+
+type alertSettingsView struct {
+	Channels          []string `json:"channels"`
+	EffectiveChannels []string `json:"effective_channels"`
+	SMTPHost          string   `json:"smtp_host"`
+	SMTPPort          int      `json:"smtp_port"`
+	SMTPUser          string   `json:"smtp_user"`
+	HasPassword       bool     `json:"has_password"`
+	From              string   `json:"from"`
+	To                []string `json:"to"`
+	HasWebhook        bool     `json:"has_webhook"`
+	WebhookHint       string   `json:"webhook_hint"`
+	Warnings          []string `json:"warnings"`
+	RuntimePath       string   `json:"runtime_path"`
+}
+
+func (s *Server) alertSettingsView() alertSettingsView {
+	v := alertSettingsView{
+		Channels:          s.Cfg.AV.AlertChannels,
+		EffectiveChannels: av.AlertChannels(s.Cfg),
+		SMTPHost:          s.Cfg.Notify.SMTPHost,
+		SMTPPort:          s.Cfg.Notify.SMTPPort,
+		SMTPUser:          s.Cfg.Notify.SMTPUser,
+		HasPassword:       s.Cfg.Notify.SMTPPassword != "",
+		From:              s.Cfg.Notify.From,
+		To:                s.Cfg.Notify.To,
+		HasWebhook:        strings.TrimSpace(s.Cfg.Notify.Webhook) != "",
+		WebhookHint:       maskWebhook(s.Cfg.Notify.Webhook),
+		Warnings:          alertWarnings(s.Cfg),
+		RuntimePath:       config.RuntimeSettingsPath(s.Paths.StateDir),
+	}
+	if v.Channels == nil {
+		v.Channels = []string{}
+	}
+	if v.To == nil {
+		v.To = []string{}
+	}
+	return v
+}
+
+func alertWarnings(cfg *config.Config) []string {
+	var w []string
+	chs := av.AlertChannels(cfg)
+	if len(chs) == 0 {
+		w = append(w, "当前没有可用告警通道：配置 webhook，或 SMTP 主机 + 接收人")
+		return w
+	}
+	for _, ch := range chs {
+		switch ch {
+		case "mail":
+			if strings.TrimSpace(cfg.Notify.SMTPHost) == "" {
+				w = append(w, "mail 通道缺 SMTP 主机 → 发不出去")
+			}
+			if len(cfg.Notify.To) == 0 {
+				w = append(w, "mail 通道没有接收人 → 发不出去")
+			}
+			if cfg.Notify.SMTPPort == 25 && !cfg.Report.AllowPlainSMTP {
+				w = append(w, "SMTP 端口 25 是明文投递；需在 config.json 打开 report.allow_plain_smtp 才允许")
+			}
+		case "webhook":
+			if strings.TrimSpace(cfg.Notify.Webhook) == "" {
+				w = append(w, "webhook 通道缺 URL → 发不出去")
+			}
+		}
+	}
+	return w
+}
+
+// maskWebhook 只露出 scheme+host，避免把带 token 的路径/查询串回显到浏览器。
+func maskWebhook(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "已配置"
+	}
+	return u.Scheme + "://" + u.Host + "/…"
+}
+
+type alertSettingsReq struct {
+	Channels     *[]string `json:"channels"`
+	SMTPHost     *string   `json:"smtp_host"`
+	SMTPPort     *int      `json:"smtp_port"`
+	SMTPUser     *string   `json:"smtp_user"`
+	SMTPPassword *string   `json:"smtp_password"`
+	From         *string   `json:"from"`
+	To           *[]string `json:"to"`
+	Webhook      *string   `json:"webhook"`
+}
+
+func (s *Server) handleAlertSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.alertSettingsView())
+	case http.MethodPost:
+		s.updateAlertSettings(w, r)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET/POST")
+	}
+}
+
+func (s *Server) updateAlertSettings(w http.ResponseWriter, r *http.Request) {
+	var req alertSettingsReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	var (
+		channels []string
+		host     string
+		smUser   string
+		from     string
+		webhook  string
+		password string
+		to       []string
+	)
+	if req.Channels != nil {
+		v, err := cleanChannels(*req.Channels)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		channels = v
+	}
+	if req.SMTPHost != nil {
+		v, err := cleanHeaderValue(*req.SMTPHost, 255, "SMTP 主机", true)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		host = v
+	}
+	if req.SMTPUser != nil {
+		v, err := cleanHeaderValue(*req.SMTPUser, 255, "SMTP 用户", false)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		smUser = v
+	}
+	if req.From != nil {
+		v, err := cleanHeaderValue(*req.From, 254, "发件人", false)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if v != "" && !strings.Contains(v, "@") {
+			writeErr(w, http.StatusBadRequest, "发件人不是邮箱地址: "+v)
+			return
+		}
+		from = v
+	}
+	if req.Webhook != nil {
+		v, err := cleanWebhook(*req.Webhook)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		webhook = v
+	}
+	if req.SMTPPassword != nil {
+		// 密码不 trim：首尾空格可能就是密码的一部分；只挡换行/空字节。
+		if len(*req.SMTPPassword) > 256 {
+			writeErr(w, http.StatusBadRequest, "SMTP 密码过长（>256）")
+			return
+		}
+		if strings.ContainsAny(*req.SMTPPassword, "\r\n\x00") {
+			writeErr(w, http.StatusBadRequest, "SMTP 密码含换行或空字节")
+			return
+		}
+		password = *req.SMTPPassword
+	}
+	if req.SMTPPort != nil {
+		if *req.SMTPPort < 0 || *req.SMTPPort > 65535 {
+			writeErr(w, http.StatusBadRequest, "SMTP 端口必须在 0..65535（0 = 默认 587）")
+			return
+		}
+	}
+	if req.To != nil {
+		v, err := report.ParseRecipients(strings.Join(*req.To, ","))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		to = v
+	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	rt, err := config.LoadRuntimeSettings(s.Paths.StateDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取运行期设置失败: "+err.Error())
+		return
+	}
+	if req.Channels != nil {
+		s.Cfg.AV.AlertChannels = channels
+		rt.Alert.Channels = &channels
+	}
+	if req.SMTPHost != nil {
+		s.Cfg.Notify.SMTPHost = host
+		rt.Alert.SMTPHost = &host
+	}
+	if req.SMTPPort != nil {
+		s.Cfg.Notify.SMTPPort = *req.SMTPPort
+		rt.Alert.SMTPPort = req.SMTPPort
+	}
+	if req.SMTPUser != nil {
+		s.Cfg.Notify.SMTPUser = smUser
+		rt.Alert.SMTPUser = &smUser
+	}
+	if req.SMTPPassword != nil {
+		s.Cfg.Notify.SMTPPassword = password
+		rt.Alert.SMTPPassword = &password
+	}
+	if req.From != nil {
+		s.Cfg.Notify.From = from
+		rt.Alert.From = &from
+	}
+	if req.To != nil {
+		s.Cfg.Notify.To = to
+		rt.Alert.To = &to
+	}
+	if req.Webhook != nil {
+		s.Cfg.Notify.Webhook = webhook
+		rt.Alert.Webhook = &webhook
+	}
+	if err := rt.Save(s.Paths.StateDir); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存运行期设置失败: "+err.Error())
+		return
+	}
+	s.Log.Append(audit.Entry{
+		Actor: remoteActor(r), Action: "notify.update", Target: "alert-channels", Result: "ok",
+		Detail: map[string]any{
+			"channels":  s.Cfg.AV.AlertChannels,
+			"smtp_host": s.Cfg.Notify.SMTPHost, "smtp_port": s.Cfg.Notify.SMTPPort,
+			"smtp_user": s.Cfg.Notify.SMTPUser, "has_password": s.Cfg.Notify.SMTPPassword != "",
+			"from": s.Cfg.Notify.From, "to": len(s.Cfg.Notify.To),
+			"webhook_set": strings.TrimSpace(s.Cfg.Notify.Webhook) != "",
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": s.alertSettingsView()})
+}
+
+func cleanChannels(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, c := range in {
+		c = strings.ToLower(strings.TrimSpace(c))
+		if c == "" {
+			continue
+		}
+		switch c {
+		case "mail", "webhook":
+		default:
+			return nil, fmt.Errorf("告警通道只支持 mail|webhook：%q", c)
+		}
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func cleanHeaderValue(raw string, max int, what string, forbidSpace bool) (string, error) {
+	v := strings.TrimSpace(raw)
+	if len(v) > max {
+		return "", fmt.Errorf("%s过长（>%d）", what, max)
+	}
+	if strings.ContainsAny(v, "\r\n\x00") {
+		return "", fmt.Errorf("%s含换行或空字节", what)
+	}
+	if forbidSpace && strings.ContainsAny(v, " \t") {
+		return "", fmt.Errorf("%s不能包含空格", what)
+	}
+	return v, nil
+}
+
+func cleanWebhook(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > 2048 {
+		return "", fmt.Errorf("webhook URL 过长（>2048）")
+	}
+	if strings.ContainsAny(v, "\r\n\x00") {
+		return "", fmt.Errorf("webhook URL 含换行或空字节")
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("webhook 只允许合法的 http(s) URL：%q", v)
+	}
+	return v, nil
+}
+
+// ---------- GeoIP 开关与数据源 ----------
+
+type geoSettingsReq struct {
+	Enabled *bool   `json:"enabled"`
+	Source  *string `json:"source"`
+}
+
+func (s *Server) handleGeoSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.geoStatusView())
+	case http.MethodPost:
+		s.updateGeoSettings(w, r)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET/POST")
+	}
+}
+
+func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
+	var req geoSettingsReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	source := ""
+	if req.Source != nil {
+		source = strings.ToLower(strings.TrimSpace(*req.Source))
+		switch source {
+		case "auto", "maxmind", "local":
+		default:
+			writeErr(w, http.StatusBadRequest, "geo.source 必须是 auto|maxmind|local："+source)
+			return
+		}
+	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	rt, err := config.LoadRuntimeSettings(s.Paths.StateDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取运行期设置失败: "+err.Error())
+		return
+	}
+	if req.Enabled != nil {
+		v := *req.Enabled
+		s.Cfg.Geo.Enabled = &v
+		rt.Geo.Enabled = &v
+	}
+	if req.Source != nil {
+		s.Cfg.Geo.Source = source
+		rt.Geo.Source = &source
+	}
+	if err := rt.Save(s.Paths.StateDir); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存运行期设置失败: "+err.Error())
+		return
+	}
+	s.Log.Append(audit.Entry{
+		Actor: remoteActor(r), Action: "geo.settings.update", Target: "geo", Result: "ok",
+		Detail: map[string]any{"enabled": s.Cfg.GeoEnabled(), "source": s.Cfg.Geo.Source},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.geoStatusView()})
+}

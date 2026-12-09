@@ -17,9 +17,12 @@
   h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .5px; }
   h1 span { color: var(--accent); }
   .tok { margin-left: auto; display: flex; gap: 8px; align-items: center; }
-  input[type=password], textarea { background: #0b1013; color: var(--text); border: 1px solid var(--line);
+  input[type=password], input[type=text], textarea, select { background: #0b1013; color: var(--text); border: 1px solid var(--line);
         border-radius: 4px; padding: 7px 9px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
   input[type=password] { width: 240px; }
+  .rptcard input[type=text], .rptcard select { width: 100%; }
+  .rptcard select { font-family: inherit; }
+  .msg { font-size: 12.5px; color: var(--muted); }
   main { padding: 20px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
   section h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; letter-spacing: .4px; }
@@ -171,6 +174,80 @@
   </section>
 
   <section class="wide">
+    <h2>病毒扫描计划 <span id="scanstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>全盘扫描</h3>
+        <label><input type="checkbox" id="scan-full-en"> 启用</label>
+        <label>时间（HH:MM 或 SUN 03:00）</label>
+        <input type="text" id="scan-full-at" placeholder="SUN 03:00">
+        <label>扫描根（逗号/换行分隔；留空回退基础扫描根）</label>
+        <textarea id="scan-full-roots" rows="2" placeholder="/"></textarea>
+      </div>
+      <div class="rptcard">
+        <h3>增量扫描</h3>
+        <label><input type="checkbox" id="scan-inc-en"> 启用</label>
+        <label>间隔（分钟，1..1440）</label>
+        <input type="text" id="scan-inc-min" placeholder="10">
+        <label>扫描根（留空回退全盘/基础扫描根）</label>
+        <textarea id="scan-inc-roots" rows="2"></textarea>
+      </div>
+      <div class="rptcard">
+        <h3>基础扫描根 / 排除目录</h3>
+        <label>扫描根（scan_roots）</label>
+        <textarea id="scan-roots" rows="2" placeholder="/"></textarea>
+        <label>排除目录</label>
+        <textarea id="scan-excludes" rows="4"></textarea>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="scan-save">保存扫描计划</button>
+      <span id="scan-msg" class="msg"></span>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      只写数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>；
+      扫描根必须是绝对路径。修改从下一轮调度（最多 30 秒）开始生效。
+    </p>
+  </section>
+
+  <section class="wide">
+    <h2>告警渠道 <span id="alertstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>通道</h3>
+        <label><input type="checkbox" id="alert-ch-mail"> 邮件（SMTP）</label>
+        <label><input type="checkbox" id="alert-ch-hook"> webhook</label>
+        <label>Webhook URL（留空=不改）</label>
+        <input type="text" id="alert-webhook" placeholder="https://...">
+        <label><input type="checkbox" id="alert-webhook-clear"> 清除已保存的 webhook</label>
+      </div>
+      <div class="rptcard">
+        <h3>SMTP</h3>
+        <label>服务器</label>
+        <input type="text" id="alert-smtp-host" placeholder="smtp.example.com">
+        <label>端口（0 = 默认 587）</label>
+        <input type="text" id="alert-smtp-port" placeholder="587">
+        <label>用户名</label>
+        <input type="text" id="alert-smtp-user">
+        <label>密码（留空=不改）</label>
+        <input type="password" id="alert-smtp-pass" autocomplete="new-password">
+        <label><input type="checkbox" id="alert-smtp-pass-clear"> 清除已保存的密码</label>
+        <label>发件人</label>
+        <input type="text" id="alert-smtp-from" placeholder="secops@example.com">
+        <label>接收人（逗号/换行分隔）</label>
+        <textarea id="alert-smtp-to" rows="3" placeholder="ops@example.com"></textarea>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="alert-save">保存告警渠道</button>
+      <span id="alert-msg" class="msg"></span>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      两个通道都不勾 = 自动（配了哪个用哪个）。密码与 webhook 的路径/查询串只写 0600 文件，界面不回显明文。
+    </p>
+  </section>
+
+  <section class="wide">
     <h2>情报源（IP 黑名单）<span id="intelstate" style="color:var(--muted);font-weight:400"></span></h2>
     <div id="intelfeeds" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="intelrefresh">刷新</button></div>
@@ -183,6 +260,23 @@
 
   <section class="wide">
     <h2>地理解析库（MaxMind GeoLite2）<span id="geostate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptcard" style="margin-bottom:10px">
+      <h3>数据源与开关</h3>
+      <label><input type="checkbox" id="geo-enabled"> 启用 GeoIP</label>
+      <label>数据源</label>
+      <select id="geo-source">
+        <option value="auto">自动（沿用 config.json）</option>
+        <option value="maxmind">MaxMind GeoLite2（在线下载）</option>
+        <option value="local">本地 CSV（禁止在线下载）</option>
+      </select>
+      <div class="row">
+        <button class="primary" id="geo-save">保存 GeoIP 配置</button>
+        <span id="geo-msg" class="msg"></span>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-top:6px">
+        关闭开关或选择本地 CSV 后，界面禁止 MaxMind 在线下载；不会自动改动已有策略里的 geo 规则。
+      </div>
+    </div>
     <div id="geobox" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="georefresh">刷新</button></div>
     <p style="color:var(--muted);margin:10px 0 0">
@@ -221,6 +315,25 @@
     </div>
     <h2 style="margin-top:16px">预览输出</h2>
     <pre id="out">（未预览）</pre>
+  </section>
+
+  <section class="wide">
+    <h2>账号安全 <span id="pwstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptcard" style="max-width:560px">
+      <label>当前密码</label>
+      <input type="password" id="pw-current" autocomplete="current-password">
+      <label>新密码（至少 10 个字符）</label>
+      <input type="password" id="pw-new" autocomplete="new-password">
+      <label>确认新密码</label>
+      <input type="password" id="pw-confirm" autocomplete="new-password">
+      <div class="row">
+        <button class="primary" id="pw-save">修改密码</button>
+        <span id="pw-msg" class="msg"></span>
+      </div>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      只修改当前登录账号；密码只存 PBKDF2 哈希，改密事件写入审计链。
+    </p>
   </section>
 
   <section class="wide">
@@ -492,6 +605,147 @@ RPT_KINDS.forEach(function (k) {
 });
 $('rptrefresh').onclick = () => loadReports().catch(e => $('rptarch').textContent = '加载失败：' + e.message);
 
+// ---------- 配置入口：扫描计划 / 告警渠道 / GeoIP / 账号改密 ----------
+function setMsg(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = 'msg' + (cls ? ' ' + cls : '');
+}
+
+function splitLines(v) {
+  return String(v || '').split(/[\s,;]+/).filter(Boolean);
+}
+
+function fmtTime(s) {
+  if (!s || s.indexOf('0001-01-01') === 0) return '-';
+  return new Date(s).toLocaleString();
+}
+
+async function loadScanSettings() {
+  const r = await api('/api/v1/settings/scan');
+  $('scan-full-en').checked = !!r.full_scan_enabled;
+  $('scan-full-at').value = r.full_scan_at || '';
+  $('scan-full-roots').value = (r.full_scan_roots || []).join('\n');
+  $('scan-inc-en').checked = !!r.incremental_enabled;
+  $('scan-inc-min').value = r.incremental_minutes || '';
+  $('scan-inc-roots').value = (r.incremental_roots || []).join('\n');
+  $('scan-roots').value = (r.scan_roots || []).join('\n');
+  $('scan-excludes').value = (r.exclude_dirs || []).join('\n');
+  $('scanstate').textContent = '　全盘 ' + (r.full_scan_enabled ? (r.full_scan_at || '-') : '关')
+    + ' / 增量 ' + (r.incremental_enabled ? (r.incremental_minutes + ' 分钟') : '关')
+    + ' · 上次增量 ' + fmtTime(r.last_incremental)
+    + (r.last_error ? ' · 上次错误：' + r.last_error : '');
+}
+
+$('scan-save').onclick = async () => {
+  const mins = parseInt($('scan-inc-min').value, 10);
+  if (isNaN(mins)) { setMsg('scan-msg', '增量间隔必须是数字', 'bad'); return; }
+  const body = {
+    scan_roots: splitLines($('scan-roots').value),
+    exclude_dirs: splitLines($('scan-excludes').value),
+    full_scan_enabled: $('scan-full-en').checked,
+    full_scan_at: $('scan-full-at').value.trim(),
+    full_scan_roots: splitLines($('scan-full-roots').value),
+    incremental_enabled: $('scan-inc-en').checked,
+    incremental_minutes: mins,
+    incremental_roots: splitLines($('scan-inc-roots').value)
+  };
+  try {
+    await api('/api/v1/settings/scan', { method: 'POST', json: true, body: JSON.stringify(body) });
+    setMsg('scan-msg', '已保存，下一轮调度生效', 'ok');
+    await loadScanSettings();
+  } catch (e) {
+    setMsg('scan-msg', '保存失败：' + e.message, 'bad');
+  }
+};
+
+async function loadAlertSettings() {
+  const r = await api('/api/v1/settings/alert');
+  const ch = r.channels || [];
+  $('alert-ch-mail').checked = ch.indexOf('mail') >= 0;
+  $('alert-ch-hook').checked = ch.indexOf('webhook') >= 0;
+  $('alert-webhook').value = '';
+  $('alert-webhook').placeholder = r.has_webhook
+    ? ('已配置 ' + r.webhook_hint + '，留空=不改') : 'https://...';
+  $('alert-webhook-clear').checked = false;
+  $('alert-smtp-host').value = r.smtp_host || '';
+  $('alert-smtp-port').value = r.smtp_port || '';
+  $('alert-smtp-user').value = r.smtp_user || '';
+  $('alert-smtp-pass').value = '';
+  $('alert-smtp-pass').placeholder = r.has_password ? '已配置，留空=不改' : '（未配置）';
+  $('alert-smtp-pass-clear').checked = false;
+  $('alert-smtp-from').value = r.from || '';
+  $('alert-smtp-to').value = (r.to || []).join('\n');
+  $('alertstate').textContent = '　生效通道：' + ((r.effective_channels || []).join(', ') || '无')
+    + (r.has_password ? ' · 密码已配置' : '');
+  const w = r.warnings || [];
+  if (w.length) setMsg('alert-msg', '⚠ ' + w.join('；'), 'bad');
+}
+
+$('alert-save').onclick = async () => {
+  const body = { channels: [] };
+  if ($('alert-ch-mail').checked) body.channels.push('mail');
+  if ($('alert-ch-hook').checked) body.channels.push('webhook');
+  if ($('alert-webhook-clear').checked) {
+    body.webhook = '';
+  } else if ($('alert-webhook').value.trim()) {
+    body.webhook = $('alert-webhook').value.trim();
+  }
+  const port = parseInt($('alert-smtp-port').value, 10);
+  body.smtp_host = $('alert-smtp-host').value.trim();
+  body.smtp_port = isNaN(port) ? 0 : port;
+  body.smtp_user = $('alert-smtp-user').value.trim();
+  body.from = $('alert-smtp-from').value.trim();
+  body.to = splitLines($('alert-smtp-to').value);
+  if ($('alert-smtp-pass-clear').checked) {
+    body.smtp_password = '';
+  } else if ($('alert-smtp-pass').value) {
+    body.smtp_password = $('alert-smtp-pass').value;
+  }
+  try {
+    await api('/api/v1/settings/alert', { method: 'POST', json: true, body: JSON.stringify(body) });
+    setMsg('alert-msg', '已保存', 'ok');
+    await loadAlertSettings();
+  } catch (e) {
+    setMsg('alert-msg', '保存失败：' + e.message, 'bad');
+  }
+};
+
+$('geo-save').onclick = async () => {
+  try {
+    await api('/api/v1/geo/settings', { method: 'POST', json: true,
+      body: JSON.stringify({ enabled: $('geo-enabled').checked, source: $('geo-source').value }) });
+    setMsg('geo-msg', '已保存', 'ok');
+    await loadGeo();
+  } catch (e) {
+    setMsg('geo-msg', '保存失败：' + e.message, 'bad');
+  }
+};
+
+$('pw-save').onclick = async () => {
+  const cur = $('pw-current').value;
+  const nw = $('pw-new').value;
+  const cf = $('pw-confirm').value;
+  if (!cur) { setMsg('pw-msg', '请输入当前密码', 'bad'); return; }
+  if (nw.length < 10) { setMsg('pw-msg', '新密码至少 10 个字符', 'bad'); return; }
+  if (nw !== cf) { setMsg('pw-msg', '两次输入的新密码不一致', 'bad'); return; }
+  const btn = $('pw-save');
+  btn.disabled = true;
+  setMsg('pw-msg', '修改中…', '');
+  try {
+    await api('/api/v1/auth/password', { method: 'POST', json: true,
+      body: JSON.stringify({ current_password: cur, new_password: nw }) });
+    $('pw-current').value = '';
+    $('pw-new').value = '';
+    $('pw-confirm').value = '';
+    setMsg('pw-msg', '密码已修改（当前会话保持登录）', 'ok');
+  } catch (e) {
+    setMsg('pw-msg', '修改失败：' + e.message, 'bad');
+  }
+  btn.disabled = false;
+};
+
+
 function intelCard(f) {
   const card = document.createElement('div');
   card.className = 'rptcard';
@@ -542,6 +796,19 @@ function intelCard(f) {
     }
   }
 
+  function toggleBtn() {
+    const b = document.createElement('button');
+    b.textContent = f.enabled ? '停用' : '启用';
+    b.onclick = async () => {
+      try {
+        await api('/api/v1/intel/key', { method: 'POST', json: true,
+          body: JSON.stringify({ name: f.name, enabled: !f.enabled }) });
+        await loadIntel();
+      } catch (e) { alert('操作失败：' + e.message); }
+    };
+    return b;
+  }
+
   if (f.needs_key) {
     const row = document.createElement('div');
     row.className = 'row';
@@ -563,6 +830,7 @@ function intelCard(f) {
     btn.className = 'primary';
     btn.textContent = '③ 保存并验证';
     row.appendChild(btn);
+    row.appendChild(toggleBtn());
     card.appendChild(row);
 
     msg.textContent = f.has_key ? 'key 已保存（界面只显示尾 4 位）' : '这个源必须自备 key，没填就拉不了';
@@ -595,6 +863,7 @@ function intelCard(f) {
     btn.className = f.enabled ? '' : 'primary';
     btn.textContent = f.enabled ? '立即同步' : '启用并同步';
     row.appendChild(btn);
+    row.appendChild(toggleBtn());
     card.appendChild(row);
     msg.textContent = f.register_url ? '' : '这个源不需要 key，直接拉就行';
     card.appendChild(msg);
@@ -669,6 +938,7 @@ function geoCard(g) {
   const btn = document.createElement('button');
   btn.className = 'primary';
   btn.textContent = '③ 保存并下载';
+  btn.disabled = !g.download_allowed;
   row.appendChild(btn);
   card.appendChild(row);
 
@@ -676,6 +946,8 @@ function geoCard(g) {
   msg.style.cssText = 'margin-top:8px;font-size:12.5px;color:var(--muted)';
   msg.textContent = g.has_key ? '凭据已保存（只显示尾 4 位）· 点一次下载就够，别反复点（对方有每日次数限制）'
                               : '还没有 key：先注册，把 License Key 粘回来';
+  if (!g.enabled) msg.textContent = 'GeoIP 已在管理台关闭：先在上方打开开关';
+  else if (g.source === 'local') msg.textContent = '当前数据源是本地 CSV：不允许在线下载，直接使用本机库文件';
   card.appendChild(msg);
 
   btn.onclick = async () => {
@@ -711,10 +983,14 @@ function geoCard(g) {
 
 async function loadGeo() {
   const g = await api('/api/v1/geo/status');
+  $('geo-enabled').checked = !!g.enabled;
+  $('geo-source').value = g.source || 'auto';
   const box = $('geobox');
   box.innerHTML = '';
   $('geostate').textContent = '　' + (g.present ? '库已就绪' : '未安装')
-    + (g.has_key ? ' · 凭据已配置' : ' · 未配置凭据');
+    + (g.has_key ? ' · 凭据已配置' : ' · 未配置凭据')
+    + (g.enabled ? '' : ' · 已关闭')
+    + ' · 数据源 ' + (g.source || 'auto');
   box.appendChild(geoCard(g));
 }
 
@@ -792,6 +1068,8 @@ async function loadAll() {
   try {
     await loadStatus();
     await loadSuggestions().catch(() => { $('suggestions').textContent = '建议加载失败（daemon 未启动？）'; });
+    await loadScanSettings().catch(() => { setMsg('scan-msg', '扫描计划加载失败（daemon 未启动？）', 'bad'); });
+    await loadAlertSettings().catch(() => { setMsg('alert-msg', '告警渠道加载失败（daemon 未启动？）', 'bad'); });
     await loadReports().catch(() => { $('rptarch').textContent = '报告计划加载失败（daemon 未启动？）'; });
     await loadIntel().catch(() => { $('intelfeeds').textContent = '情报源加载失败（daemon 未启动？）'; });
     await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });

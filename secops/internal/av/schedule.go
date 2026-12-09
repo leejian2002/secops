@@ -248,10 +248,10 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 }
 
 // Watch 是 daemon 的扫描调度循环。
+//
+// 刻意不在这里因"当前未启用"而退出：扫描计划可以在 Web 上随时打开，
+// 调度器一旦退出就不会再回来。是否该跑由每轮的 PlanDue 决定。
 func Watch(cfg *config.Config, p config.Paths, lg *audit.Log, every time.Duration, stop <-chan struct{}) {
-	if !cfg.AV.Enabled || (!cfg.AV.FullScanEnabled && !cfg.AV.IncrementalEnabled) {
-		return
-	}
 	if every <= 0 {
 		every = 30 * time.Second
 	}

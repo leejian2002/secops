@@ -126,6 +126,12 @@ type Config struct {
 	} `json:"intel"`
 
 	Geo struct {
+		// Enabled 是管理台的 GeoIP 总开关；nil 表示沿用出厂默认（开启）。
+		// 用指针是为了兼容老配置文件里没有这个字段：json.Unmarshal 到 Default()
+		// 的副本时，缺失字段会保留默认值，不会被零值 false 误关掉。
+		Enabled *bool `json:"enabled,omitempty"`
+		// Source 是数据源：auto（自动）|maxmind（在线下载 GeoLite2）|local（本地 CSV）。
+		Source      string   `json:"source,omitempty"`
 		DataFile    string   `json:"data_file"`
 		Mode        string   `json:"mode"` // deny-only|allow-only
 		Countries   []string `json:"countries"`
@@ -203,6 +209,9 @@ func Default() *Config {
 	c.AV.AlertChannels = nil
 	c.Intel.IntervalMinutes = 15
 	c.Intel.MinPrefixBits = 8
+	geoOn := true
+	c.Geo.Enabled = &geoOn
+	c.Geo.Source = "auto"
 	c.Geo.Mode = "deny-only"
 	c.Geo.Granularity = "country"
 	c.F2B.Enabled = true
@@ -284,6 +293,18 @@ func (c *Config) Validate() error {
 	if c.Intel.MinPrefixBits < 1 || c.Intel.MinPrefixBits > 32 {
 		return fmt.Errorf("intel.min_prefix_bits 必须在 1..32: %d", c.Intel.MinPrefixBits)
 	}
+	if c.Geo.Enabled == nil {
+		on := true
+		c.Geo.Enabled = &on
+	}
+	if c.Geo.Source == "" {
+		c.Geo.Source = "auto"
+	}
+	switch c.Geo.Source {
+	case "auto", "maxmind", "local":
+	default:
+		return fmt.Errorf("geo.source 必须是 auto|maxmind|local: %q", c.Geo.Source)
+	}
 	if c.Geo.Mode == "" {
 		c.Geo.Mode = "deny-only"
 	}
@@ -340,6 +361,9 @@ func (c *Config) Validate() error {
 	}
 	return nil
 }
+
+// GeoEnabled 返回 GeoIP 总开关（缺省为开）。
+func (c *Config) GeoEnabled() bool { return c.Geo.Enabled == nil || *c.Geo.Enabled }
 
 // DefaultRoot 是出厂数据根。Rebase 会把"仍挂在出厂根下"的绝对路径一并迁移，
 // 这样同一份 config.json 既能用于生产，也能被 --root 指到临时目录做演练。

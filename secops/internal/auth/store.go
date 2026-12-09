@@ -15,6 +15,9 @@ import (
 // ErrAlreadyInitialized 表示已经存在账号，首次初始化只能做一次。
 var ErrAlreadyInitialized = errors.New("管理台账号已初始化")
 
+// ErrInvalidOldPassword 表示改密时当前密码不正确。
+var ErrInvalidOldPassword = errors.New("当前密码不正确")
+
 // Username 规则：3..32 位，首字符必须是字母或数字，避免空白/控制字符进入 URL 与日志。
 var usernameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$`)
 
@@ -108,6 +111,35 @@ func (s *Store) CreateFirst(username, password string) (*User, error) {
 		return nil, err
 	}
 	return &u, nil
+}
+
+// ChangePassword 校验当前密码后更新为新密码。只允许已存在的账号调用。
+func (s *Store) ChangePassword(username, oldPassword, newPassword string) error {
+	if err := ValidatePassword(newPassword); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.load()
+	if err != nil {
+		return err
+	}
+	for i := range d.Users {
+		if d.Users[i].Username != username {
+			continue
+		}
+		if !VerifyPassword(d.Users[i].PasswordHash, oldPassword) {
+			return ErrInvalidOldPassword
+		}
+		hash, err := HashPassword(newPassword)
+		if err != nil {
+			return err
+		}
+		d.Users[i].PasswordHash = hash
+		d.Users[i].UpdatedAt = time.Now().UTC()
+		return s.save(d)
+	}
+	return fmt.Errorf("账号 %q 不存在", username)
 }
 
 // Verify 校验用户名与密码。未知用户也会走一次哈希（固定假 hash），

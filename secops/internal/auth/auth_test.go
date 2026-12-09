@@ -66,6 +66,36 @@ func TestHashVerifyRoundTrip(t *testing.T) {
 	}
 }
 
+func TestChangePassword(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.json")
+	st, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateFirst("admin", "old-password-123"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ChangePassword("admin", "wrong-password", "new-password-456"); err != ErrInvalidOldPassword {
+		t.Fatalf("旧密码错误应返回 ErrInvalidOldPassword，实际 %v", err)
+	}
+	if err := st.ChangePassword("admin", "old-password-123", "short"); err == nil {
+		t.Fatal("新密码过短应被拒绝")
+	}
+	if err := st.ChangePassword("admin", "old-password-123", "new-password-456"); err != nil {
+		t.Fatalf("改密应成功: %v", err)
+	}
+	if _, ok := st.Verify("admin", "old-password-123"); ok {
+		t.Fatal("旧密码不应再能登录")
+	}
+	if _, ok := st.Verify("admin", "new-password-456"); !ok {
+		t.Fatal("新密码应能登录")
+	}
+	if err := st.ChangePassword("ghost", "x", "new-password-456"); err == nil {
+		t.Fatal("不存在的账号应报错")
+	}
+}
+
 func TestValidateCredentials(t *testing.T) {
 	good := []string{"admin", "ops.1", "a_b-c", "user123"}
 	for _, u := range good {

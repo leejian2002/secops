@@ -96,6 +96,8 @@
     ]
   },
   "geo": {
+    "enabled": true,
+    "source": "auto",
     "data_file": "/var/lib/secops/geoip/dbip-city-lite.csv",
     "mode": "deny-only",
     "countries": [],

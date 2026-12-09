@@ -101,6 +101,20 @@ func (m *SessionManager) Delete(id string) {
 	delete(m.m, id)
 }
 
+// DeleteUser 删除某个账号的会话（改密后踢掉其它登录），可保留当前会话。
+func (m *SessionManager) DeleteUser(user, exceptID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for id, s := range m.m {
+		if s.User == user && id != exceptID {
+			delete(m.m, id)
+			n++
+		}
+	}
+	return n
+}
+
 // Len 返回当前会话数（测试/状态用）。
 func (m *SessionManager) Len() int {
 	m.mu.Lock()

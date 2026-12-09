@@ -34,6 +34,8 @@ type Server struct {
 	Log   *audit.Log
 	// intelMu 串行化情报源的"改 key / 拉一次"，避免并发请求白烧对方配额
 	intelMu sync.Mutex
+	// settingsMu 串行化运行期设置的读-改-写，避免两个浏览器同时保存时后写覆盖前写
+	settingsMu sync.Mutex
 }
 
 // New 构造服务（同时打开审计日志）。
@@ -142,8 +144,11 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/intel/entries", s.auth(s.handleIntelEntries))
 	mux.HandleFunc("/api/v1/intel/export", s.auth(s.handleIntelExport))
 	mux.HandleFunc("/api/v1/geo/status", s.auth(s.handleGeoStatus))
+	mux.HandleFunc("/api/v1/geo/settings", s.auth(s.handleGeoSettings))
 	mux.HandleFunc("/api/v1/geo/key", s.auth(s.handleGeoKey))
 	mux.HandleFunc("/api/v1/geo/download", s.auth(s.handleGeoDownload))
+	mux.HandleFunc("/api/v1/settings/scan", s.auth(s.handleScanSettings))
+	mux.HandleFunc("/api/v1/settings/alert", s.auth(s.handleAlertSettings))
 	mux.HandleFunc("/api/v1/reports", s.auth(s.handleReports))
 	mux.HandleFunc("/api/v1/reports/plan", s.auth(s.handleReportPlan))
 	mux.HandleFunc("/api/v1/reports/run", s.auth(s.handleReportRun))
@@ -159,6 +164,7 @@ var authAuditActions = map[string]bool{
 	"web.login":         true,
 	"web.logout":        true,
 	"web.login_limited": true,
+	"web.password":      true,
 }
 
 type authAuditReq struct {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -188,6 +189,7 @@ func (h *webServer) routes() http.Handler {
 	mux.HandleFunc("/api/v1/auth/login", h.handleLogin)
 	mux.HandleFunc("/api/v1/auth/setup", h.handleSetup)
 	mux.HandleFunc("/api/v1/auth/logout", h.handleLogout)
+	mux.HandleFunc("/api/v1/auth/password", h.handlePassword)
 	mux.HandleFunc("/api/v1/auth/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未知的认证接口"})
 	})
@@ -425,6 +427,50 @@ func (h *webServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 		h.audit.send("web.logout", s.User, "ok", clientIP(r), nil)
 	}
 	h.clearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type passwordReq struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+// handlePassword 修改当前登录用户的密码。
+// 只接受会话认证（Bearer 无“当前用户”概念），并且和其它写接口一样必须带 CSRF 令牌。
+func (h *webServer) handlePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 POST"})
+		return
+	}
+	sess, ok := h.currentSession(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录或会话已过期"})
+		return
+	}
+	got := r.Header.Get(csrfHeaderName)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(sess.CSRF)) != 1 {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "CSRF 校验失败，请刷新页面后重试"})
+		return
+	}
+	var req passwordReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ip := clientIP(r)
+	if err := h.users.ChangePassword(sess.User, req.CurrentPassword, req.NewPassword); err != nil {
+		reason := "change-failed"
+		if errors.Is(err, auth.ErrInvalidOldPassword) {
+			reason = "bad-old-password"
+		}
+		h.audit.send("web.password", sess.User, "error", ip, map[string]any{"reason": reason})
+		// 当前密码错误、新密码长度不合规都算输入问题；不把内部文件路径暴露给前端。
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	h.audit.send("web.password", sess.User, "ok", ip, nil)
+	// 改密后踢掉同账号的其它会话，当前会话保留，避免改完立刻被登出。
+	h.sessions.DeleteUser(sess.User, sess.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

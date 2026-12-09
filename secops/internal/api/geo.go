@@ -22,35 +22,42 @@ import (
 )
 
 type geoStatus struct {
-	RegisterURL string   `json:"register_url"`
-	LicenseURL  string   `json:"license_url"`
-	Attribution string   `json:"attribution"`
-	HasKey      bool     `json:"has_key"`
-	KeyHint     string   `json:"key_hint"`
-	AccountID   string   `json:"account_id"`
-	Edition     string   `json:"edition"`
-	DataFile    string   `json:"data_file"`
-	InstallPath string   `json:"install_path"`
-	Present     bool     `json:"present"`
-	SizeBytes   int64    `json:"size_bytes"`
-	ModifiedAt  string   `json:"modified_at"`
-	Countries   []string `json:"countries"`
-	Granularity string   `json:"granularity"`
-	Mode        string   `json:"mode"`
-	BuiltKeys   []string `json:"built_keys"`
+	RegisterURL string `json:"register_url"`
+	LicenseURL  string `json:"license_url"`
+	Attribution string `json:"attribution"`
+	Enabled     bool   `json:"enabled"`
+	Source      string `json:"source"`
+	// DownloadAllowed 表示当前开关/数据源组合下是否允许走 MaxMind 在线下载。
+	DownloadAllowed bool     `json:"download_allowed"`
+	HasKey          bool     `json:"has_key"`
+	KeyHint         string   `json:"key_hint"`
+	AccountID       string   `json:"account_id"`
+	Edition         string   `json:"edition"`
+	DataFile        string   `json:"data_file"`
+	InstallPath     string   `json:"install_path"`
+	Present         bool     `json:"present"`
+	SizeBytes       int64    `json:"size_bytes"`
+	ModifiedAt      string   `json:"modified_at"`
+	Countries       []string `json:"countries"`
+	Granularity     string   `json:"granularity"`
+	Mode            string   `json:"mode"`
+	BuiltKeys       []string `json:"built_keys"`
 }
 
 func (s *Server) geoStatusView() geoStatus {
 	v := geoStatus{
-		RegisterURL: geo.RegisterURL,
-		LicenseURL:  geo.LicenseURL,
-		Attribution: geo.Attribution,
-		Edition:     "GeoLite2-Country-CSV",
-		DataFile:    s.geoFile(),
-		InstallPath: config.GeoDataFile(s.Paths.StateDir),
-		Countries:   s.Cfg.Geo.Countries,
-		Granularity: s.Cfg.Geo.Granularity,
-		Mode:        s.Cfg.Geo.Mode,
+		RegisterURL:     geo.RegisterURL,
+		LicenseURL:      geo.LicenseURL,
+		Attribution:     geo.Attribution,
+		Enabled:         s.Cfg.GeoEnabled(),
+		Source:          s.Cfg.Geo.Source,
+		DownloadAllowed: s.Cfg.GeoEnabled() && s.Cfg.Geo.Source != "local",
+		Edition:         "GeoLite2-Country-CSV",
+		DataFile:        s.geoFile(),
+		InstallPath:     config.GeoDataFile(s.Paths.StateDir),
+		Countries:       s.Cfg.Geo.Countries,
+		Granularity:     s.Cfg.Geo.Granularity,
+		Mode:            s.Cfg.Geo.Mode,
 	}
 	if m, err := config.LoadMaxMind(s.Paths.StateDir); err == nil {
 		v.HasKey = m.LicenseKey != ""
@@ -73,8 +80,14 @@ func (s *Server) geoStatusView() geoStatus {
 	return v
 }
 
-// geoFile 是"当前策略里配的地理库路径"，只用于展示与比对。
+// geoFile 是"当前配置下实际使用的数据文件"，只用于展示与比对。
+//
+// source=maxmind 时只看本程序托管的那份；local/auto 优先用 config.json 里指向的库
+// （DB-IP City Lite 等），没配才回退到托管路径。
 func (s *Server) geoFile() string {
+	if s.Cfg.Geo.Source == "maxmind" {
+		return config.GeoDataFile(s.Paths.StateDir)
+	}
 	if s.Cfg.Geo.DataFile != "" {
 		return s.Cfg.Geo.DataFile
 	}
@@ -145,6 +158,14 @@ type geoDownloadResp struct {
 func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	if !s.Cfg.GeoEnabled() {
+		writeErr(w, http.StatusBadRequest, "GeoIP 已在管理台关闭：先打开开关再下载")
+		return
+	}
+	if s.Cfg.Geo.Source == "local" {
+		writeErr(w, http.StatusBadRequest, "当前数据源是本地 CSV（geo.source=local），不允许在线下载；需要在线下载请把数据源改为 auto 或 maxmind")
 		return
 	}
 	m, err := config.LoadMaxMind(s.Paths.StateDir)
