@@ -170,7 +170,7 @@ secops/
 | `av.full_scan_roots` | 全盘扫描根（留空回退 `av.scan_roots`） | `["/"]`，`/proc` `/sys` 等在 `exclude_dirs` 中排除 |
 | `av.incremental_enabled` / `av.incremental_minutes` | 增量扫描开关与间隔（只扫 mtime 游标之后的文件） | 开启，10 分钟 |
 | `av.incremental_roots` | 增量扫描目录（建议只写常写目录；留空回退全盘根） | `/home /root /tmp /var/www /opt /srv /usr/local` |
-| `av.alert_channels` | 命中后的即时告警通道 `mail`/`webhook`；留空自动选已配置的通道 | `["webhook","mail"]`，传输未配时自动跳过 |
+| `av.alert_channels` | 命中后的即时告警通道 `mail`/`webhook`；留空自动选已配置的通道 | 留空（配了 `notify.webhook` 就发 webhook，配了 SMTP+to 就发邮件） |
 | `intel.min_prefix_bits` | 拒绝比该长度更短的网段（防 `/0` 全网封禁） | 8 |
 | `intel.feeds[].license` | 该源的许可备注，写进审计与导出 | 样例里两条默认 **disabled**，需自备 Auth-Key 并接受 ToS |
 | `geo.mode` | `deny-only`（封这些国家）/ `allow-only`（只允许这些国家） | `deny-only` |

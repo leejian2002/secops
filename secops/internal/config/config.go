@@ -187,7 +187,8 @@ func Default() *Config {
 	c.AV.IncrementalMinutes = 10
 	// 增量只扫常写目录：全盘每 10 分钟跑一次会拖垮磁盘；首次全盘由 full_scan 覆盖。
 	c.AV.IncrementalRoots = []string{"/home", "/root", "/tmp", "/var/www", "/opt", "/srv", "/usr/local"}
-	c.AV.AlertChannels = []string{"webhook", "mail"}
+	// 留空 = 自动选择已经配置好传输的通道，避免默认配置下每次都报"邮件/ webhook 没配"。
+	c.AV.AlertChannels = nil
 	c.Intel.IntervalMinutes = 15
 	c.Intel.MinPrefixBits = 8
 	c.Geo.Mode = "deny-only"

@@ -58,10 +58,6 @@
       "/opt",
       "/srv",
       "/usr/local"
-    ],
-    "alert_channels": [
-      "webhook",
-      "mail"
     ]
   },
   "intel": {
