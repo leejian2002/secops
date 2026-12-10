@@ -114,15 +114,21 @@ func Boot(cfg *config.Config, paths config.Paths, lg *audit.Log) Report {
 		return rep
 	}
 
+	// 必须在处理完超期 pending 之后再读落盘规则：回滚会重写/清空 active.nft，
+	// 提前读取会把刚被回滚掉的“未确认新规则”当成恢复源。
+	// 同时继承上一份元数据里规则文本看不出来的指纹（docker_ifaces/allow_only/计数），
+	// 否则每次 Boot/Watch 落盘都会清空它们，重启后 docker 漂移检测静默失效。
+	text, prevMeta, recoverable := fw.LoadActive(paths.StateDir)
+
 	if fw.TableExists(table) {
-		if _, err := fw.SaveActive(paths.StateDir, table, "sync", "", nil, false, nil); err != nil {
+		sid, ifaces, allowOnly, counts := carryMeta(prevMeta)
+		if _, err := fw.SaveActive(paths.StateDir, table, "sync", sid, ifaces, allowOnly, counts); err != nil {
 			rep.Notes = append(rep.Notes, "刷新 active.nft 失败: "+err.Error())
 		} else {
 			rep.Synced = true
 		}
 	} else {
-		text, _, ok := fw.LoadActive(paths.StateDir)
-		if !ok {
+		if !recoverable {
 			rep.Notes = append(rep.Notes, "无落盘规则可恢复（可能从未 apply 过）")
 			return rep
 		}
@@ -135,7 +141,8 @@ func Boot(cfg *config.Config, paths config.Paths, lg *audit.Log) Report {
 		rep.Restored = true
 		alog(lg, "reconcile.restore", table, "ok", "reboot/external flush 后恢复规则")
 		// 恢复后补一次 dump，保证 active.nft 与内核完全一致
-		_, _ = fw.SaveActive(paths.StateDir, table, "boot", "", nil, false, nil)
+		sid, ifaces, allowOnly, counts := carryMeta(prevMeta)
+		_, _ = fw.SaveActive(paths.StateDir, table, "boot", sid, ifaces, allowOnly, counts)
 	}
 
 	st := Check(cfg, paths)
@@ -167,7 +174,7 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, interval time.
 			if p, ok, _ := rollback.ReadPending(paths.PendingPath); ok && time.Now().Before(p.Deadline) {
 				continue // 变更进行中，交给 apply 流程
 			}
-			text, _, ok := fw.LoadActive(paths.StateDir)
+			text, meta, ok := fw.LoadActive(paths.StateDir)
 			if !ok {
 				alog(lg, "reconcile.watch", cfg.Firewall.Table, "error", "表缺失且无落盘规则，无法恢复")
 				continue
@@ -177,7 +184,8 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, interval time.
 				continue
 			}
 			alog(lg, "reconcile.watch", cfg.Firewall.Table, "ok", "检测到表缺失，已按 active.nft 恢复")
-			_, _ = fw.SaveActive(paths.StateDir, cfg.Firewall.Table, "boot", "", nil, false, nil)
+			sid, ifaces, allowOnly, counts := carryMeta(meta)
+			_, _ = fw.SaveActive(paths.StateDir, cfg.Firewall.Table, "boot", sid, ifaces, allowOnly, counts)
 		}
 
 		// 漂移检查：只在变化时写一次审计，避免刷日志
@@ -193,6 +201,17 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, interval time.
 			}
 		}
 	}
+}
+
+// carryMeta 返回重写 active.json 时需要继承的元数据字段。
+//
+// 规则文本（active.nft）里看不到"这些网桥属于 docker 治理"或"当初是 allow_only"，
+// 只能从上一份 active.json 继承；否则重启/巡检恢复后 docker 漂移检测会静默失效。
+func carryMeta(m *fw.ActiveMeta) (snapshotID string, ifaces []string, allowOnly bool, counts map[string]int) {
+	if m == nil {
+		return "", nil, false, nil
+	}
+	return m.SnapshotID, m.DockerIfaces, m.AllowOnly, m.Counts
 }
 
 func sorted(in []string) []string {

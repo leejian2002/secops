@@ -9,9 +9,28 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"secops/internal/config"
 )
+
+// TestBoundedEngineOutput 保证扫描器输出不会把一条审计记录撑到几十 MB。
+func TestBoundedEngineOutput(t *testing.T) {
+	if got := boundedEngineOutput("  ok  "); got != "ok" {
+		t.Fatalf("短输出应原样返回（去空白），得到 %q", got)
+	}
+	long := strings.Repeat("错误", 5000)
+	got := boundedEngineOutput(long)
+	if !strings.Contains(got, "已截断") {
+		t.Fatalf("超长输出应标注截断: %q", got[:80])
+	}
+	if len(got) > maxEngineOutput+200 {
+		t.Fatalf("截断后仍过长: %d", len(got))
+	}
+	if !utf8.ValidString(got) {
+		t.Fatal("截断破坏了 UTF-8")
+	}
+}
 
 func TestCollectFilesFilters(t *testing.T) {
 	root := t.TempDir()

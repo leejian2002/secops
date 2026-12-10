@@ -67,3 +67,66 @@ func TestAppendAfterReopen(t *testing.T) {
 		t.Fatalf("期望 2 条，得到 %d", n)
 	}
 }
+
+// TestOpenRecoversLargeLastEntry 覆盖"最后一条审计记录大于默认尾部窗口"的场景。
+// 曾经 av.scan 把整段 clamscan 输出写进 detail，单条达到 21 MB，导致重启后
+// Open 只读到半截 JSON 而失败，secopsd 无法启动、Boot 自愈无法恢复规则。
+func TestOpenRecoversLargeLastEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+
+	lg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("x", (1<<20)+300)
+	if _, err := lg.Append(Entry{Actor: "scheduler", Action: "av.scan", Result: "error",
+		Detail: map[string]any{"errors": []string{big}}}); err != nil {
+		t.Fatal(err)
+	}
+	lg2, err := Open(path)
+	if err != nil {
+		t.Fatalf("超大记录后重新打开失败: %v", err)
+	}
+	if _, err := lg2.Append(Entry{Actor: "b", Action: "y", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := Verify(path)
+	if err != nil {
+		t.Fatalf("链校验失败: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("期望 2 条，得到 %d", n)
+	}
+}
+
+// TestConcurrentAppendAcrossHandles 模拟 CLI 与 secopsd 两个进程同时写审计：
+// 两个句柄各自打开后交替追加，跨进程锁必须让 seq/hash 链保持连续。
+func TestConcurrentAppendAcrossHandles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+
+	a, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := a.Append(Entry{Actor: "cli", Action: "fw.apply", Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Append(Entry{Actor: "secopsd", Action: "reconcile.drift", Result: "warn"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := Verify(path)
+	if err != nil {
+		t.Fatalf("并发写入破坏哈希链: %v", err)
+	}
+	if n != 10 {
+		t.Fatalf("期望 10 条，得到 %d", n)
+	}
+}

@@ -97,6 +97,28 @@ func TestCheckPendingOverdue(t *testing.T) {
 	}
 }
 
+// TestCarryMetaPreservesFingerprint 防止 Boot/Watch 重写 active.json 时丢掉
+// 规则文本里看不出来的指纹：docker_ifaces（漂移检测依赖）、allow_only、计数。
+func TestCarryMetaPreservesFingerprint(t *testing.T) {
+	m := &fw.ActiveMeta{
+		SnapshotID:   "snap-1",
+		DockerIfaces: []string{"docker0"},
+		AllowOnly:    true,
+		Counts:       map[string]int{"allow4": 1},
+	}
+	sid, ifaces, allowOnly, counts := carryMeta(m)
+	if sid != "snap-1" || len(ifaces) != 1 || ifaces[0] != "docker0" || !allowOnly {
+		t.Fatalf("元数据未继承: sid=%q ifaces=%v allowOnly=%v", sid, ifaces, allowOnly)
+	}
+	if counts["allow4"] != 1 {
+		t.Fatalf("counts 未继承: %v", counts)
+	}
+	sid, ifaces, allowOnly, counts = carryMeta(nil)
+	if sid != "" || ifaces != nil || allowOnly || counts != nil {
+		t.Fatalf("nil 元数据应返回零值，得到 sid=%q ifaces=%v allowOnly=%v counts=%v", sid, ifaces, allowOnly, counts)
+	}
+}
+
 func TestDiffIfaces(t *testing.T) {
 	got := diffIfaces([]string{"docker0", "br-old"}, []string{"docker0", "br-new"})
 	want := []string{"-br-old", "+br-new"}

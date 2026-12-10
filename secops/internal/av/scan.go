@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"secops/internal/audit"
 )
@@ -121,9 +122,28 @@ func runEngine(e Engine, args []string) ([]Hit, error) {
 				return hits, nil
 			}
 		}
-		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, strings.TrimSpace(text))
+		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, boundedEngineOutput(text))
 	}
 	return hits, nil
+}
+
+// maxEngineOutput 限制写进错误文本/审计的扫描器输出。
+//
+// clamscan 对特殊文件（如 /boot/System.map-*）会输出海量 stderr；整段塞进
+// error 会让 av.scan 的一条审计记录达到 20+ MB，超过审计尾部读取窗口，
+// 重启时守护进程无法恢复 seq/lastHash，进而无法执行 Boot 自愈。
+const maxEngineOutput = 4096
+
+func boundedEngineOutput(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxEngineOutput {
+		return s
+	}
+	cut := maxEngineOutput
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("\n...(扫描器输出共 %d 字节，已截断)", len(s))
 }
 
 // scanWithList 把文件清单写到临时文件，交给 clamdscan --file-list。
