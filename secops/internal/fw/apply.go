@@ -1,6 +1,8 @@
 package fw
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -77,7 +79,7 @@ func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
 		return res, fmt.Errorf("应用前语法校验未通过（内核未被改动）: %w", err)
 	}
 
-	id := now.Format("20060102T150405Z")
+	id := snapshotID(now)
 	res.SnapshotID = id
 	snapPath := filepath.Join(opts.SnapDir, id)
 
@@ -131,6 +133,19 @@ func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
 	}
 	res.Applied = true
 	return res, nil
+}
+
+// snapshotID 生成快照目录名。
+//
+// 只精确到秒会在“确认后立刻保存并应用下一版”时重名：第二次 apply 会覆盖
+// 第一次的 before.nft / policy.before.json，导致回滚依据被改写、审计里也分不清两次变更。
+// 追加随机后缀保证同一秒内的连续 apply 各有独立快照。
+func snapshotID(now time.Time) string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return now.UTC().Format("20060102T150405.000000000Z")
+	}
+	return now.UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(b[:])
 }
 
 // SnapshotTable 读取快照记录的表名。

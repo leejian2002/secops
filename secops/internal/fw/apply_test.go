@@ -3,8 +3,24 @@ package fw
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestSnapshotIDUniqueWithinSameSecond(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 13, 53, 0, time.UTC)
+	a, b := snapshotID(now), snapshotID(now)
+	if a == b {
+		t.Fatalf("同一秒内两次快照 ID 不能相同: %q", a)
+	}
+	if !strings.HasPrefix(a, "20261210T041353Z-") {
+		t.Fatalf("快照 ID 应保留时间前缀: %q", a)
+	}
+	if strings.ContainsAny(a, `/\`) {
+		t.Fatalf("快照 ID 不能包含路径分隔符: %q", a)
+	}
+}
 
 func TestSnapshotTable(t *testing.T) {
 	dir := t.TempDir()
