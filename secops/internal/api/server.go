@@ -114,12 +114,17 @@ func rollbackWatch(p config.Paths, cfg *config.Config, lg *audit.Log) error {
 		// 复用 policy 包的回滚，保证审计一致
 		return policy.Rollback(p, snapshotID, table, "auto-guard", "确认窗口超时，自动回滚", lg)
 	}
+	// 审计必须记真实表名：Web 测试/多环境会用独立表，写死默认表会误导排障。
+	target := cfg.Firewall.Table
+	if pend, ok, _ := rollback.ReadPending(p.PendingPath); ok && pend.Table != "" {
+		target = pend.Table
+	}
 	did, reason, err := rollback.WatchOnce(p.PendingPath, rb)
 	if err != nil {
 		return err
 	}
 	if did {
-		lg.Append(audit.Entry{Actor: "auto-guard", Action: "fw.rollback", Target: "inet/secops",
+		lg.Append(audit.Entry{Actor: "auto-guard", Action: "fw.rollback", Target: target,
 			Result: "ok", Detail: map[string]any{"why": "confirm-timeout", "reason": reason}})
 	}
 	return nil
