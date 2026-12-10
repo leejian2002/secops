@@ -100,6 +100,18 @@ func TestDatabaseReady(t *testing.T) {
 	}
 }
 
+func TestSystemctlUnit(t *testing.T) {
+	if got := systemctlUnit(InstallStep{Service: true, Cmd: []string{"systemctl", "enable", "--now", "clamav-daemon"}}); got != "clamav-daemon" {
+		t.Fatalf("systemctl 服务步骤应解析出单元名，实际 %q", got)
+	}
+	if got := systemctlUnit(InstallStep{Service: true, Cmd: []string{"rc-service", "clamd", "start"}}); got != "" {
+		t.Fatalf("非 systemctl 步骤不应解析单元名，实际 %q", got)
+	}
+	if got := systemctlUnit(InstallStep{Cmd: []string{"systemctl", "start", "x"}}); got != "" {
+		t.Fatalf("非服务步骤不应解析单元名，实际 %q", got)
+	}
+}
+
 func TestInstallRequiresRoot(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("当前是 root，无法验证非 root 拒绝路径")

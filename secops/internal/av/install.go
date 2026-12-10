@@ -226,6 +226,19 @@ func Install(plan InstallPlan, opt InstallOptions) InstallResult {
 				res.DatabaseReady = databaseReady()
 				return res
 			}
+		} else if unit := systemctlUnit(step); unit != "" && !serviceActive(unit) {
+			// systemctl enable --now 在单元被启动条件跳过时仍会返回 0；
+			// 不复查就会把“装了但没跑”报成 ok（如 clamav-daemon 缺 main.cvd）。
+			r.Error = "systemd 单元未处于 active（可能被启动条件跳过）：" + unit
+			if step.IgnoreFailure {
+				r.Status = "ignored"
+			} else {
+				r.Status = "error"
+				res.Steps = append(res.Steps, r)
+				res.Error = fmt.Sprintf("%s 失败: %s", step.Name, r.Error)
+				res.DatabaseReady = databaseReady()
+				return res
+			}
 		} else {
 			r.Status = "ok"
 		}
@@ -251,6 +264,19 @@ func engineVersion(e Engine) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// systemctlUnit 返回 systemctl 服务步骤的单元名；非 systemctl 步骤返回空。
+func systemctlUnit(step InstallStep) string {
+	if !step.Service || len(step.Cmd) == 0 || step.Cmd[0] != "systemctl" {
+		return ""
+	}
+	return step.Cmd[len(step.Cmd)-1]
+}
+
+// serviceActive 复查 systemd 单元是否真的 active。
+func serviceActive(unit string) bool {
+	return exec.Command("systemctl", "is-active", "--quiet", unit).Run() == nil
 }
 
 // DatabaseDir 返回 ClamAV 病毒库目录（测试可用 SECOPS_CLAMAV_DB 覆盖）。
