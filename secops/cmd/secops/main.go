@@ -970,11 +970,11 @@ func avList(args []string) int {
 func avRestore(args []string) int {
 	fs, cp, root := newFS("av restore")
 	force := fs.Bool("force", false, "目标已存在时强制覆盖")
-	if err := fs.Parse(args); err != nil {
+	id, rest, perr := takeFlagAndPositional(fs, args)
+	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
-	rest := fs.Args()
-	if len(rest) != 1 {
+	if perr != nil {
 		fmt.Fprintln(os.Stderr, "用法: secops av restore <id> [--force]")
 		return 2
 	}
@@ -982,7 +982,7 @@ func avRestore(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	f, err := av.Quarantine{Dir: b.p.QuarDir}.Restore(rest[0], *force)
+	f, err := av.Quarantine{Dir: b.p.QuarDir}.Restore(id, *force)
 	if err != nil {
 		return die(err)
 	}
@@ -995,11 +995,11 @@ func avRestore(args []string) int {
 func avPurge(args []string) int {
 	fs, cp, root := newFS("av purge")
 	yes := fs.Bool("yes", false, "确认永久删除")
-	if err := fs.Parse(args); err != nil {
+	id, rest, perr := takeFlagAndPositional(fs, args)
+	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
-	rest := fs.Args()
-	if len(rest) != 1 || !*yes {
+	if perr != nil || !*yes {
 		fmt.Fprintln(os.Stderr, "用法: secops av purge <id> --yes（不可恢复，请确认）")
 		return 2
 	}
@@ -1007,12 +1007,51 @@ func avPurge(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	if err := (av.Quarantine{Dir: b.p.QuarDir}).Purge(rest[0]); err != nil {
+	if err := (av.Quarantine{Dir: b.p.QuarDir}).Purge(id); err != nil {
 		return die(err)
 	}
-	b.lg.Append(audit.Entry{Actor: "cli", Action: "av.purge", Target: rest[0], Result: "ok"})
-	fmt.Println("已永久删除隔离记录", rest[0])
+	b.lg.Append(audit.Entry{Actor: "cli", Action: "av.purge", Target: id, Result: "ok"})
+	fmt.Println("已永久删除隔离记录", id)
 	return 0
+}
+
+// takeFlagAndPositional 把唯一的位置参数（隔离记录 id）从 args 里摘出来，
+// 其余 flag 原样返回给 flag 包解析。
+//
+// Go 的 flag 包遇到第一个非 flag 就停止，`secops av restore <id> --force`
+// 这种按 usage 写的命令会静默丢掉 --force/--yes。这里先摘出 id，让 flag
+// 写在 id 前面或后面都能生效；多给或漏给 id 都明确报错。
+func takeFlagAndPositional(fs *flag.FlagSet, args []string) (string, []string, error) {
+	takesValue := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+			takesValue[f.Name] = true
+		}
+	})
+	var rest, positionals []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			rest = append(rest, a)
+			name := strings.TrimLeft(a, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+			} else if takesValue[name] && i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
+			continue
+		}
+		positionals = append(positionals, a)
+	}
+	switch len(positionals) {
+	case 0:
+		return "", rest, fmt.Errorf("缺少 id")
+	case 1:
+		return positionals[0], rest, nil
+	default:
+		return "", rest, fmt.Errorf("多余参数: %v", positionals[1:])
+	}
 }
 
 // ---------- f2b ----------
