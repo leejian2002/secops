@@ -1280,10 +1280,7 @@ func cmdDaemon(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	srv, err := api.New(b.cfg, b.p)
-	if err != nil {
-		return die(err)
-	}
+	srv := api.New(b.cfg, b.p, b.lg)
 	// 启动自愈：nft 规则不跨重启持久化，先恢复再提供服务
 	rep := reconcile.Boot(b.cfg, b.p, b.lg)
 	printJSON(map[string]any{"boot": rep, "reconcile_seconds": b.cfg.Guard.ReconcileSeconds})

@@ -41,13 +41,13 @@ type Server struct {
 	jobsOnce sync.Once
 }
 
-// New 构造服务（同时打开审计日志）。
-func New(cfg *config.Config, p config.Paths) (*Server, error) {
-	lg, err := audit.Open(p.AuditPath)
-	if err != nil {
-		return nil, err
-	}
-	return &Server{Cfg: cfg, Paths: p, Log: lg}, nil
+// New 构造服务。
+//
+// 审计日志必须由调用方注入同一个句柄：daemon 启动时 loadBase 已经 Open 过
+// audit.jsonl，这里再 Open 会得到第二个 seq/lastHash 独立的写入者，
+// 两个句柄并发 Append 会写出重复/断裂的 seq，导致哈希链校验失败。
+func New(cfg *config.Config, p config.Paths, lg *audit.Log) *Server {
+	return &Server{Cfg: cfg, Paths: p, Log: lg}
 }
 
 // Serve 在 unix socket 上提供服务，并在启动时补做"重启导致倒计时丢失"的检查。

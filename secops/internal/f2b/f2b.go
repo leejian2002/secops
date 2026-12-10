@@ -144,7 +144,7 @@ func Filters() map[string]string {
 [Definition]
 failregex = ^<HOST> - .* "(?:GET|POST|HEAD|PUT) [^"]*(?:/\.env|/\.git/config|/wp-login\.php|/xmlrpc\.php|/phpmyadmin|/phpinfo\.php|/\.ssh/|/actuator(?:/|\?|"|$)|/console|/manager/html|/swagger-ui|/v2/api-docs|/druid|/nacos|/solr/|/_ignition|/telescope|/vendor/phpunit|/cgi-bin/|/\.DS_Store)[^"]*" (?:400|403|404|405|500)
 ignoreregex = ^<HOST> - .* "(?:GET|POST|HEAD) /(?:health|healthz|ping|liveness|readiness)[^"]*"
-datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
+datepattern = ^[^\[]*\[({DATE})
 `,
 		"nginx-secops-trap": `# secops：蜜罐禁区（正常用户与善意爬虫都不应访问，命中即恶意）
 # 配套 nginx：location ~ ^/(secops-trap|\.secops-canary) { access_log /var/log/nginx/secops-trap.log secops; return 404; }
@@ -152,7 +152,7 @@ datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
 [Definition]
 failregex = ^<HOST> - .* "(?:GET|POST|HEAD|PUT|OPTIONS) /(?:secops-trap|\.secops-canary)[^"]*"
 ignoreregex =
-datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
+datepattern = ^[^\[]*\[({DATE})
 `,
 		"nginx-secops-badbot": `# secops：扫描器/采集器 UA 指纹（UA 可伪造，仅短封降噪，不要长封）
 # 刻意不含 curl/wget/python-requests 之外的通用客户端？——已含 python-requests 与 Go-http-client，
@@ -160,7 +160,7 @@ datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
 [Definition]
 failregex = ^<HOST> - .*"[^"]*" (?:400|401|403|404|405|444|499|500|502|503) \d+ "[^"]*" "(?:sqlmap|nikto|nuclei|Nuclei|Xray|xray|Acunetix|awvs|Nessus|masscan|zgrab|gobuster|ffuf|dirsearch|WPScan|wpscan|python-requests|Go-http-client|libwww-perl|ZmEu)[^"]*"
 ignoreregex = ^<HOST> - .* "[^"]*(?:GET|POST|HEAD|PUT) /(?:health|healthz|ping)[^"]*"
-datepattern = {^\[*%d/%b/%Y:%H:%M:%S}
+datepattern = ^[^\[]*\[({DATE})
 `,
 	}
 }
