@@ -125,3 +125,166 @@ func TestInstallRequiresRoot(t *testing.T) {
 		t.Fatalf("非 root 应明确要求 sudo，实际 %q", res.Error)
 	}
 }
+
+func TestParseClamVersion(t *testing.T) {
+	cases := []struct {
+		in   string
+		want ClamVersion
+		ok   bool
+	}{
+		{"ClamAV 1.4.7/28206/Wed Dec  9 14:24:59 2026", ClamVersion{1, 4, 7}, true},
+		{"ClamAV 0.103.12/27057/Fri Jul 21 08:00:00 2023", ClamVersion{0, 103, 12}, true},
+		{"0.103.12+dfsg-0ubuntu0.20.04.1", ClamVersion{0, 103, 12}, true},
+		{"glibc 2.31", ClamVersion{2, 31, 0}, true},
+		{"ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39", ClamVersion{2, 39, 0}, true},
+		{"ClamAV 1.5", ClamVersion{1, 5, 0}, true},
+		{"没有版本号", ClamVersion{}, false},
+		{"", ClamVersion{}, false},
+	}
+	for _, c := range cases {
+		got, ok := ParseClamVersion(c.in)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("ParseClamVersion(%q) = %+v,%v，期望 %+v,%v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestClamVersionCompare(t *testing.T) {
+	cases := []struct {
+		a, b ClamVersion
+		want int
+	}{
+		{ClamVersion{1, 4, 7}, ClamVersion{1, 4, 0}, 1},
+		{ClamVersion{0, 103, 12}, ClamVersion{1, 4, 0}, -1},
+		{ClamVersion{1, 10, 0}, ClamVersion{1, 9, 9}, 1},
+		{ClamVersion{1, 4, 0}, ClamVersion{1, 4, 0}, 0},
+		{ClamVersion{2, 31, 0}, ClamVersion{2, 34, 0}, -1},
+	}
+	for _, c := range cases {
+		if got := c.a.Compare(c.b); got != c.want {
+			t.Errorf("%s.Compare(%s) = %d，期望 %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+func TestClamVersionJudgement(t *testing.T) {
+	cases := []struct {
+		v         ClamVersion
+		eol       bool
+		recommend bool
+		judgement string
+	}{
+		{ClamVersion{0, 103, 12}, true, false, "EOL"},
+		{ClamVersion{1, 3, 9}, false, false, "低于上游推荐"},
+		{ClamVersion{1, 4, 0}, false, true, "符合上游推荐"},
+		{ClamVersion{1, 5, 4}, false, true, "符合上游推荐"},
+	}
+	for _, c := range cases {
+		if c.v.IsEOL() != c.eol {
+			t.Errorf("%s IsEOL = %v，期望 %v", c.v, c.v.IsEOL(), c.eol)
+		}
+		if c.v.IsRecommended() != c.recommend {
+			t.Errorf("%s IsRecommended = %v，期望 %v", c.v, c.v.IsRecommended(), c.recommend)
+		}
+		if !strings.Contains(c.v.Judgement(), c.judgement) {
+			t.Errorf("%s Judgement = %q，应包含 %q", c.v, c.v.Judgement(), c.judgement)
+		}
+	}
+}
+
+func TestCheckRecommendedInstallable(t *testing.T) {
+	if err := CheckRecommendedInstallable(ClamVersion{2, 31, 0}); err == nil {
+		t.Fatal("glibc 2.31 应判定无法安装 ClamAV 1.4.x")
+	} else {
+		for _, needle := range []string{"2.34", "源码构建", "22.04"} {
+			if !strings.Contains(err.Error(), needle) {
+				t.Errorf("报错应包含 %q，实际 %q", needle, err.Error())
+			}
+		}
+	}
+	for _, ok := range []ClamVersion{{2, 34, 0}, {2, 39, 0}} {
+		if err := CheckRecommendedInstallable(ok); err != nil {
+			t.Errorf("glibc %s 应判定可安装，实际 %v", ok, err)
+		}
+	}
+}
+
+func TestDiagnoseFreshclamFailure(t *testing.T) {
+	cases := []struct {
+		in   string
+		eol  bool
+		hint string
+	}{
+		{"ERROR: Can't download daily.cvd from https://database.clamav.net: 403 Forbidden", true, "1.4.x"},
+		{"ERROR: 429 Too Many Requests", true, "403/429"},
+		{"Your ClamAV installation is OUTDATED!", true, "EOL"},
+		{"ERROR: Can't query current.cvd.clamav.net: Name or service not known", false, ""},
+		{"", false, ""},
+	}
+	for _, c := range cases {
+		eol, hint := DiagnoseFreshclamFailure(c.in)
+		if eol != c.eol {
+			t.Errorf("DiagnoseFreshclamFailure(%q) eol = %v，期望 %v", c.in, eol, c.eol)
+		}
+		if c.eol && !strings.Contains(hint, c.hint) {
+			t.Errorf("提示应包含 %q，实际 %q", c.hint, hint)
+		}
+	}
+}
+
+func TestUninstallSteps(t *testing.T) {
+	steps := uninstallSteps("debian")
+	if len(steps) != 1 || !strings.Contains(strings.Join(steps[0].Cmd, " "), "remove --purge") {
+		t.Fatalf("debian 升级前应卸旧版，实际 %+v", steps)
+	}
+	if steps := uninstallSteps("plan9"); len(steps) != 0 {
+		t.Fatalf("未知家族不应生成卸载步骤，实际 %+v", steps)
+	}
+}
+
+func TestInstallBlockedWhenRecommendedUnavailable(t *testing.T) {
+	oldVer, oldGLIBC := detectInstalledVersion, detectGLIBCVersion
+	defer func() { detectInstalledVersion, detectGLIBCVersion = oldVer, oldGLIBC }()
+	detectInstalledVersion = func() (ClamVersion, string, error) {
+		return ClamVersion{0, 103, 12}, "ClamAV 0.103.12/27057", nil
+	}
+	detectGLIBCVersion = func() (ClamVersion, string, error) {
+		return ClamVersion{2, 31, 0}, "glibc 2.31", nil
+	}
+	p, err := PlanInstall(Distro{ID: "ubuntu", Family: "debian"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Install(p, InstallOptions{Upgrade: true})
+	if res.Error == "" {
+		t.Fatal("glibc 不满足时应明确报错，不能按成功返回")
+	}
+	if !strings.Contains(res.Error, "2.34") || !strings.Contains(res.Error, "源码构建") {
+		t.Fatalf("报错应说明原因与可执行建议，实际 %q", res.Error)
+	}
+	if res.UpgradeAttempted {
+		t.Fatal("可行性检查失败时不得标记为已尝试升级（更不能先卸载）")
+	}
+	if len(res.Steps) != 1 || res.Steps[0].Status != "error" {
+		t.Fatalf("应留下一条 error 的可行性检查步骤，实际 %+v", res.Steps)
+	}
+}
+
+func TestInstallDryRunUpgradePrependsUninstall(t *testing.T) {
+	oldVer := detectInstalledVersion
+	defer func() { detectInstalledVersion = oldVer }()
+	detectInstalledVersion = func() (ClamVersion, string, error) {
+		return ClamVersion{0, 103, 12}, "ClamAV 0.103.12/27057", nil
+	}
+	p, err := PlanInstall(Distro{ID: "ubuntu", Family: "debian"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Install(p, InstallOptions{DryRun: true, Upgrade: true})
+	if !res.UpgradeAttempted || len(res.Steps) != len(p.Steps)+1 {
+		t.Fatalf("dry-run 应展示卸载旧版 + 原计划，实际 %+v", res.Steps)
+	}
+	if res.Steps[0].Status != "planned" || !strings.Contains(res.Steps[0].Name, "卸载") {
+		t.Fatalf("第一步应为 planned 的卸载步骤，实际 %+v", res.Steps[0])
+	}
+}

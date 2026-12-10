@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -124,11 +126,201 @@ func PlanInstallByID(id string) (InstallPlan, error) {
 	return PlanInstall(Distro{ID: id, Family: distro.FamilyOf(id, "")})
 }
 
+// ---- ClamAV 版本判断 ----
+
+// RecommendedSeries 是上游当前推荐的 ClamAV 版本系列；低于它的版本已收不到病毒库更新。
+const RecommendedSeries = "1.4.x"
+
+// recommendedVersion 是判断"是否达到上游推荐"的最低版本。
+var recommendedVersion = ClamVersion{Major: 1, Minor: 4}
+
+// requiredGLIBC 是 ClamAV 1.4.x 官方二进制包要求的最低 glibc。
+var requiredGLIBC = ClamVersion{Major: 2, Minor: 34}
+
+// ClamVersion 是形如 1.4.7 / 2.31 的版本号（缺省的 patch 记为 0）。
+type ClamVersion struct {
+	Major int `json:"major"`
+	Minor int `json:"minor"`
+	Patch int `json:"patch"`
+}
+
+func (v ClamVersion) String() string { return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch) }
+
+// Compare 返回 -1/0/1。
+func (v ClamVersion) Compare(o ClamVersion) int {
+	if v.Major != o.Major {
+		return cmpInt(v.Major, o.Major)
+	}
+	if v.Minor != o.Minor {
+		return cmpInt(v.Minor, o.Minor)
+	}
+	return cmpInt(v.Patch, o.Patch)
+}
+
+func cmpInt(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// IsRecommended 判断版本是否达到上游推荐（1.4.x）。
+func (v ClamVersion) IsRecommended() bool { return v.Compare(recommendedVersion) >= 0 }
+
+// IsEOL 判断版本是否属于上游已停止支持的 0.x 系列。
+func (v ClamVersion) IsEOL() bool { return v.Major == 0 }
+
+// Judgement 给出可读的版本判断。
+func (v ClamVersion) Judgement() string {
+	switch {
+	case v.IsEOL():
+		return "已停止支持（EOL，0.x 系列）"
+	case !v.IsRecommended():
+		return "低于上游推荐 " + RecommendedSeries
+	default:
+		return "符合上游推荐 " + RecommendedSeries
+	}
+}
+
+var versionRe = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
+
+// ParseClamVersion 从 "ClamAV 1.4.7/..."、"0.103.12+dfsg-..."、"glibc 2.31" 中提取版本号。
+func ParseClamVersion(s string) (ClamVersion, bool) {
+	m := versionRe.FindStringSubmatch(s)
+	if m == nil {
+		return ClamVersion{}, false
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return ClamVersion{}, false
+	}
+	minor, err := strconv.Atoi(m[2])
+	if err != nil {
+		return ClamVersion{}, false
+	}
+	patch := 0
+	if m[3] != "" {
+		if patch, err = strconv.Atoi(m[3]); err != nil {
+			return ClamVersion{}, false
+		}
+	}
+	return ClamVersion{Major: major, Minor: minor, Patch: patch}, true
+}
+
+// 便于单测覆盖"已装低版本/装不上推荐版本"的分支。
+var (
+	detectInstalledVersion = DetectInstalledVersion
+	detectGLIBCVersion     = DetectGLIBC
+)
+
+// DetectInstalledVersion 通过 clamscan/clamdscan/freshclam 探测已安装的 ClamAV 版本。
+func DetectInstalledVersion() (ClamVersion, string, error) {
+	for _, bin := range []string{"clamscan", "clamdscan", "freshclam"} {
+		p, err := exec.LookPath(bin)
+		if err != nil {
+			continue
+		}
+		out, _ := exec.Command(p, "--version").CombinedOutput()
+		text := strings.TrimSpace(string(out))
+		if v, ok := ParseClamVersion(text); ok {
+			return v, firstLine(text), nil
+		}
+	}
+	return ClamVersion{}, "", fmt.Errorf("未探测到已安装的 ClamAV 版本（找不到可用的 clamscan/clamdscan/freshclam）")
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return strings.TrimSpace(s[:i])
+	}
+	return strings.TrimSpace(s)
+}
+
+// DetectGLIBC 探测当前系统的 glibc 版本（非 glibc 系统会返回错误，例如 Alpine/musl）。
+func DetectGLIBC() (ClamVersion, string, error) {
+	if out, _ := exec.Command("getconf", "GNU_LIBC_VERSION").CombinedOutput(); len(out) > 0 {
+		text := firstLine(string(out))
+		if v, ok := ParseClamVersion(text); ok {
+			return v, text, nil
+		}
+	}
+	if out, _ := exec.Command("ldd", "--version").CombinedOutput(); len(out) > 0 {
+		text := firstLine(string(out))
+		if v, ok := ParseClamVersion(text); ok {
+			return v, text, nil
+		}
+	}
+	return ClamVersion{}, "", fmt.Errorf("无法探测 glibc 版本（可能是 musl 系统或缺少 getconf/ldd）")
+}
+
+// CheckRecommendedInstallable 判断当前 glibc 能否运行上游推荐的 1.4.x 二进制包。
+func CheckRecommendedInstallable(glibc ClamVersion) error {
+	if glibc.Compare(requiredGLIBC) >= 0 {
+		return nil
+	}
+	return fmt.Errorf("当前 glibc %s 低于 ClamAV %s 官方二进制包要求的 glibc %s；可执行建议：1) 升级到 glibc ≥ %s 的发行版（如 Ubuntu 22.04+ / Debian 12+）；2) 在隔离环境从 ClamAV 源码构建 1.4.x（另开任务）；3) 暂时保留当前版本，但病毒库更新会持续失败",
+		glibc.String(), RecommendedSeries, requiredGLIBC.String(), requiredGLIBC.String())
+}
+
+// freshclamEOLHint 是识别到 EOL 相关 403/429 后的下一步提示。
+const freshclamEOLHint = "freshclam 收到 403/429：上游通常已停止为该 ClamAV 版本提供病毒库更新（0.103 等旧版本已 EOL）。请升级到 1.4.x：sudo secops av install --upgrade；若系统 glibc < 2.34（如 Ubuntu 20.04），发行版源与官方 1.4.x 二进制包都装不上，需要升级发行版或从源码构建（另开任务）。若只是临时限流（429），可稍后重试或更换镜像。"
+
+// DiagnoseFreshclamFailure 从 freshclam 输出中识别 EOL 相关的 403/429。
+func DiagnoseFreshclamFailure(output string) (bool, string) {
+	low := strings.ToLower(output)
+	for _, s := range []string{
+		"your clamav is outdated",
+		"installation is outdated",
+		"outdated",
+		"no longer supported",
+		"not supported",
+		"out of date",
+		"has been deprecated",
+		"unsupported version",
+	} {
+		if strings.Contains(low, s) {
+			return true, freshclamEOLHint
+		}
+	}
+	if strings.Contains(low, "403") || strings.Contains(low, "forbidden") ||
+		strings.Contains(low, "429") || strings.Contains(low, "too many requests") {
+		return true, freshclamEOLHint
+	}
+	return false, ""
+}
+
+// uninstallSteps 返回升级前卸载旧版 ClamAV 的步骤（按发行版家族）。
+func uninstallSteps(family string) []InstallStep {
+	switch family {
+	case "debian":
+		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
+			Cmd: []string{"apt-get", "remove", "--purge", "-y", "clamav", "clamav-daemon", "clamav-freshclam"}}}
+	case "rhel", "fedora":
+		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
+			Cmd: []string{"dnf", "remove", "-y", "clamav", "clamd", "clamav-update"}}}
+	case "suse":
+		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
+			Cmd: []string{"zypper", "--non-interactive", "remove", "clamav"}}}
+	case "arch":
+		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
+			Cmd: []string{"pacman", "-Rns", "--noconfirm", "clamav"}}}
+	case "alpine":
+		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
+			Cmd: []string{"apk", "del", "clamav", "clamav-daemon"}}}
+	}
+	return nil
+}
+
 // InstallOptions 控制安装执行。
 type InstallOptions struct {
 	DryRun      bool
 	WaitSeconds int
 	NoService   bool
+	Upgrade     bool // 已装版本低于推荐时，先卸载旧版再安装
 }
 
 // StepResult 是单步执行结果。
@@ -142,15 +334,21 @@ type StepResult struct {
 
 // InstallResult 是整次安装的结果。
 type InstallResult struct {
-	Distro        Distro       `json:"distro"`
-	Family        string       `json:"family"`
-	DryRun        bool         `json:"dry_run"`
-	Steps         []StepResult `json:"steps"`
-	DatabaseReady bool         `json:"database_ready"`
-	Engine        string       `json:"engine,omitempty"`
-	Version       string       `json:"version,omitempty"`
-	Notes         []string     `json:"notes,omitempty"`
-	Error         string       `json:"error,omitempty"`
+	Distro           Distro       `json:"distro"`
+	Family           string       `json:"family"`
+	DryRun           bool         `json:"dry_run"`
+	Steps            []StepResult `json:"steps"`
+	DatabaseReady    bool         `json:"database_ready"`
+	Engine           string       `json:"engine,omitempty"`
+	Version          string       `json:"version,omitempty"`
+	PreVersion       string       `json:"pre_version,omitempty"`
+	PreVersionState  string       `json:"pre_version_state,omitempty"`
+	PostVersion      string       `json:"post_version,omitempty"`
+	PostVersionState string       `json:"post_version_state,omitempty"`
+	Recommended      string       `json:"recommended_version,omitempty"`
+	UpgradeAttempted bool         `json:"upgrade_attempted,omitempty"`
+	Notes            []string     `json:"notes,omitempty"`
+	Error            string       `json:"error,omitempty"`
 }
 
 func clampOutput(s string) string {
@@ -164,20 +362,69 @@ func clampOutput(s string) string {
 
 // Install 执行安装计划。
 func Install(plan InstallPlan, opt InstallOptions) InstallResult {
-	res := InstallResult{Distro: plan.Distro, Family: plan.Family, DryRun: opt.DryRun, Notes: plan.Notes}
+	res := InstallResult{Distro: plan.Distro, Family: plan.Family, DryRun: opt.DryRun,
+		Notes: plan.Notes, Recommended: RecommendedSeries}
 	if opt.WaitSeconds <= 0 {
 		opt.WaitSeconds = 180
 	}
+
+	// 安装前探测：先告诉用户当前实际版本，避免"装着旧版还报成功"。
+	preVer, preRaw, preErr := detectInstalledVersion()
+	outdated := false
+	if preErr == nil {
+		res.PreVersion = preRaw
+		res.PreVersionState = preVer.Judgement()
+		outdated = !preVer.IsRecommended()
+		if outdated {
+			res.Notes = append(res.Notes, fmt.Sprintf("检测到已安装 ClamAV %s（%s）。", preVer.String(), preVer.Judgement()))
+		}
+	}
+
 	if opt.DryRun {
+		if opt.Upgrade && outdated {
+			plan.Steps = append(uninstallSteps(plan.Family), plan.Steps...)
+			res.UpgradeAttempted = true
+			res.Notes = append(res.Notes, "dry-run：实际升级会先检查 glibc ≥ "+requiredGLIBC.String()+"，通过后再卸载旧版本。")
+		}
 		for _, s := range plan.Steps {
 			res.Steps = append(res.Steps, StepResult{Name: s.Name, Status: "planned", Cmd: s.Cmd})
 		}
 		return res
 	}
+
+	// 升级可行性检查放在卸载之前：装不上推荐版本时不动现有安装，避免留下没有扫描器的系统。
+	// 该检查只读，放在 root 检查之前也能给非 root 用户一个明确结论。
+	if outdated && opt.Upgrade {
+		glibc, glibcRaw, glibcErr := detectGLIBCVersion()
+		if glibcErr == nil {
+			if err := CheckRecommendedInstallable(glibc); err != nil {
+				res.Error = fmt.Sprintf("无法把 ClamAV 从 %s 升级到推荐版本 %s：%v", preVer.String(), RecommendedSeries, err)
+				res.Steps = append(res.Steps, StepResult{Name: "升级可行性检查", Status: "error", Error: res.Error})
+				res.Notes = append(res.Notes, "未卸载现有 ClamAV，避免升级失败后留下没有扫描器的系统。")
+				res.DatabaseReady = databaseReady()
+				return res
+			}
+			res.Notes = append(res.Notes, "升级前检查通过："+glibcRaw)
+		} else {
+			res.Notes = append(res.Notes, "无法确认 glibc 版本（"+glibcErr.Error()+"），继续尝试升级。")
+		}
+	}
+
 	if os.Geteuid() != 0 {
 		res.Error = "需要 root 权限：请用 sudo secops av install 运行"
 		return res
 	}
+
+	if outdated {
+		if !opt.Upgrade {
+			res.Notes = append(res.Notes, fmt.Sprintf("如要升级到推荐版本 %s，请加 --upgrade（会先卸载旧版本）；否则安装后的旧版本仍会收不到病毒库更新。", RecommendedSeries))
+		} else {
+			plan.Steps = append(uninstallSteps(plan.Family), plan.Steps...)
+			res.UpgradeAttempted = true
+			res.Notes = append(res.Notes, fmt.Sprintf("将先卸载旧版 ClamAV，再安装推荐版本 %s。", RecommendedSeries))
+		}
+	}
+
 	waitSeen := false
 	dbReady := true
 	for _, step := range plan.Steps {
@@ -252,6 +499,20 @@ func Install(plan InstallPlan, opt InstallOptions) InstallResult {
 	} else {
 		res.Notes = append(res.Notes, "安装后仍未找到 clamdscan/clamscan："+err.Error())
 	}
+
+	// 安装后再次探测：低于推荐版本必须报错，不能按发行版旧包静默成功。
+	if postVer, postRaw, err := detectInstalledVersion(); err == nil {
+		res.PostVersion = postRaw
+		res.PostVersionState = postVer.Judgement()
+		res.Version = postRaw
+		if !postVer.IsRecommended() && res.Error == "" {
+			res.Error = fmt.Sprintf("安装完成，但 ClamAV 版本为 %s（%s），低于上游推荐 %s；当前包管理器没有提供推荐版本，病毒库更新可能持续返回 403/429。请升级到 glibc ≥ %s 的发行版，或从 ClamAV 源码构建 1.4.x（另开任务）。",
+				postVer.String(), postVer.Judgement(), RecommendedSeries, requiredGLIBC.String())
+		}
+	} else if res.Engine == "" && res.Error == "" {
+		res.Error = fmt.Sprintf("安装后未探测到 ClamAV 版本：%v；请检查上面的安装步骤输出。", err)
+	}
+
 	if res.Engine != "" && !res.DatabaseReady {
 		res.Notes = append(res.Notes, "已找到扫描器但病毒库未就绪；先运行 sudo freshclam，再启动 clamd。")
 	}
@@ -324,10 +585,14 @@ func waitDatabase(seconds int) (bool, string) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, p, "--quiet")
 		out, rerr := cmd.CombinedOutput()
+		text := string(out)
 		if databaseReady() {
-			return true, "freshclam 已下载病毒库\n" + clampOutput(string(out))
+			return true, "freshclam 已下载病毒库\n" + clampOutput(text)
 		}
-		return false, fmt.Sprintf("freshclam 未完成: %v\n%s", rerr, clampOutput(string(out)))
+		if eol, hint := DiagnoseFreshclamFailure(text); eol {
+			return false, "freshclam 未完成：" + hint + "\n" + clampOutput(text)
+		}
+		return false, fmt.Sprintf("freshclam 未完成: %v\n%s", rerr, clampOutput(text))
 	}
 	return false, "等待超时，且未找到 freshclam 命令"
 }

@@ -111,7 +111,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
 | 运行期状态持久化：SQLite（WAL + 事务原子替换）、进程锁；旧版 `state.json` 首次读取自动导入并保留 `state.json.migrated` 备份 | `internal/store` `internal/config` | 单测覆盖往返、整体替换、并发读写、旧 JSON 迁移与损坏保护；纯 Go 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 交叉编译通过（见 6.11） |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
-| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪 | `internal/av/install.go` `cmd/secops/main.go` | 单测覆盖发行版识别与安装计划；2026-12-09 在 Ubuntu 24.04 真机实装通过（见 6.9） |
+| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断 | `internal/av/install.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错与 EOL 诊断；2026-12-09 在 Ubuntu 24.04 真机实装通过（见 6.9） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
@@ -203,7 +203,7 @@ secops/
 
 | FR | 需求 | 本骨架状态 |
 |----|------|-----------|
-| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ⚠️ `av install` 已实现（debian/rhel/fedora/suse/arch/alpine）；Ubuntu 24.04 真机实装 1.5.4 通过；其他发行版仅单测，版本追平未做 |
+| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ⚠️ `av install` 已实现（debian/rhel/fedora/suse/arch/alpine）；Ubuntu 24.04 真机实装 1.5.4 通过；其他发行版仅单测。已加版本探测/`--upgrade`/EOL 诊断；Ubuntu 20.04（glibc 2.31）无法安装 1.4.x，会明确报错 |
 | FR-03/04 | 全盘周扫、目录 10 分钟增量扫 | ✅ 定时全盘（默认周日 03:00）+ 增量 mtime 游标（默认 10 分钟），daemon 内调度；单次触发真机验证，长周期未观察（见 6.9） |
 | FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级）；命中即时告警已接 webhook/SMTP；真实 SMTP 成功路径仍未验证 |
 | FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
@@ -644,10 +644,20 @@ secops av install --dry-run              # 只打印将执行的命令与发行�
 sudo secops av install                   # 装包 + 启用 freshclam/clamd + 等病毒库
 sudo secops av install --no-service      # 只装包（容器/无 systemd 环境）
 sudo secops av install --distro ubuntu   # 覆盖发行版（debian|rhel|fedora|suse|arch|alpine）
+sudo secops av install --upgrade         # 已装低版本：先卸载旧版再安装推荐版本
 ```
 
 - 识别 `/etc/os-release` 的 `ID` / `ID_LIKE`，映射到 debian / rhel / fedora / suse / arch / alpine 六类；
   识别不了直接报错并给出"请手工安装 ClamAV"的提示，不做猜测。
+- 安装**前后**都会探测 `clamscan/clamdscan/freshclam --version`。安装后仍低于上游推荐 **1.4.x** 时
+  会明确判断并返回非 0 退出码，不会把"发行版只给了 0.103 旧包"当成安装成功。
+- `--upgrade`：检测到已装 0.103 等低版本时，先做 glibc 可行性检查，通过后先卸载旧包再按发行版安装；
+  检查失败会**在卸载前**退出，避免留下没有扫描器的系统。
+- **Ubuntu 20.04 限制**：官方 ClamAV 1.4.x 二进制包要求 glibc ≥ 2.34，而 20.04 只有 2.31，且发行版源
+  只有 0.103.x（已 EOL）。因此 `--upgrade` 会如实报错并给出建议：升级到 Ubuntu 22.04+/Debian 12+，
+  或在隔离环境从源码构建 1.4.x（另开任务）。
+- freshclam 返回 403/429 或 "no longer supported" 时，会识别为 EOL 相关失败并转成升级/换镜像提示，
+  不再只回显原始日志。
 - 只使用发行版包管理器与官方服务，不改 ClamAV 配置、不写第三方源。
 - 安装后轮询病毒库（默认 180 秒）；库未就绪会**跳过启动 clamd**，避免留下一个每 3 秒重启的失败单元。
   首次下载数百 MB，网络慢时先让 `clamav-freshclam` 跑完，再 `systemctl restart clamav-daemon`。
@@ -705,6 +715,8 @@ secops 本体走的仍是真实的 `Internal/av` 扫描、处置、告警代码�
 未验证 / 已知限制（必须写进验收报告）：
 
 - **官方病毒库完整下载后的全盘扫描耗时与资源占用**：网络太慢，没有等完整库跑整盘；
+- **Ubuntu 20.04（glibc 2.31）安装 ClamAV 1.4.x**：官方二进制包要求 glibc ≥ 2.34，实测装不上；
+  代码会在卸载旧版前明确报错并给出升级/源码构建建议，未在该环境完成 1.4.x 实装；
 - **RHEL/Fedora/SUSE/Arch/Alpine 的实装**：只有安装计划单测，没有对应发行版机器；
 - `secopsd` 常驻后的**跨周定时行为**：触发/退避/游标逻辑有单测，`RunDue` 的增量路径已实跑，
   但没有让 daemon 连续运行一周观察；全盘定时同理；

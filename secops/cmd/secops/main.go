@@ -101,7 +101,7 @@ func usage() {
   net conflict --allow-file A --deny-file D [--json]
   intel sync [--name N] [--file F] | intel list
   geo build --csv C [--country CN] [--key cn] [--write] [--out F] | geo sample --out F
-  av install [--dry-run] [--distro D] [--no-service]
+  av install [--dry-run] [--distro D] [--no-service] [--upgrade]
                                 按发行版安装 ClamAV 并启用 clamd/freshclam（需 root）
   av scan --path P [--dry-run] [--no-alert] [--action A] [--simulate SIG]
                                 单次扫描并处置；命中后按配置即时告警
@@ -823,6 +823,7 @@ func avInstall(args []string) int {
 	distro := fs.String("distro", "", "覆盖发行版（debian|rhel|fedora|suse|arch|alpine 或 os-release ID）")
 	wait := fs.Int("wait-seconds", 180, "等待病毒库下载的秒数")
 	noSvc := fs.Bool("no-service", false, "只装包，不启用/启动 clamd 与 freshclam")
+	upgrade := fs.Bool("upgrade", false, "已装版本低于上游推荐 1.4.x 时，先卸载旧版再安装（glibc < 2.34 会明确报错）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -841,7 +842,7 @@ func avInstall(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	res := av.Install(plan, av.InstallOptions{DryRun: *dry, WaitSeconds: *wait, NoService: *noSvc})
+	res := av.Install(plan, av.InstallOptions{DryRun: *dry, WaitSeconds: *wait, NoService: *noSvc, Upgrade: *upgrade})
 	printJSON(res)
 	if res.Error != "" {
 		fmt.Fprintln(os.Stderr, res.Error)
