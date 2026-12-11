@@ -111,12 +111,13 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
 | 运行期状态持久化：SQLite（WAL + 事务原子替换）、进程锁；旧版 `state.json` 首次读取自动导入并保留 `state.json.migrated` 备份 | `internal/store` `internal/config` | 单测覆盖往返、整体替换、并发读写、旧 JSON 迁移与损坏保护；纯 Go 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 交叉编译通过（见 6.11） |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
-| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证） | `internal/av/install.go` `internal/av/source.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断与源码安装步骤；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9） |
+| 扫描引擎体检与降级：三态（未安装 / 已装但 clamd 未运行 / 可用）、读 `clamd.conf` LocalSocket 与各家族默认 socket、扫描前自动尝试启动 clamd 并等 socket、起不来降级 `clamscan` 并在结果里写明原因；错误去重截断（clamd 连不上只留一句） | `internal/av/health.go` `internal/av/scan.go` `internal/api/av.go` `web/index.html` | 单测覆盖三态分类、报错摘要/去重、降级触发与参数替换；2026-12-11 dev-122 真机验证三态 + 降级命中 EICAR + `clamdscan` 命中（见 6.18） |
+| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证）；**管理台一键安装**（异步任务 + 阶段进度 + 按 glibc/源版本自动选包管理器或源码构建） | `internal/av/install.go` `internal/av/source.go` `internal/api/av.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断、源码安装步骤与四类安装路径推荐；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9）；Web 端 dry-run/幂等/错误分类有单测，真机点装未跑（见 6.18） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
 | fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17） |
-| AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实模型调用未验证**（见 6.16） |
+| AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4） |
 | 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
 | 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
 | 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
@@ -133,8 +134,9 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 1. **端口白名单的作用域边界**（FR-14 已补齐，见 6.3）：端口白名单只作用于**宿主 input**，
    容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
 2. **AI 规则工厂的验证边界**：生成、严格校验、干跑、影子期、人工确认、Web 配置与「测试连接」
-   已实现（见 6.16），但**尚未用真实模型 key 做过端到端调用**，也**未在装有 fail2ban 的机器上
-   验证真实写盘/reload**；日志聚类（自动按模板抽取）仍未实现，当前由人指定采样日志文件。
+   已实现（见 6.16）；**真实厂商调用已于 2026-12-11 用 `spark-x2.6` 实测通过（正常，6196 ms）**，
+   但 `approve`/`promote` 的真机写盘与长期影子期命中率仍未验证；日志聚类（自动按模板抽取）
+   仍未实现，当前由人指定采样日志文件。
 3. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
 4. **端到端启动验证缺口**：`secopsd`/`secops web` 的 **systemd 常驻启动**、SMTP 成功发信仍未做真机验证
@@ -218,7 +220,7 @@ secops/
 | FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级）；命中即时告警已接 webhook/SMTP；真实 SMTP 成功路径仍未验证 |
 | FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
 | FR-13/14 | 国家省市黑白名单、冲突检查、端口级 allow | ✅ 冲突双向检查（含端口白名单被黑名单覆盖）；✅ per-port 集合 + 守卫链 |
-| FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板 + 干跑闸门已做；AI 生成/严格校验/影子期/人审/Web 配置与测试连接已实现（见 6.16），真实模型调用与真机 fail2ban 写盘待验证 |
+| FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板 + 干跑闸门 + Web 一键安装已做；AI 生成/严格校验/影子期/人审/Web 配置与测试连接已实现（见 6.16），`spark-x2.6` 真实调用已实测，`approve`/`promote` 真机写盘待验证 |
 | FR-20 | 无防火墙则安装 | ✅ `fw install`（debian/rhel/fedora/suse/arch/alpine 计划 + 幂等短路 + 只读验证）；dev-122 验证幂等与 dry-run，无 nft 机器的真实装包未验证 |
 | FR-21..24 | Web 管理面 | ⚠️ 登录认证（用户名密码/会话/CSRF/限流）+ 单页只读状态 + 策略预览/应用/确认/回滚 + 审计查看；账号与配置管理留到下一批 |
 | FR-25 | Docker 容器端口治理 | ✅ `fwd_in`/`fwd_out`（forward priority -10）+ 探测 0.0.0.0 发布端口并告警 |
@@ -1257,14 +1259,15 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 - **审计**：`ai.draft` / `ai.approve` / `ai.promote` 写哈希链审计，记录 provider host、
   模型名、耗时、采样行数与 sha256、干跑命中数、拒绝原因；**不记录 key，也不记录原始日志**。
 
-仅在桩服务上验证、真实模型调用待验证：
+桩服务 + 一次真实厂商调用（2026-12-11 补测）：
 
 - 单测用 `httptest` 覆盖成功、格式错误、超时、429 限流、危险规则拒绝、干跑命中 0 条；
-  仓库内没有、也不允许放真实 key，**没有对讯飞星火或其他真实模型做过一次端到端调用**。
+  仓库内没有、也不允许放真实 key。
+- **真实调用已实测**：2026-12-11 用户在管理台用 `spark-x2.6` 点「测试连接」，
+  返回正常，耗时 **6196 ms**（审计 `ai.test_connection` 只记模型/耗时/状态码，不含 key）。
 - dev-122 在本轮之前**未安装 fail2ban**（`fail2ban-client`/`fail2ban-regex` 不存在）；
   2026-12-11 已通过管理台一键安装 Fail2Ban 1.0.2 并完成真实 `jail.d`/`filter.d` 写入、
-  `fail2ban-client -t` 与 `reload`（见 6.17.4），但 AI 草案的 `approve`/`promote` 仍未在真机跑过
-  （没有真实模型 key，草案生成不出来）。
+  `fail2ban-client -t` 与 `reload`（见 6.17.4），但 AI 草案的 `approve`/`promote` 仍未在真机跑过。
 - 未做"日志聚类"的自动模板抽取（当前由人指定日志文件）；浏览器点击回归仍未做，
   Web 侧只做了内联 JS 语法检查 + API 级测试。
 
@@ -1330,10 +1333,10 @@ secops ai promote <id> --yes
   测试连接的 200/401/403/404/429/空响应/超时/连接失败分支，且测试连接不写运行期文件、
   审计不含 key。
 
-未验证：**真实模型调用**（没有、也不允许在仓库里放真实 key，测试连接只对本地 httptest 桩
-验证过；OpenAI/星火等真实厂商端到端调用仍待有 key 的环境确认）、真实 fail2ban 写盘与 reload、
-长期影子期命中率观察、浏览器点击回归（Web 侧只做内联 JS 语法检查 + API 级测试）。
-另：危险正则用静态规则 + Go `regexp` 编译检查（RE2 线性时间），
+未验证：真实厂商调用已补测一次（`spark-x2.6`，6196 ms，正常）；**草案 `approve`/`promote`
+的真机写盘、长期影子期命中率、浏览器点击回归**仍未验证（Web 侧做了内联 JS 语法检查 +
+API 级测试）。另：危险正则用静态规则 + Go `regexp` 编译检查（RE2 线性时间），
+不依赖上游是否遵守 JSON 约束。
 **未做方案里"Python re 子进程 5 秒编译超时"**；对 fail2ban 所用 Python re 的 ReDoS 特性
 只能靠静态拒绝 + 干跑 + 影子期兜底。以上均不影响本批"不依赖真实调用"的交付边界。
 
@@ -1365,8 +1368,8 @@ secops ai promote <id> --yes
 | 200 但空内容 | `response` | 已连通但模型返回空；检查模型名与账号开通状态 |
 
 验证状态：以上分支均由 `internal/api` 的 httptest 桩覆盖（含 401/403/404/429/超时/连接失败/
-空响应/成功），**没有对真实 OpenAI 或讯飞星火做过一次带 key 的调用**；真实调用需要在目标机
-填入自己的 key 后点一次「测试连接」确认。
+空响应/成功）；**真实调用已补测**：2026-12-11 管理台用 `spark-x2.6` 测试连接返回正常、
+耗时 6196 ms（审计只记模型/耗时/状态码，不含 key）。OpenAI 端点仍待有 key 的环境确认。
 
 ---
 
@@ -1437,6 +1440,97 @@ secops ai promote <id> --yes
   与 `/api/v1/f2b/status` 返回的 `desc` 一致；操作列 sticky 在 960px 视口下按钮完整可见。
 - 未验证：rhel/fedora/suse/arch/alpine 的装包只有单测计划覆盖，没有对应发行版实机；
   900px 以下的真实窗口截图未逐档抓取（靠 `overflow-x` 行为 + 960px 实测）。
+
+---
+
+## 6.18 AV 手动扫描链路修复与 ClamAV 一键安装（2026-12-11）
+
+### 6.18.1 用户看到的问题
+
+debian 系可以只装 `clamav`（CLI）而不装/不启动 `clamav-daemon`：`clamdscan` 二进制在，
+但 `/var/run/clamav/clamd.ctl` 不存在。旧逻辑只看二进制就选 `clamdscan`，于是每次扫描
+都抛**一整屏重复的**：
+
+```
+exit status 2: ERROR: Could not connect to clamd on LocalSocket /var/run/clamav/clamd.ctl: No such file or directory
+```
+
+用户既不知道"到底是没装还是没启动"，也看不出下一步该干什么。
+
+### 6.18.2 扫描前体检（三态）
+
+`internal/av/health.go` 的 `Status()` 只读探测（不启动服务、不改文件）：
+
+| 状态 | 判定 | 界面表现 |
+|------|------|----------|
+| `not_installed` | 找不到 `clamscan` / `clamdscan` | 「未安装 ClamAV」+ 安装按钮，「开始扫描」禁用；API 直接 400 |
+| `clamd_down` | 有 `clamdscan` 但所有候选 socket 都不存在 | 「已安装（版本），但 clamd 未运行」+ 说明会自动启动/降级 |
+| `ready` | socket 存在（或只有 `clamscan`） | 「可用：clamdscan · 版本 · 病毒库已就绪」 |
+
+socket 候选：先读源码版 `/opt/clamav/etc/clamd.conf`、`/etc/clamav/clamd.conf`、
+`/etc/clamd.conf`、`/etc/clamd.d/scan.conf` 的 `LocalSocket`，再补
+`/var/run/clamav/clamd.ctl`、`/run/clamd.scan/clamd.sock` 等各家族默认路径。
+
+### 6.18.3 clamd 未运行时：先拉起，再降级
+
+`SelectEngine(autoStart, wait)`（手动扫描与定时扫描共用）：
+1. socket 可用 → `clamdscan`；
+2. socket 不存在 → 依次 `systemctl start`（`clamav-src-clamd` / `clamav-daemon` /
+   `clamd@scan` / `clamd`；Alpine 用 `rc-service clamd start`），等 socket 最多 20–30 秒；
+3. 起不来 → 降级 `clamscan`，`EngineNote` 写明原因，例如：
+   「clamd 未运行（socket 不存在）；尝试启动 clamav-daemon 失败：单元 clamav-daemon 被
+   systemd 条件跳过（ConditionResult=no）；常见原因是缺 `/var/lib/clamav/main.cvd`
+   （ClamAV 1.4+ 已不再分发 main 库）；已降级用 clamscan（每次扫描重新加载签名，明显更慢）」。
+4. `systemctl start` 在"条件不满足"时也返回 0，所以额外读 `ConditionResult` 补出真实原因。
+
+### 6.18.4 错误展示：一条主因 + 可展开细节
+
+- `summarizeEngineOutput` 把 `Could not connect to clamd on LocalSocket <path>` 压成一句带路径的
+  中文原因；其它 stderr 按行去重、最多 6 行、仍受 4096 字节上限。
+- `ScanRoots`/`ScanFiles` 多批错误合并去重；`ScanReport.Errors` 去重；审计 `av.scan`
+  额外记录 `engine_note`（不记文件内容）。
+- 界面：扫描卡片只显示第一条「原因」，其余收进 `<details>展开其余 N 条细节`。
+
+### 6.18.5 一键安装（`POST /api/v1/av/install`）
+
+- 异步任务 + `confirm=true`；`dry_run` 只返回计划与推荐路径；已可用时幂等短路；
+  审计 `av.install`（family / path / reason / version / engine / database_ready / error），
+  不含路径与文件内容，**不改防火墙**。
+- **路径自动选择**（复用 CLI 口径）：
+  - glibc < 2.34 → 源码构建（官方 1.4.x 包要求 2.34）；
+  - 源里/已装版本 < 1.4.x（0.103/1.0.x 已 EOL，病毒库更新 403/429）→ 源码构建；
+  - 否则包管理器。探测 `apt-cache policy` / `dnf info` / `zypper info` / `pacman -Si` 时强制
+    `LC_ALL=C`（中文 locale 会把 `Candidate:` 本地化，导致误判"探测不到源版本"）。
+- 阶段进度：`job.progress` 回显 检查磁盘 → 安装编译依赖 → Rust 工具链 → 下载源码 → 解压 →
+  cmake 配置 → 编译（约 4 分钟）→ 安装 → 生成 clamd/freshclam 配置 → 下载病毒库 →
+  启动 clamd → EICAR 自检；失败时错误文本以阶段名开头。
+- 前端「扫描组件」卡片先展示本次路径（包管理器 / 源码构建 + 原因 + 耗时预期），
+  再让用户点；源码构建约「编译 4 分钟 + 首次病毒库十几分钟」，轮询上限 40 分钟。
+
+### 6.18.6 发现并修掉的第二个坑：`--fdpass` 在 secopsd 沙箱里失效
+
+dev-122 实测 `clamdscan` 起来后，通过管理台扫描仍报
+`/tmp/.../eicar.txt: Not a regular file ERROR`，而同一命令在 SSH 里手跑正常。
+用与 `secopsd` 相同属性的 transient unit 二分定位到 `ProtectSystem=strict`：
+fd 跨 mount namespace 传给 clamd 后被判成非普通文件（`--stream` 与去掉 `--fdpass` 都正常）。
+处理：`runEngine` 检测到 `Not a regular file` / `Permission denied` 且参数里有 `--fdpass` 时，
+把 `--fdpass` 换成 `--stream` 重试一次（客户端读文件、内容流给 clamd），正常环境仍走 fdpass。
+
+### 6.18.7 dev-122 真机验证（2026-12-11）
+
+| 场景 | 结果 |
+|------|------|
+| 未安装（临时改名 clamscan/clamdscan，随后恢复） | `state=not_installed`，`/av/status` 明说「未安装 ClamAV…请先安装」；`POST /av/scan` 返回 **400** 同一句，不创建任务 |
+| clamd 未运行（`systemctl mask clamav-daemon`） | 状态 `clamd_down`；扫描 `engine=clamscan`，`engine_note` 写明"启动失败：Unit … is masked"，EICAR 命中 1 条并隔离，`errors=None` |
+| clamd 起不来（unmask，但单元条件缺 main.cvd） | `engine_note` 给出「被 systemd 条件跳过（ConditionResult=no）；常见原因是缺 main.cvd」，仍成功降级命中 |
+| clamd 可用（手工 `clamd --config-file=…` 起在 `/var/run/clamav/clamd.ctl`） | 状态 `ready`；扫描 `engine=clamdscan`，EICAR 命中并隔离，**32 ms**（首次因 fdpass 报错，回退 `--stream` 后成功） |
+| 界面（浏览器） | 三态文案与推荐路径均正确：`ready` 时按钮「已安装可用」禁用、开始扫描可用；`clamd_down` 时显示降级说明、点扫描后消息「扫描完成（引擎 clamscan）：…已降级…」、结果表「引擎 / 引擎说明」两行完整 |
+| 安装路径推荐 | dev-122 源版本 1.5.5（>1.4）→ `rec.path=package`，理由「按发行版包管理器安装，病毒库能正常更新」 |
+
+- 验证用的 EICAR 全部经 API `purge` 清空（隔离区回到 0 条），临时 Web 实例/隧道/脚本已清理；
+  `clamav-daemon` 已恢复为验证前的 unmasked+inactive，手工起的 clamd 已停止并删除 `/run/clamav`。
+- 未验证：Web 端"点安装"真机跑一遍（包安装要下载病毒库、源码构建约 15 分钟）；其他发行版
+  家族装包；`clamd` 跨文件系统/网络盘的 `--stream` 性能。
 
 ---
 
