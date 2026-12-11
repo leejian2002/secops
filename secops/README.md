@@ -608,6 +608,8 @@ mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS�
 
 下载同时支持两种鉴权：填了 Account ID 走 basic auth + 永久链接；只填 License Key 走旧的 `geoip_download?...&license_key=` 口子（MaxMind 仍在重定向支持）。下载完若 `geo.countries` 已点名国家，顺手把集合写进 `state.geo`（**规则要再应用一次才生效**），没点名就只装库。
 
+在线下载固定写 `<state>/geo/geolite2-country.csv`；`geo.source=auto` 时会**优先使用这份在线库**，`geo.data_file`（如 DB-IP City Lite）只作本地备用——否则会出现"下载成功但仍显示未装库"。管理台下载最长等 4 分钟，反代写超时已放宽到 6 分钟，成功后会显示库版本、文件大小、网段数与已生成集合数。
+
 许可：GeoLite2 需免费账号，使用与再分发受 MaxMind EULA 约束，界面与文档保留 `GeoLite2 data created by MaxMind, available from https://www.maxmind.com`。对方有每日下载次数限制，界面文案明说"点一次就够"。
 
 ### 6.8.5 API
