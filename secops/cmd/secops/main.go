@@ -769,8 +769,14 @@ func geoBuild(args []string) int {
 				entries = append(entries, t)
 			}
 		}
+		// 同一列序既可能来自 DB-IP，也可能来自在线下载的 GeoLite2 转换结果；
+		// 来源标签不能写死，否则界面上会误导成"DB-IP"。
+		source := "DB-IP City Lite (CC BY 4.0)"
+		if strings.Contains(strings.ToLower(filepath.Base(*csvPath)), "geolite2") {
+			source = "MaxMind GeoLite2 Country"
+		}
 		st.Geo[*key] = store.GeoState{Key: *key, Mode: b.cfg.Geo.Mode,
-			Source: "DB-IP City Lite (CC BY 4.0)", BuiltAt: time.Now().UTC(), Entries: entries}
+			Source: source, BuiltAt: time.Now().UTC(), Entries: entries}
 		if err := st.Save(b.p.StatePath); err != nil {
 			return die(err)
 		}

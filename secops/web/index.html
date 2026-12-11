@@ -1435,6 +1435,10 @@ async function loadIntel() {
   for (const f of r.feeds) box.appendChild(intelCard(f));
 }
 
+// 下载成功后要刷新状态卡；直接把消息写进旧节点会被 loadGeo() 重建覆盖，
+// 所以用一次性 flash 消息带到新卡片上。
+let geoFlash = null;
+
 function geoCard(g) {
   const card = document.createElement('div');
   card.className = 'rptcard';
@@ -1506,10 +1510,16 @@ function geoCard(g) {
 
   const msg = document.createElement('div');
   msg.style.cssText = 'margin-top:8px;font-size:12.5px;color:var(--muted)';
-  msg.textContent = g.has_key ? '凭据已保存（只显示尾 4 位）· 点一次下载就够，别反复点（对方有每日次数限制）'
-                              : '还没有 key：先注册，把 License Key 粘回来';
-  if (!g.enabled) msg.textContent = 'GeoIP 已在管理台关闭：先在上方打开开关';
-  else if (g.source === 'local') msg.textContent = '当前数据源是本地 CSV：不允许在线下载，直接使用本机库文件';
+  if (geoFlash) {
+    msg.style.color = geoFlash.color;
+    msg.textContent = geoFlash.text;
+    geoFlash = null;
+  } else {
+    msg.textContent = g.has_key ? '凭据已保存（只显示尾 4 位）· 点一次下载就够，别反复点（对方有每日次数限制）'
+                                : '还没有 key：先注册，把 License Key 粘回来';
+    if (!g.enabled) msg.textContent = 'GeoIP 已在管理台关闭：先在上方打开开关';
+    else if (g.source === 'local') msg.textContent = '当前数据源是本地 CSV：不允许在线下载，直接使用本机库文件';
+  }
   card.appendChild(msg);
 
   btn.onclick = async () => {
@@ -1530,14 +1540,13 @@ function geoCard(g) {
       const r = await api('/api/v1/geo/download', { method: 'POST', json: true, body: '{}' });
       const secs = ((Date.now() - t0) / 1000).toFixed(1);
       const mb = ((r.size_bytes || 0) / 1048576).toFixed(1);
-      let t = '完成（' + secs + ' 秒）：库版本 ' + (r.build_date || '未知')
+      let t = '完成（' + secs + ' 秒）：库已装好，版本 ' + (r.build_date || '未知')
         + ' · ' + mb + ' MB · ' + r.blocks + ' 个网段'
         + ' · 已生成集合 ' + (r.built_count || 0) + ' 个';
       const ks = Object.keys(r.matches || {});
       if (ks.length) t += '（' + ks.map(k => k + '(' + r.matches[k] + ')').join('、') + '）';
       if ((r.warnings || []).length) t += '　提示：' + r.warnings.join('；');
-      msg.style.color = 'var(--accent)';
-      msg.textContent = t;
+      geoFlash = { color: 'var(--accent)', text: t };
       await loadGeo();
     } catch (e) {
       const m = String((e && e.message) || e);
