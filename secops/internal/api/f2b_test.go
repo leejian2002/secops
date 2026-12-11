@@ -25,6 +25,11 @@ func TestF2BStatusListsTemplates(t *testing.T) {
 	if v.JailDir == "" || v.FilterDir == "" {
 		t.Fatal("status 应回显 jail_dir/filter_dir")
 	}
+	for _, tpl := range v.Templates {
+		if strings.TrimSpace(tpl.Desc) == "" {
+			t.Fatalf("模板 %s 缺少用途说明（界面要显示「说明」列）", tpl.Name)
+		}
+	}
 }
 
 func TestF2BJailDryRunAndValidation(t *testing.T) {

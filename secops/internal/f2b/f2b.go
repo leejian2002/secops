@@ -29,6 +29,9 @@ type Params struct {
 	Port     string `json:"port"`
 	Action   string `json:"action"`
 	Enabled  bool   `json:"enabled"`
+	// Desc 是给管理台看的一句用途说明：具体到"看哪份日志、命中什么行为"，
+	// 不写"安全防护"这类空话。不参与渲染，只随模板列表回显。
+	Desc string `json:"desc,omitempty"`
 }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
@@ -102,34 +105,45 @@ func Render(p Params, now string) (string, error) {
 func Templates() map[string]Params {
 	return map[string]Params{
 		"sshd": {Name: "sshd", Filter: "sshd", LogPath: "/var/log/auth.log",
-			MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "ssh", Enabled: true},
+			MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "ssh", Enabled: true,
+			Desc: "auth.log 里同一 IP 10 分钟内 5 次 sshd 认证失败（Failed password / Invalid user）→ 只封 22 端口 1 小时"},
 		"sshd-ddos": {Name: "sshd-ddos", Filter: "sshd-ddos", LogPath: "/var/log/auth.log",
-			MaxRetry: 20, FindTime: 300, BanTime: 7200, Port: "ssh", Enabled: false},
+			MaxRetry: 20, FindTime: 300, BanTime: 7200, Port: "ssh", Enabled: false,
+			Desc: "auth.log 里 5 分钟内失败 ≥20 次的 SSH 密集爆破（含同一 IP 轮换用户名）→ 封 2 小时；需发行版自带 filter.d/sshd-ddos.conf"},
 		"nginx-http-auth": {Name: "nginx-http-auth", Filter: "nginx-http-auth",
-			LogPath: "/var/log/nginx/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false},
+			LogPath: "/var/log/nginx/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false,
+			Desc: "error.log 里 nginx basic auth 连续 401（user not found / password mismatch）→ 10 分钟 5 次封 1 小时，80/443"},
 		"nginx-botsearch": {Name: "nginx-botsearch", Filter: "nginx-botsearch",
-			LogPath: "/var/log/nginx/access.log", MaxRetry: 10, FindTime: 600, BanTime: 7200, Port: "http,https", Enabled: false},
+			LogPath: "/var/log/nginx/access.log", MaxRetry: 10, FindTime: 600, BanTime: 7200, Port: "http,https", Enabled: false,
+			Desc: "access.log 里扫描器探测敏感路径（/.git、/.env、/wp-login.php、/phpmyadmin 等返回 404）→ 10 分钟 10 次封 2 小时"},
 		"nginx-limit-req": {Name: "nginx-limit-req", Filter: "nginx-limit-req",
-			LogPath: "/var/log/nginx/error.log", MaxRetry: 10, FindTime: 300, BanTime: 3600, Port: "http,https", Enabled: false},
+			LogPath: "/var/log/nginx/error.log", MaxRetry: 10, FindTime: 300, BanTime: 3600, Port: "http,https", Enabled: false,
+			Desc: "error.log 里触发 limit_req 限流（\"limiting requests, excess: ...\"）→ 5 分钟 10 次封 1 小时；需 nginx 先配 limit_req_zone"},
 		"wordpress-auth": {Name: "wordpress-auth", Filter: "wordpress-auth",
-			LogPath: "/var/log/nginx/access.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false},
+			LogPath: "/var/log/nginx/access.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false,
+			Desc: "access.log 里对 POST /wp-login.php 的登录爆破（返回 200/302）→ 10 分钟 5 次封 1 小时"},
 		"postfix-sasl": {Name: "postfix-sasl", Filter: "postfix-sasl",
-			LogPath: "/var/log/mail.log", MaxRetry: 5, FindTime: 600, BanTime: 7200, Port: "smtp,ssmtp", Enabled: false},
+			LogPath: "/var/log/mail.log", MaxRetry: 5, FindTime: 600, BanTime: 7200, Port: "smtp,ssmtp", Enabled: false,
+			Desc: "mail.log 里 Postfix SASL 认证失败（\"SASL LOGIN authentication failed\"）→ 10 分钟 5 次封 2 小时，25/465"},
 		"mysql-auth": {Name: "mysql-auth", Filter: "mysqld-auth",
-			LogPath: "/var/log/mysql/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "3306", Enabled: false},
+			LogPath: "/var/log/mysql/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "3306", Enabled: false,
+			Desc: "MySQL error.log 里登录失败（\"Access denied for user\"）→ 10 分钟 5 次封 1 小时，只封 3306"},
 
 		// --- 自建：漏扫路径指纹（长封，置信度高）---
 		"nginx-secops-scan": {Name: "nginx-secops-scan", Filter: "nginx-secops-scan",
 			LogPath: "/var/log/nginx/access.secops.log", MaxRetry: 6, FindTime: 300, BanTime: 86400,
-			Port: "http,https", Action: "nftables-multiport", Enabled: false},
+			Port: "http,https", Action: "nftables-multiport", Enabled: false,
+			Desc: "自建：access.secops.log 里漏扫指纹（/.env、/.git/config、/actuator、/swagger-ui、/nacos 等返回 4xx/5xx）→ 5 分钟 6 次封 24 小时"},
 		// --- 自建：蜜罐禁区（maxretry=1，零误报，超长封）---
 		"nginx-secops-trap": {Name: "nginx-secops-trap", Filter: "nginx-secops-trap",
 			LogPath: "/var/log/nginx/secops-trap.log", MaxRetry: 1, FindTime: 86400, BanTime: 2592000,
-			Port: "http,https", Action: "nftables-multiport", Enabled: false},
+			Port: "http,https", Action: "nftables-multiport", Enabled: false,
+			Desc: "自建：secops-trap.log 里蜜罐禁区被访问（/secops-trap、/.secops-canary；正常用户与善意爬虫都不该碰）→ 命中 1 次即封 30 天"},
 		// --- 自建：伪造/低级 UA（短封，只做降噪）---
 		"nginx-secops-badbot": {Name: "nginx-secops-badbot", Filter: "nginx-secops-badbot",
 			LogPath: "/var/log/nginx/access.secops.log", MaxRetry: 10, FindTime: 600, BanTime: 3600,
-			Port: "http,https", Action: "nftables-multiport", Enabled: false},
+			Port: "http,https", Action: "nftables-multiport", Enabled: false,
+			Desc: "自建：access.secops.log 里扫描器 UA（sqlmap、nikto、nuclei、zgrab、python-requests 等）拿到 4xx → 10 分钟 10 次封 1 小时（UA 可伪造，只做降噪）"},
 	}
 }
 

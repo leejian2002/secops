@@ -56,10 +56,13 @@
   /* 宽表格：让容器自己横向滚动，避免操作列被窗口裁掉（grid 子项默认 min-width:auto） */
   main > section { min-width: 0; }
   .tablewrap { width: 100%; overflow-x: auto; }
-  .f2btable { min-width: 960px; }
+  .f2btable { min-width: 1120px; }
   .f2btable th, .f2btable td { white-space: nowrap; }
   .f2btable th.ops, .f2btable td.ops { text-align: right; }
   .f2btable td.ops button { margin-left: 6px; white-space: nowrap; }
+  /* 说明列允许换行：一句用途说明比路径长，硬 nowrap 会把表格撑得过宽 */
+  .f2btable td.f2bdesc { white-space: normal; min-width: 300px; max-width: 380px;
+        color: var(--muted); line-height: 1.5; }
   .rptch { display: flex; gap: 12px; flex-wrap: wrap; }
   .rptch label { margin: 0; color: var(--text); }
   .iplist { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow: auto; font-size: 12.5px; }
@@ -1781,7 +1784,7 @@ function renderF2BTemplates(v) {
   const t = document.createElement('table');
   t.className = 'iptable f2btable';
   const head = document.createElement('tr');
-  for (const h of ['模板', 'filter', '日志', '阈值（重试/窗口/封禁）', '文件', '状态', '操作']) {
+  for (const h of ['模板', 'filter', '说明', '日志', '阈值（重试/窗口/封禁）', '文件', '状态', '操作']) {
     const th = document.createElement('th');
     th.textContent = h;
     if (h === '操作') th.className = 'ops';
@@ -1792,14 +1795,15 @@ function renderF2BTemplates(v) {
     const tr = document.createElement('tr');
     const cur = p.jail_present ? p.current_enabled : p.enabled;
     const cells = [
-      p.name, p.filter, p.logpath,
+      p.name, p.filter, p.desc || '', p.logpath,
       p.maxretry + ' / ' + p.findtime + 's / ' + p.bantime + 's',
       p.jail_present ? '已写入' : (p.filter_present ? '未写入' : 'filter 缺失'),
       cur ? '启用' : '停用'
     ];
     cells.forEach((x, i) => {
       const td = document.createElement('td'); td.textContent = x || '';
-      if (i === 5) td.className = cur ? 'ok' : 'warn';
+      if (i === 2) td.className = 'f2bdesc';
+      if (i === 6) td.className = cur ? 'ok' : 'warn';
       tr.appendChild(td);
     });
     const ops = document.createElement('td');

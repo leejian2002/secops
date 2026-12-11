@@ -1408,8 +1408,13 @@ secops ai promote <id> --yes
 
 - 宽表统一放进 `.tablewrap`（`overflow-x: auto`），窗口窄时横向滚动而不是被裁掉；
   `main > section { min-width: 0 }` 修正 grid 子项默认 `min-width: auto` 导致的整块溢出。
-- 模板表与 jail 表加 `.f2btable`：`min-width: 960px`、单元格 `white-space: nowrap`，
+- 模板表与 jail 表加 `.f2btable`：`min-width: 1120px`、单元格 `white-space: nowrap`，
   「操作」列右对齐、按钮不换行、不压缩。
+- 新增「说明」列：11 个模板各一句用途说明，必须具体到**看哪份日志、命中什么行为、封多久**，
+  例如 sshd「auth.log 里同一 IP 10 分钟内 5 次认证失败 → 只封 22 端口 1 小时」、
+  nginx-secops-trap「secops-trap.log 里蜜罐禁区被访问 → 命中 1 次即封 30 天」。
+  说明来自 `f2b.Params.Desc`（与模板同源，CLI/API/界面一致），单测强制非空、必须包含对应日志
+  文件名、且禁止「安全防护」这类空话；该列允许换行（`white-space: normal`），不撑宽表格。
 - dev-122 实测：960px 视口下「预览/启用」完整可见；容器 `scrollWidth 960 > clientWidth 837`，
   出现底部横向滚动条。
 

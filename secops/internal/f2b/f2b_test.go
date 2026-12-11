@@ -73,6 +73,29 @@ func TestAllTemplatesRender(t *testing.T) {
 	}
 }
 
+func TestTemplatesHaveDescriptions(t *testing.T) {
+	// 管理台要显示"这个 filter 到底防什么"，所以每个模板都必须有一句
+	// 具体到"看哪份日志、命中什么行为"的说明，而不是空话。
+	if len(Templates()) != 11 {
+		t.Fatalf("模板数应为 11，实际 %d", len(Templates()))
+	}
+	for name, p := range Templates() {
+		desc := strings.TrimSpace(p.Desc)
+		if len([]rune(desc)) < 20 {
+			t.Errorf("%s 的说明太短（%d 字）：%q", name, len([]rune(desc)), desc)
+			continue
+		}
+		if base := filepath.Base(p.LogPath); !strings.Contains(desc, base) {
+			t.Errorf("%s 的说明没点出日志文件 %s：%q", name, base, desc)
+		}
+		for _, empty := range []string{"安全防护", "保护服务器", "提高安全性"} {
+			if strings.Contains(desc, empty) {
+				t.Errorf("%s 的说明是空话 %q：%q", name, empty, desc)
+			}
+		}
+	}
+}
+
 func TestScanTemplatesUseBanAction(t *testing.T) {
 	// 三条漏扫/爬虫规则必须显式指定 nftables，避免与 secops 的 inet secops 表混淆成 iptables
 	for _, n := range []string{"nginx-secops-scan", "nginx-secops-trap", "nginx-secops-badbot"} {
