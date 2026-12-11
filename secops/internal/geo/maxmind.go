@@ -67,7 +67,7 @@ func Download(ctx context.Context, a Account, edition string) ([]byte, error) {
 	client := &http.Client{Timeout: 180 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("连接 MaxMind 失败（网络/DNS/代理不通）：%w", err)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -76,7 +76,13 @@ func Download(ctx context.Context, a Account, edition string) ([]byte, error) {
 		return nil, fmt.Errorf("MaxMind 返回 %d：Account ID 或许可证密钥不对（也可能该 key 已停用）", resp.StatusCode)
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("MaxMind 返回 404：edition %q 不可下载（免费账号通常只有 GeoLite2-*-CSV）", edition)
+	case http.StatusTooManyRequests:
+		return nil, fmt.Errorf("MaxMind 返回 429：下载次数用尽或请求过快（免费账号有每日次数限制），请明天再试")
 	default:
+		snippet := readSnippet(resp.Body, 300)
+		if snippet != "" {
+			return nil, fmt.Errorf("MaxMind 返回 HTTP %d：%s", resp.StatusCode, snippet)
+		}
 		return nil, fmt.Errorf("MaxMind 返回 HTTP %d", resp.StatusCode)
 	}
 	// 压缩包约几 MB；给 200MiB 上限，防止对方异常时把磁盘写满
@@ -231,6 +237,18 @@ func ConvertZip(zipBytes []byte) ([]byte, int, string, error) {
 		return nil, 0, "", fmt.Errorf("解析出 0 条网段，包结构与预期不符")
 	}
 	return out.Bytes(), written, buildDate, nil
+}
+
+// readSnippet 取错误响应体的一小段，便于在界面给出可操作提示（不用于成功路径）。
+func readSnippet(r io.Reader, max int) string {
+	b, _ := io.ReadAll(io.LimitReader(r, int64(max)))
+	s := strings.TrimSpace(string(b))
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > max {
+		s = s[:max]
+	}
+	return s
 }
 
 func readZipFile(zr *zip.Reader, name string) ([]byte, error) {

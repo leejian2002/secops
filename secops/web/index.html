@@ -400,6 +400,8 @@
     <p style="color:var(--muted);margin:10px 0 0">
       地理封禁要先有一份国家归属库。GeoLite2 是免费的，但<b>必须你自己注册</b>——我们不代持账号、也不内置任何人的 key。
       下载后会在本机解包、转成 secops 自己的 CSV，再按 <code>geo.countries</code> 里点名的国家生成集合。
+      本程序使用官方 <b>CSV 包</b>转换（不引入 .mmdb 第三方库），在线库固定写在
+      <code>/var/lib/secops/geo/geolite2-country.csv</code>；<code>geo.data_file</code> 只是本地库备用路径。
       使用与再分发受 MaxMind EULA 约束，界面与文档需保留署名。
     </p>
   </section>
@@ -1449,9 +1451,17 @@ function geoCard(g) {
   const stat = document.createElement('div');
   stat.style.cssText = 'color:var(--muted);font-size:12.5px';
   stat.textContent = g.present
-    ? '库文件 ' + g.data_file + ' · ' + (g.size_bytes / 1048576).toFixed(1) + ' MB · ' + g.modified_at
+    ? '库文件 ' + g.data_file + ' · ' + (g.size_bytes / 1048576).toFixed(1) + ' MB · ' + (g.modified_at || '-')
     : '库文件 ' + g.data_file + '（还没下载）';
   card.appendChild(stat);
+
+  const paths = document.createElement('div');
+  paths.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
+  let pt = '在线库（GeoLite2 CSV）：' + g.managed_file
+    + (g.managed_present ? '（' + (g.managed_size / 1048576).toFixed(1) + ' MB）' : '（未下载）');
+  if (g.local_file && g.local_file !== g.managed_file) pt += ' · 本地库（备用）：' + g.local_file;
+  paths.textContent = pt;
+  card.appendChild(paths);
 
   const meta = document.createElement('div');
   meta.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
@@ -1507,28 +1517,39 @@ function geoCard(g) {
     const accountId = acc.value.trim();
     if (!key && !g.has_key) { alert('先粘 License Key'); return; }
     btn.disabled = true;
+    btn.textContent = '下载中…';
     msg.style.color = 'var(--muted)';
-    msg.textContent = '下载中（几 MB，最长等 4 分钟）…';
+    msg.textContent = '正在保存凭据并下载（GeoLite2 约几十 MB，最长等 4 分钟）…';
     try {
       if (key) {
         await api('/api/v1/geo/key', { method: 'POST', json: true,
           body: JSON.stringify({ account_id: accountId, license_key: key }) });
         inp.value = '';
       }
+      const t0 = Date.now();
       const r = await api('/api/v1/geo/download', { method: 'POST', json: true, body: '{}' });
-      let t = '完成：' + r.blocks + ' 个网段，库版本 ' + (r.build_date || '未知');
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      const mb = ((r.size_bytes || 0) / 1048576).toFixed(1);
+      let t = '完成（' + secs + ' 秒）：库版本 ' + (r.build_date || '未知')
+        + ' · ' + mb + ' MB · ' + r.blocks + ' 个网段'
+        + ' · 已生成集合 ' + (r.built_count || 0) + ' 个';
       const ks = Object.keys(r.matches || {});
-      if (ks.length) t += '；已生成集合 ' + ks.map(k => k + '(' + r.matches[k] + ')').join('、');
+      if (ks.length) t += '（' + ks.map(k => k + '(' + r.matches[k] + ')').join('、') + '）';
       if ((r.warnings || []).length) t += '　提示：' + r.warnings.join('；');
       msg.style.color = 'var(--accent)';
       msg.textContent = t;
       await loadGeo();
-      btn.disabled = false;
     } catch (e) {
+      const m = String((e && e.message) || e);
+      let t = '下载失败：' + m;
+      if (/Failed to fetch|NetworkError|Load failed/i.test(m)) {
+        t += '（请求中断或超时；若后台其实已完成，点「刷新」看是否已装库）';
+      }
       msg.style.color = 'var(--danger)';
-      msg.textContent = '失败：' + e.message;
-      btn.disabled = false;
+      msg.textContent = t;
     }
+    btn.textContent = '③ 保存并下载';
+    btn.disabled = false;
   };
   return card;
 }

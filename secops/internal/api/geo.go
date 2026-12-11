@@ -28,23 +28,30 @@ type geoStatus struct {
 	Enabled     bool   `json:"enabled"`
 	Source      string `json:"source"`
 	// DownloadAllowed 表示当前开关/数据源组合下是否允许走 MaxMind 在线下载。
-	DownloadAllowed bool     `json:"download_allowed"`
-	HasKey          bool     `json:"has_key"`
-	KeyHint         string   `json:"key_hint"`
-	AccountID       string   `json:"account_id"`
-	Edition         string   `json:"edition"`
-	DataFile        string   `json:"data_file"`
-	InstallPath     string   `json:"install_path"`
-	Present         bool     `json:"present"`
-	SizeBytes       int64    `json:"size_bytes"`
-	ModifiedAt      string   `json:"modified_at"`
-	Countries       []string `json:"countries"`
-	Granularity     string   `json:"granularity"`
-	Mode            string   `json:"mode"`
-	BuiltKeys       []string `json:"built_keys"`
+	DownloadAllowed bool   `json:"download_allowed"`
+	HasKey          bool   `json:"has_key"`
+	KeyHint         string `json:"key_hint"`
+	AccountID       string `json:"account_id"`
+	Edition         string `json:"edition"`
+	// DataFile 是当前实际生效的库（auto 且已下载时优先在线产物）。
+	DataFile    string `json:"data_file"`
+	InstallPath string `json:"install_path"`
+	// ManagedFile 是在线下载固定写入的位置；LocalFile 是 config 里的本地库（可能为空或不存在）。
+	ManagedFile    string   `json:"managed_file"`
+	ManagedPresent bool     `json:"managed_present"`
+	ManagedSize    int64    `json:"managed_size"`
+	LocalFile      string   `json:"local_file,omitempty"`
+	Present        bool     `json:"present"`
+	SizeBytes      int64    `json:"size_bytes"`
+	ModifiedAt     string   `json:"modified_at"`
+	Countries      []string `json:"countries"`
+	Granularity    string   `json:"granularity"`
+	Mode           string   `json:"mode"`
+	BuiltKeys      []string `json:"built_keys"`
 }
 
 func (s *Server) geoStatusView() geoStatus {
+	managed := config.GeoDataFile(s.Paths.StateDir)
 	v := geoStatus{
 		RegisterURL:     geo.RegisterURL,
 		LicenseURL:      geo.LicenseURL,
@@ -54,7 +61,9 @@ func (s *Server) geoStatusView() geoStatus {
 		DownloadAllowed: s.Cfg.GeoEnabled() && s.Cfg.Geo.Source != "local",
 		Edition:         "GeoLite2-Country-CSV",
 		DataFile:        s.geoFile(),
-		InstallPath:     config.GeoDataFile(s.Paths.StateDir),
+		InstallPath:     managed,
+		ManagedFile:     managed,
+		LocalFile:       s.Cfg.Geo.DataFile,
 		Countries:       s.Cfg.Geo.Countries,
 		Granularity:     s.Cfg.Geo.Granularity,
 		Mode:            s.Cfg.Geo.Mode,
@@ -67,7 +76,12 @@ func (s *Server) geoStatusView() geoStatus {
 			v.Edition = m.Edition
 		}
 	}
-	if fi, err := os.Stat(v.DataFile); err == nil {
+	// 在线下载固定写 managed；本地库是 config.geo.data_file，两者不能混为一个判断。
+	if fi, err := os.Stat(managed); err == nil && fi.Size() > 0 {
+		v.ManagedPresent = true
+		v.ManagedSize = fi.Size()
+	}
+	if fi, err := os.Stat(v.DataFile); err == nil && fi.Size() > 0 {
 		v.Present = true
 		v.SizeBytes = fi.Size()
 		v.ModifiedAt = fi.ModTime().Format(time.RFC3339)
@@ -82,16 +96,28 @@ func (s *Server) geoStatusView() geoStatus {
 
 // geoFile 是"当前配置下实际使用的数据文件"，只用于展示与比对。
 //
-// source=maxmind 时只看本程序托管的那份；local/auto 优先用 config.json 里指向的库
-// （DB-IP City Lite 等），没配才回退到托管路径。
+// source=maxmind 时只看本程序托管的那份；source=local 用 config 里指向的本地库；
+// source=auto 时优先用已经下载好的托管库（否则会出现"下载成功但仍显示未装库"），
+// 没有再回退到 config.geo.data_file（DB-IP City Lite 等）。
 func (s *Server) geoFile() string {
-	if s.Cfg.Geo.Source == "maxmind" {
-		return config.GeoDataFile(s.Paths.StateDir)
+	managed := config.GeoDataFile(s.Paths.StateDir)
+	switch s.Cfg.Geo.Source {
+	case "maxmind":
+		return managed
+	case "local":
+		if s.Cfg.Geo.DataFile != "" {
+			return s.Cfg.Geo.DataFile
+		}
+		return managed
+	default: // auto
+		if fi, err := os.Stat(managed); err == nil && fi.Size() > 0 {
+			return managed
+		}
+		if s.Cfg.Geo.DataFile != "" {
+			return s.Cfg.Geo.DataFile
+		}
+		return managed
 	}
-	if s.Cfg.Geo.DataFile != "" {
-		return s.Cfg.Geo.DataFile
-	}
-	return config.GeoDataFile(s.Paths.StateDir)
 }
 
 func (s *Server) handleGeoStatus(w http.ResponseWriter, r *http.Request) {
@@ -144,15 +170,17 @@ func (s *Server) handleGeoKey(w http.ResponseWriter, r *http.Request) {
 }
 
 type geoDownloadResp struct {
-	OK        bool              `json:"ok"`
-	Path      string            `json:"path"`
-	Blocks    int               `json:"blocks"`
-	BuildDate string            `json:"build_date"`
-	Matches   map[string]int    `json:"matches"`
-	Built     []string          `json:"built"`
-	Warnings  []string          `json:"warnings,omitempty"`
-	Attrib    string            `json:"attribution"`
-	Extra     map[string]string `json:"extra,omitempty"`
+	OK         bool              `json:"ok"`
+	Path       string            `json:"path"`
+	SizeBytes  int64             `json:"size_bytes"`
+	Blocks     int               `json:"blocks"`
+	BuildDate  string            `json:"build_date"`
+	Matches    map[string]int    `json:"matches"`
+	Built      []string          `json:"built"`
+	BuiltCount int               `json:"built_count"`
+	Warnings   []string          `json:"warnings,omitempty"`
+	Attrib     string            `json:"attribution"`
+	Extra      map[string]string `json:"extra,omitempty"`
 }
 
 func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
@@ -202,9 +230,13 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 
 	resp := geoDownloadResp{OK: true, Path: path, Blocks: blocks, BuildDate: buildDate,
 		Matches: map[string]int{}, Attrib: geo.Attribution}
+	if fi, err := os.Stat(path); err == nil {
+		resp.SizeBytes = fi.Size()
+	}
 	if s.Cfg.Geo.DataFile != "" && s.Cfg.Geo.DataFile != installTo {
-		resp.Warnings = append(resp.Warnings, "config 里 geo.data_file 指向 "+s.Cfg.Geo.DataFile+
-			"，与本次下载的库不同；geo 集合已按新库生成，若还要用 CLI 读 CSV，把 data_file 改成 "+installTo+" 或直接留空")
+		// auto 模式下在线库已经优先；本地库保留但不影响本次结果，只做提示。
+		resp.Warnings = append(resp.Warnings, "本地库 "+s.Cfg.Geo.DataFile+
+			" 仍保留，但 auto 模式会优先使用本次下载的 "+installTo)
 	}
 
 	// 配置里已经点名要封哪些国家，就顺手把集合生成好；没点名只装库。
@@ -245,6 +277,7 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 		resp.Warnings = append(resp.Warnings,
 			"策略里还没勾选国家：库已装好，在 config.json 的 geo.countries 里写上国家代码，再点一次下载即生成集合")
 	}
+	resp.BuiltCount = len(resp.Built)
 	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.download", Target: "maxmind", Result: "ok",
 		Detail: map[string]any{"blocks": blocks, "build_date": buildDate, "built": resp.Built}})
 	writeJSON(w, http.StatusOK, resp)

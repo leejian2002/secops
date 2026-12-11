@@ -157,7 +157,10 @@ func cmdWeb(args []string) int {
 		Handler:           h.securityHeaders(h.routes()),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		// GeoLite2 在线下载在守护进程侧最长等 4 分钟；这里必须比它大，
+		// 否则浏览器会在 60 秒被掐断，界面只看到"失败"而文件其实已落盘。
+		WriteTimeout: 6 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
 	}
 	setup := "已完成"
 	if !users.HasUsers() {
