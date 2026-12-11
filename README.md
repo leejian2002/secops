@@ -61,8 +61,12 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
 - AI 规则工厂（2026-12-11）：新增 OpenAI Chat Completions 兼容接入（同一套代码可指讯飞星火 MaaS
   `/v2/chat/completions`）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、
   log-only 影子期与人工 `approve`/`promote`，生成与确认全过程写哈希链审计，**绝不自动 fw apply**。
-  key 只从仓库外文件或环境变量读取，缺失即报错。dev-122 上 `make check` 全绿；单测用 httptest 桩覆盖
-  成功/格式错误/超时/429 限流/危险规则拒绝。**未用真实模型 key 调用，也未在装 fail2ban 的机器上验证真实写盘**，
+  key 优先级为「管理台保存（数据目录 0600）> 环境变量 > 仓库外文件」，缺失即报错。
+  Web 管理台新增 AI 模型接入表单（协议 / Base URL / Key / 模型列表）与「测试连接」：
+  测试用最小请求展示状态码、耗时与返回模型，区分 401/403、404（星火 `/v2` 提示）、429、超时与连接失败；
+  保存与测试都不回显 key，审计只记协议 / Base URL 主机名 / 模型。dev-122 上 `make check` 全绿；
+  单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则拒绝，以及 Web 配置与测试连接各错误分支。
+  **未用真实模型 key 调用（OpenAI/星火真实厂商调用未验证），也未在装 fail2ban 的机器上验证真实写盘**，
   详见 `secops/README.md` 6.16。
 - AV 真机（Ubuntu 24.04 / ClamAV 1.5.4）：`av install` 实装成功；EICAR 命中→隔离→webhook 告警、
   以及 `RunDue` 增量调度路径均实跑通过（命中链路用真实 clamscan + 本机最小签名库，官方库因带宽
