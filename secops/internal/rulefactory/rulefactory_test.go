@@ -1,0 +1,313 @@
+package rulefactory
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"secops/internal/audit"
+	"secops/internal/f2b"
+	"secops/internal/llm"
+)
+
+func validDraft() Draft {
+	return Draft{
+		Kind:        KindFail2banFilter,
+		Name:        "secops-ai-nginx-scan",
+		LogSource:   "nginx",
+		LogPath:     "/var/log/nginx/access.log",
+		FailRegex:   `^<HOST> - - \[.*\] "GET /wp-login\.php HTTP/[0-9.]+" (?:404|403)`,
+		DatePattern: `^[^\[]*\[({DATE})`,
+		Jail:        Jail{MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https"},
+		Rationale:   "检测 wp-login 探测请求，只匹配 4xx",
+	}
+}
+
+func TestParseValid(t *testing.T) {
+	b, _ := json.Marshal(validDraft())
+	d, err := Parse(string(b))
+	if err != nil {
+		t.Fatalf("合法草案不应被拒绝: %v", err)
+	}
+	if d.Name != "secops-ai-nginx-scan" {
+		t.Fatalf("解析结果错误: %+v", d)
+	}
+}
+
+func TestParseRejectsUnknownField(t *testing.T) {
+	b := []byte(`{
+		"kind":"fail2ban_filter","name":"secops-ai-x","log_source":"nginx",
+		"log_path":"/var/log/nginx/access.log",
+		"failregex":"^<HOST> - 1 \"GET /wp-login.php\" 404",
+		"datepattern":"^[^\\[]*\\[({DATE})",
+		"jail":{"maxretry":5,"findtime":600,"bantime":3600},
+		"rationale":"x","unknown_field":"boom"
+	}`)
+	if _, err := Parse(string(b)); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("未知字段必须拒绝，实际 %v", err)
+	}
+}
+
+func TestParseRejectsMarkdownFence(t *testing.T) {
+	raw := "```json\n" + `{"kind":"fail2ban_filter"}` + "\n```"
+	if _, err := Parse(raw); err == nil {
+		t.Fatal("Markdown 代码块必须拒绝（不做猜意图的容错）")
+	}
+}
+
+func TestParseRejectsDangerousRegex(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*Draft)
+		want string
+	}{
+		{"嵌套量词", func(d *Draft) { d.FailRegex = `^<HOST> - GET /(a+)+$"` }, "嵌套重复量词"},
+		{"双层嵌套量词", func(d *Draft) { d.FailRegex = `^<HOST> - GET /((a+))+$"` }, "嵌套重复量词"},
+		{"择一分支量词", func(d *Draft) { d.FailRegex = `^<HOST> - GET /(a|aa)+$"` }, "择一分支"},
+		{"反向引用", func(d *Draft) { d.FailRegex = `^<HOST> - GET /\1$"` }, "反向引用"},
+		{"环视", func(d *Draft) { d.FailRegex = `^<HOST> - GET (?=x).*$"` }, "扩展"},
+		{"匹配一切", func(d *Draft) { d.FailRegex = `^<HOST>.*$` }, "匹配一切"},
+		{"未锚定", func(d *Draft) { d.FailRegex = `<HOST> - GET /wp-login` }, "锚定"},
+		{"没有HOST", func(d *Draft) { d.FailRegex = `^1\.2\.3\.4 - GET /wp-login` }, "<HOST>"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := validDraft()
+			c.mut(&d)
+			if err := d.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("应拒绝（含 %q），实际 %v", c.want, err)
+			}
+		})
+	}
+}
+
+func TestValidateBounds(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*Draft)
+		ok   bool
+	}{
+		{"合法基线", func(*Draft) {}, true},
+		{"maxretry=0", func(d *Draft) { d.Jail.MaxRetry = 0 }, false},
+		{"maxretry=101", func(d *Draft) { d.Jail.MaxRetry = 101 }, false},
+		{"findtime=5", func(d *Draft) { d.Jail.FindTime = 5 }, false},
+		{"bantime=30", func(d *Draft) { d.Jail.BanTime = 30 }, false},
+		{"log 在 /var/log 外", func(d *Draft) { d.LogPath = "/etc/passwd" }, false},
+		{"log 含 ..", func(d *Draft) { d.LogPath = "/var/log/../etc/passwd" }, false},
+		{"datepattern 缺 {DATE}", func(d *Draft) { d.DatePattern = `^\d{4}` }, false},
+		{"name 无前缀", func(d *Draft) { d.Name = "nginx-scan" }, false},
+		{"bad kind", func(d *Draft) { d.Kind = "nft_rules" }, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := validDraft()
+			c.mut(&d)
+			err := d.Validate()
+			if (err == nil) != c.ok {
+				t.Fatalf("期望 ok=%v，实际 err=%v", c.ok, err)
+			}
+		})
+	}
+}
+
+func TestSanitizeLog(t *testing.T) {
+	in := strings.Join([]string{
+		`1.2.3.4 - - [01/Jan/2026:00:00:00 +0800] "GET /x?token=abc123 HTTP/1.1" 404 12 "-" "curl"`,
+		`2001:db8::42 - admin@example.com "Authorization: Bearer abcdef"`,
+	}, "\n")
+	out, n := SanitizeLog(in, 10)
+	if n != 2 {
+		t.Fatalf("行数错误: %d", n)
+	}
+	for _, bad := range []string{"1.2.3.4", "2001:db8::42", "admin@example.com", "abc123", "abcdef"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("脱敏后仍含 %q:\n%s", bad, out)
+		}
+	}
+	if !strings.Contains(out, "198.51.100.7") || !strings.Contains(out, "user@example.com") {
+		t.Errorf("脱敏占位符缺失:\n%s", out)
+	}
+	// 行数上限
+	out2, n2 := SanitizeLog(strings.Repeat("x\n", 500), 3)
+	if n2 != 3 || strings.Count(out2, "\n") != 2 {
+		t.Fatalf("行数上限未生效: n=%d out=%q", n2, out2)
+	}
+}
+
+func TestGenerateSuccess(t *testing.T) {
+	body, _ := json.Marshal(validDraft())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + jsonString(string(body)) + `}}]}`))
+	}))
+	defer srv.Close()
+	client, err := llm.New(srv.URL, "stub-model", "stub-key", time.Second, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	lg, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateCalls := 0
+	rec, err := Generate(context.Background(), Options{
+		Client: client, Audit: lg, StateDir: dir, Actor: "test",
+		Now: func() time.Time { return time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC) },
+		DryRun: func(logPath, filterFile string) (f2b.DryRunResult, error) {
+			gateCalls++
+			if logPath != "/tmp/sample.log" {
+				t.Fatalf("干跑日志路径错误: %s", logPath)
+			}
+			b, _ := os.ReadFile(filterFile)
+			if !strings.Contains(string(b), "failregex = ^<HOST>") {
+				t.Fatalf("临时 filter 内容错误:\n%s", b)
+			}
+			return f2b.DryRunResult{Matched: 3, Missed: 10}, nil
+		},
+	}, Input{
+		LogSource: "nginx", LogPath: "/var/log/nginx/access.log",
+		Log:           []byte("1.2.3.4 - - \"GET /wp-login.php HTTP/1.1\" 404"),
+		DryRunLogPath: "/tmp/sample.log",
+	})
+	if err != nil {
+		t.Fatalf("生成失败: %v", err)
+	}
+	if gateCalls != 1 {
+		t.Fatalf("干跑应执行 1 次，实际 %d", gateCalls)
+	}
+	if rec.Status != StatusPending || rec.Gate.Matched != 3 || !rec.Gate.Passed {
+		t.Fatalf("记录状态错误: %+v", rec)
+	}
+	if _, err := LoadRecord(dir, rec.ID); err != nil {
+		t.Fatalf("草案未落盘: %v", err)
+	}
+	auditBytes, _ := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	if !strings.Contains(string(auditBytes), "ai.draft") || !strings.Contains(string(auditBytes), rec.ID) {
+		t.Fatalf("审计未写入:\n%s", auditBytes)
+	}
+}
+
+func TestGenerateRejectsMalformedOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"not a json"}}]}`))
+	}))
+	defer srv.Close()
+	rec, err := generateWithServer(t, srv.URL)
+	var rej *RejectedError
+	if !errors.As(err, &rej) {
+		t.Fatalf("格式错误应返回 RejectedError，实际 %v", err)
+	}
+	if rec.Status != StatusRejected || !strings.Contains(rec.Error, "拒绝") {
+		t.Fatalf("拒绝记录错误: %+v", rec)
+	}
+}
+
+func TestGenerateRejectsDangerousRule(t *testing.T) {
+	d := validDraft()
+	d.FailRegex = `^<HOST> - GET /(a+)+$`
+	body, _ := json.Marshal(d)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + jsonString(string(body)) + `}}]}`))
+	}))
+	defer srv.Close()
+	rec, err := generateWithServer(t, srv.URL)
+	var rej *RejectedError
+	if !errors.As(err, &rej) {
+		t.Fatalf("危险规则应返回 RejectedError，实际 %v", err)
+	}
+	if rec.Status != StatusRejected || !strings.Contains(rec.Error, "嵌套重复量词") {
+		t.Fatalf("危险规则拒绝原因错误: %+v", rec)
+	}
+}
+
+func TestGenerateRejectsZeroMatch(t *testing.T) {
+	body, _ := json.Marshal(validDraft())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + jsonString(string(body)) + `}}]}`))
+	}))
+	defer srv.Close()
+	client, err := llm.New(srv.URL, "stub", "key", time.Second, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := Generate(context.Background(), Options{
+		Client: client, StateDir: t.TempDir(), Actor: "test",
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 0, Missed: 5}, nil
+		},
+	}, Input{
+		LogSource: "nginx", LogPath: "/var/log/nginx/access.log",
+		Log:           []byte(`1.2.3.4 - - "GET /wp-login.php HTTP/1.1" 404`),
+		DryRunLogPath: "/tmp/sample.log",
+	})
+	var rej *RejectedError
+	if !errors.As(err, &rej) {
+		t.Fatalf("命中 0 条应返回 RejectedError，实际 %v", err)
+	}
+	if rec.Status != StatusRejected || !strings.Contains(rec.Error, "命中 0 条") {
+		t.Fatalf("命中 0 条拒绝原因错误: %+v", rec)
+	}
+}
+
+func TestGenerateRateLimited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"quota"}}`))
+	}))
+	defer srv.Close()
+	rec, err := generateWithServer(t, srv.URL)
+	if err == nil || !strings.Contains(err.Error(), "模型调用失败") {
+		t.Fatalf("限流应作为模型调用失败返回，实际 %v", err)
+	}
+	if rec.Status != StatusRejected {
+		t.Fatalf("限流也应落 rejected 记录: %+v", rec)
+	}
+}
+
+func TestGenerateTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	client, _ := llm.New(srv.URL, "m", "k", 40*time.Millisecond, 128)
+	_, err := Generate(context.Background(), Options{
+		Client: client, StateDir: dir, Actor: "test",
+		DryRun: func(string, string) (f2b.DryRunResult, error) { return f2b.DryRunResult{Matched: 1}, nil },
+	}, Input{LogSource: "nginx", LogPath: "/var/log/nginx/access.log", Log: []byte("x")})
+	if err == nil || !strings.Contains(err.Error(), "超时") {
+		t.Fatalf("超时应返回明确错误，实际 %v", err)
+	}
+}
+
+func generateWithServer(t *testing.T, url string) (Record, error) {
+	t.Helper()
+	client, err := llm.New(url, "stub", "key", time.Second, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	return Generate(context.Background(), Options{
+		Client: client, StateDir: dir, Actor: "test",
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 1, Missed: 2}, nil
+		},
+	}, Input{
+		LogSource: "nginx", LogPath: "/var/log/nginx/access.log",
+		Log:           []byte(`1.2.3.4 - - "GET /wp-login.php HTTP/1.1" 404`),
+		DryRunLogPath: "/tmp/sample.log",
+	})
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

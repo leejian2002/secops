@@ -1,0 +1,351 @@
+package rulefactory
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"secops/internal/audit"
+	"secops/internal/config"
+	"secops/internal/f2b"
+	"secops/internal/llm"
+)
+
+// maxLogInputBytes 是采样日志上限，防止一次把大文件读进内存。
+const maxLogInputBytes = 4 << 20
+
+// Options 是一次生成/确认所需的依赖。Now/DryRun 可注入，便于单测与本地桩验证。
+type Options struct {
+	Client   *llm.Client
+	Audit    *audit.Log
+	StateDir string
+	Actor    string
+	Now      func() time.Time
+	// DryRun 默认 f2b.DryRun（真实 fail2ban-regex）；测试可替换为桩。
+	DryRun func(logPath, filterFile string) (f2b.DryRunResult, error)
+	// MaxLines 是采样日志行数上限，0 = 200。
+	MaxLines int
+}
+
+// Input 是一次生成请求。
+type Input struct {
+	LogSource string
+	LogPath   string
+	Hint      string
+	Log       []byte
+	// DryRunLogPath 是干跑用的真实日志；为空时回退 Draft.LogPath。
+	DryRunLogPath string
+}
+
+// RejectedError 表示草案被安全闸门拒绝（不是基础设施故障）。
+type RejectedError struct{ Reason string }
+
+func (e *RejectedError) Error() string { return e.Reason }
+
+func (o Options) now() time.Time {
+	if o.Now != nil {
+		return o.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (o Options) actor() string {
+	if strings.TrimSpace(o.Actor) != "" {
+		return o.Actor
+	}
+	return "cli"
+}
+
+func (o Options) dryRun() func(string, string) (f2b.DryRunResult, error) {
+	if o.DryRun != nil {
+		return o.DryRun
+	}
+	return f2b.DryRun
+}
+
+// Generate 采样 → 脱敏 → 调模型 → 严格解析 → 干跑 → 落盘（pending）。
+//
+// 任何一步失败都会落一条 rejected 记录并写审计；调用方据 RejectedError 区分
+// "规则不安全"（退出码 3）与"模型/IO 故障"（退出码 1）。
+func Generate(ctx context.Context, opt Options, in Input) (Record, error) {
+	if opt.Client == nil {
+		return Record{}, fmt.Errorf("模型客户端未初始化")
+	}
+	now := opt.now()
+	rec := Record{
+		ID:        NewID(now),
+		CreatedAt: now,
+		Actor:     opt.actor(),
+		Provider:  opt.Client.EndpointHost(),
+		Model:     opt.Client.Model(),
+		DryRunLog: in.DryRunLogPath,
+	}
+	if len(in.Log) > maxLogInputBytes {
+		rec.Status = StatusRejected
+		rec.Error = fmt.Sprintf("采样日志超过 %d MiB，拒绝", maxLogInputBytes>>20)
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+	if strings.TrimSpace(in.LogSource) == "" {
+		rec.Status = StatusRejected
+		rec.Error = "缺少日志来源（--log-source）"
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+	sample, n := SanitizeLog(string(in.Log), opt.MaxLines)
+	if n == 0 {
+		rec.Status = StatusRejected
+		rec.Error = "采样日志为空（脱敏后无有效行）"
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+	rec.SampleLines = n
+	rec.SampleSHA256 = sha256Hex(sample)
+
+	system, user := buildPrompt(in, sample)
+	res, err := opt.Client.Complete(ctx, system, user)
+	rec.DurationMS = res.Duration.Milliseconds()
+	if err != nil {
+		rec.Status = StatusRejected
+		rec.Error = "模型调用失败: " + err.Error()
+		opt.audit(rec, "error")
+		_ = SaveRecord(opt.StateDir, rec)
+		return rec, fmt.Errorf("模型调用失败: %w", err)
+	}
+
+	draft, err := Parse(res.Content)
+	if err != nil {
+		rec.Status = StatusRejected
+		rec.Error = "草案被拒绝: " + err.Error()
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+	rec.Draft = draft
+	rec.FilterText = RenderFilter(draft)
+	rec.JailShadow, _ = RenderJail(draft, BanActionShadow, now)
+	rec.JailLive, _ = RenderJail(draft, BanActionLive, now)
+	rec.NFTPreview = RenderNFTPreview(draft)
+
+	gateLog := in.DryRunLogPath
+	if gateLog == "" {
+		gateLog = draft.LogPath
+	}
+	rec.DryRunLog = gateLog
+	gate, gateErr := runGate(opt, gateLog, rec.FilterText)
+	rec.Gate = gate
+	if gateErr != nil {
+		rec.Status = StatusRejected
+		rec.Error = "干跑闸门未通过: " + gateErr.Error()
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+	if gate.Matched == 0 {
+		rec.Status = StatusRejected
+		rec.Error = "干跑命中 0 条：规则与日志格式不匹配，禁止上线"
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+
+	rec.Status = StatusPending
+	rec.Error = ""
+	if err := SaveRecord(opt.StateDir, rec); err != nil {
+		return rec, err
+	}
+	opt.audit(rec, "ok")
+	return rec, nil
+}
+
+// Approve 是第一次人工确认：复核干跑后写入 fail2ban，但只进入 log-only 影子期。
+//
+// 必须由 CLI 的 --yes 触发；本函数不会自动被 daemon 或定时任务调用。
+func Approve(cfg *config.Config, opt Options, id, actor string) (Record, error) {
+	rec, err := LoadRecord(opt.StateDir, id)
+	if err != nil {
+		return rec, err
+	}
+	if rec.Status != StatusPending {
+		return rec, fmt.Errorf("草案状态为 %s，只有 pending 才能 approve", rec.Status)
+	}
+	if err := recheckGate(opt, &rec); err != nil {
+		return rec, err
+	}
+	if actor == "" {
+		actor = opt.actor()
+	}
+	res, err := f2b.Apply(f2b.Params{
+		Name: rec.Draft.Name, Filter: rec.Draft.Name, LogPath: rec.Draft.LogPath,
+		MaxRetry: rec.Draft.Jail.MaxRetry, FindTime: rec.Draft.Jail.FindTime,
+		BanTime: rec.Draft.Jail.BanTime, Port: rec.Draft.Jail.Port,
+		Action: BanActionShadow, Enabled: true,
+	}, f2b.ApplyOptions{
+		FilterDir:  cfg.F2B.FilterDir,
+		JailDir:    cfg.F2B.JailDir,
+		FilterText: rec.FilterText,
+		Reload:     false,
+	})
+	if err != nil {
+		rec.Error = "写入 fail2ban 失败（已回滚）: " + err.Error()
+		opt.auditNamed(rec, actor, "ai.approve", "error")
+		_ = SaveRecord(opt.StateDir, rec)
+		return rec, err
+	}
+	now := opt.now()
+	rec.Status = StatusShadow
+	rec.Actor = actor
+	rec.ApprovedAt = &now
+	rec.InstalledFilter = res.FilterPath
+	rec.InstalledJail = res.JailPath
+	rec.Error = ""
+	if err := SaveRecord(opt.StateDir, rec); err != nil {
+		return rec, err
+	}
+	opt.auditNamed(rec, actor, "ai.approve", "ok")
+	return rec, nil
+}
+
+// Promote 是第二次人工确认：把影子期规则切到真正封禁（nftables-multiport）。
+func Promote(cfg *config.Config, opt Options, id, actor string) (Record, error) {
+	rec, err := LoadRecord(opt.StateDir, id)
+	if err != nil {
+		return rec, err
+	}
+	if rec.Status != StatusShadow {
+		return rec, fmt.Errorf("草案状态为 %s，只有 shadow 才能 promote", rec.Status)
+	}
+	if actor == "" {
+		actor = opt.actor()
+	}
+	res, err := f2b.Apply(f2b.Params{
+		Name: rec.Draft.Name, Filter: rec.Draft.Name, LogPath: rec.Draft.LogPath,
+		MaxRetry: rec.Draft.Jail.MaxRetry, FindTime: rec.Draft.Jail.FindTime,
+		BanTime: rec.Draft.Jail.BanTime, Port: rec.Draft.Jail.Port,
+		Action: BanActionLive, Enabled: true,
+	}, f2b.ApplyOptions{
+		FilterDir:  cfg.F2B.FilterDir,
+		JailDir:    cfg.F2B.JailDir,
+		FilterText: rec.FilterText,
+		Reload:     true,
+	})
+	if err != nil {
+		rec.Error = "切换到正式封禁失败（文件已回滚）: " + err.Error()
+		opt.auditNamed(rec, actor, "ai.promote", "error")
+		_ = SaveRecord(opt.StateDir, rec)
+		return rec, err
+	}
+	now := opt.now()
+	rec.Status = StatusLive
+	rec.Actor = actor
+	rec.LiveAt = &now
+	rec.InstalledFilter = res.FilterPath
+	rec.InstalledJail = res.JailPath
+	rec.Error = ""
+	rec.Warnings = append([]string(nil), res.Warnings...)
+	if err := SaveRecord(opt.StateDir, rec); err != nil {
+		return rec, err
+	}
+	opt.auditNamed(rec, actor, "ai.promote", "ok")
+	return rec, nil
+}
+
+func recheckGate(opt Options, rec *Record) error {
+	if rec.DryRunLog == "" {
+		return fmt.Errorf("草案缺少干跑日志路径，拒绝在没有复核的情况下写入 fail2ban")
+	}
+	if _, err := os.Stat(rec.DryRunLog); err != nil {
+		return fmt.Errorf("干跑日志 %s 不可用（%v），拒绝写入；请重新生成草案", rec.DryRunLog, err)
+	}
+	gate, err := runGate(opt, rec.DryRunLog, rec.FilterText)
+	rec.Gate = gate
+	if err != nil {
+		rec.Status = StatusRejected
+		rec.Error = "复核干跑失败: " + err.Error()
+		opt.auditNamed(*rec, opt.actor(), "ai.approve", "rejected")
+		_ = SaveRecord(opt.StateDir, *rec)
+		return fmt.Errorf("%s", rec.Error)
+	}
+	if gate.Matched == 0 {
+		rec.Status = StatusRejected
+		rec.Error = "复核干跑命中 0 条，拒绝写入"
+		opt.auditNamed(*rec, opt.actor(), "ai.approve", "rejected")
+		_ = SaveRecord(opt.StateDir, *rec)
+		return fmt.Errorf("%s", rec.Error)
+	}
+	return nil
+}
+
+func runGate(opt Options, logPath, filterText string) (Gate, error) {
+	g := Gate{Name: "fail2ban-regex"}
+	tmp, err := os.CreateTemp("", "secops-ai-filter-*.conf")
+	if err != nil {
+		g.Error = err.Error()
+		return g, err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.WriteString(filterText); err != nil {
+		tmp.Close()
+		g.Error = err.Error()
+		return g, err
+	}
+	if err := tmp.Close(); err != nil {
+		g.Error = err.Error()
+		return g, err
+	}
+	res, err := opt.dryRun()(logPath, name)
+	g.Matched = res.Matched
+	g.Missed = res.Missed
+	if err != nil {
+		g.Error = err.Error()
+		return g, err
+	}
+	g.Passed = g.Matched > 0
+	return g, nil
+}
+
+func (o Options) reject(rec Record, err error) error {
+	_ = SaveRecord(o.StateDir, rec)
+	o.audit(rec, "rejected")
+	return err
+}
+
+func (o Options) audit(rec Record, result string) {
+	o.auditNamed(rec, rec.Actor, "ai.draft", result)
+}
+
+func (o Options) auditNamed(rec Record, actor, action, result string) {
+	if o.Audit == nil {
+		return
+	}
+	detail := map[string]any{
+		"name":          rec.Draft.Name,
+		"kind":          rec.Draft.Kind,
+		"provider":      rec.Provider,
+		"model":         rec.Model,
+		"duration_ms":   rec.DurationMS,
+		"sample_lines":  rec.SampleLines,
+		"sample_sha256": rec.SampleSHA256,
+		"gate_matched":  rec.Gate.Matched,
+		"gate_missed":   rec.Gate.Missed,
+		"status":        rec.Status,
+	}
+	if rec.Error != "" {
+		detail["error"] = truncateText(rec.Error, 500)
+	}
+	_, _ = o.Audit.Append(audit.Entry{
+		Actor:  actor,
+		Action: action,
+		Target: "ai-draft:" + rec.ID,
+		Result: result,
+		Detail: detail,
+	})
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func truncateText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}

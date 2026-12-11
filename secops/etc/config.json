@@ -109,6 +109,15 @@
     "jail_dir": "/etc/fail2ban/jail.d",
     "filter_dir": "/etc/fail2ban/filter.d"
   },
+  "ai": {
+    "enabled": false,
+    "endpoint": "https://spark-api-open.xf-yun.com/v2/chat/completions",
+    "model": "generalv3.5",
+    "key_file": "/etc/secops/ai.key",
+    "key_env": "SECOPS_AI_KEY",
+    "timeout_seconds": 30,
+    "max_tokens": 1024
+  },
   "notify": {
     "smtp_host": "",
     "smtp_port": 587,

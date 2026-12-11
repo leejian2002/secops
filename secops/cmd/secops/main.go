@@ -70,6 +70,8 @@ func run(args []string) int {
 		return cmdAV(args[1:])
 	case "f2b":
 		return cmdF2B(args[1:])
+	case "ai":
+		return cmdAI(args[1:])
 	case "audit":
 		return cmdAudit(args[1:])
 	case "guard-watch":
@@ -108,6 +110,11 @@ func usage() {
                                 单次扫描并处置；命中后按配置即时告警
   av list | av restore ID [--force] | av purge ID --yes
   f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F
+  ai draft --log-source S --log F [--hint T] [--lines N]
+                                生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）
+  ai list | ai show ID           查看草案与干跑结果
+  ai approve ID --yes            人工确认（先进入 log-only 影子期，写 fail2ban）
+  ai promote ID --yes            人工确认后切换为正式封禁（不调用 fw apply）
   audit verify | audit tail [-n N]
   guard-watch [--token T]       到点未确认则回滚（供 systemd-run 调用）
   daemon                        启动本地管理 API（unix socket，不监听网络）+ 自愈/巡检/报告/病毒扫描调度

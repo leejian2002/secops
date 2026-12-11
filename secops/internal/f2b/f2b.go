@@ -330,6 +330,10 @@ type ApplyOptions struct {
 	DryRun    bool
 	Reload    bool
 	Now       string
+	// FilterText 是调用方自带的 filter 定义（AI 规则工厂生成）。
+	// 非空时写入 filter.d/<Filter>.conf，并与 jail 一起参与失败回滚；
+	// 为空时沿用内置 filter 行为（发行版 filter 只提示、不覆盖）。
+	FilterText string
 }
 
 // ApplyResult 是落盘结果；DryRun 时只有 Rendered 与路径。
@@ -371,6 +375,9 @@ func Apply(p Params, o ApplyOptions) (ApplyResult, error) {
 	res.Rendered = text
 
 	customFilter, hasCustom := Filters()[p.Filter]
+	if o.FilterText != "" {
+		customFilter, hasCustom = o.FilterText, true
+	}
 	res.FilterPath = filepath.Join(o.FilterDir, p.Filter+".conf")
 	if !hasCustom {
 		if _, err := os.Stat(res.FilterPath); err != nil {

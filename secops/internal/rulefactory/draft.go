@@ -1,0 +1,282 @@
+// Package rulefactory 实现 AI 规则工厂：把模型输出约束成受控的 fail2ban 规则草案，
+// 经过硬校验与 fail2ban-regex 干跑闸门后落盘，等待人工确认。
+//
+// 设计原则（与方案 §5.3.3 的 8 步流水线一致）：
+//   - 不做"猜意图"的容错：模型输出必须是单个严格 JSON 对象，字段未知、越界、
+//     出现危险正则写法一律拒绝；
+//   - 干跑必须命中：fail2ban-regex 在真实日志上命中 0 条即拒绝，绝不上线；
+//   - 永不自动 apply：生成只写草案文件；人工 approve 先进入 log-only 影子期，
+//     再人工 promote 才真正启用；
+//   - 生成与确认过程全部写哈希链审计，且不记录 key / 原始日志内容。
+package rulefactory
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"path"
+	"regexp"
+	"strings"
+
+	"secops/internal/f2b"
+)
+
+// KindFail2banFilter 是当前唯一支持的草案类型。
+const KindFail2banFilter = "fail2ban_filter"
+
+// 硬性长度上限（方案 §5.3.3：failregex ≤ 500 字符）。
+const (
+	MaxFailRegexLen   = 500
+	MaxIgnoreRegexLen = 500
+	MaxDatePatternLen = 200
+	MaxRationaleLen   = 1000
+	MaxSampleCount    = 50
+	MaxSampleLen      = 500
+	MaxLogPathLen     = 256
+)
+
+// Jail 是 fail2ban jail 的时间/端口参数。
+type Jail struct {
+	MaxRetry int    `json:"maxretry"`
+	FindTime int    `json:"findtime"`
+	BanTime  int    `json:"bantime"`
+	Port     string `json:"port,omitempty"`
+}
+
+// Draft 是模型必须返回的受控结构。
+//
+// 字段与方案 §5.3.3 的 JSON schema 对齐；name 用于生成 filter.d/jail.d 文件名，
+// 强制 secops-ai- 前缀，避免覆盖发行版自带 filter。
+type Draft struct {
+	Kind           string   `json:"kind"`
+	Name           string   `json:"name"`
+	LogSource      string   `json:"log_source"`
+	LogPath        string   `json:"log_path"`
+	FailRegex      string   `json:"failregex"`
+	IgnoreRegex    string   `json:"ignoreregex,omitempty"`
+	DatePattern    string   `json:"datepattern"`
+	Jail           Jail     `json:"jail"`
+	Rationale      string   `json:"rationale"`
+	MatchedSamples []string `json:"matched_samples,omitempty"`
+}
+
+var (
+	aiNameRe     = regexp.MustCompile(`^secops-ai-[a-z0-9][a-z0-9_.-]{0,21}$`)
+	sourceRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	portRe       = regexp.MustCompile(`^[a-z0-9_,.-]{1,64}$`)
+	nestedQuant  = regexp.MustCompile(`\([^()]{0,256}[*+][^()]{0,256}\)\s*[*+?]`)
+	nestedQuant2 = regexp.MustCompile(`\([^()]*\([^()]{0,128}[*+][^()]{0,128}\)[^()]*\)\s*[*+?]`)
+	altQuant     = regexp.MustCompile(`\([^()]{0,256}\|[^()]{0,256}\)\s*[*+]`)
+	backrefRe    = regexp.MustCompile(`\\[1-9]`)
+	literalRun   = regexp.MustCompile(`[A-Za-z0-9_./:=@-]{4,}`)
+)
+
+// Parse 严格解析模型输出。
+//
+// 只接受单个 JSON 对象：Markdown 代码块、前后解释文字、多个对象、未知字段都会被拒绝。
+func Parse(raw string) (Draft, error) {
+	var d Draft
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return d, fmt.Errorf("模型输出为空")
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&d); err != nil {
+		return d, fmt.Errorf("模型输出不符合受控 JSON 结构（拒绝猜测/修复）: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return d, fmt.Errorf("模型输出包含多余内容（只接受单个 JSON 对象）")
+	}
+	if err := d.Validate(); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
+// Validate 做字段级硬校验。
+func (d Draft) Validate() error {
+	if d.Kind != KindFail2banFilter {
+		return fmt.Errorf("kind 必须是 %q，实际 %q", KindFail2banFilter, d.Kind)
+	}
+	if !aiNameRe.MatchString(d.Name) {
+		return fmt.Errorf("name 必须以 secops-ai- 开头，且只含小写字母/数字/_.-、总长≤32: %q", d.Name)
+	}
+	if !sourceRe.MatchString(d.LogSource) {
+		return fmt.Errorf("log_source 非法（只允许字母数字/_.-，≤64）: %q", d.LogSource)
+	}
+	if err := checkLogPath(d.LogPath); err != nil {
+		return err
+	}
+	if err := checkFailRegex(d.FailRegex); err != nil {
+		return err
+	}
+	if err := checkIgnoreRegex(d.IgnoreRegex); err != nil {
+		return err
+	}
+	if err := checkDatePattern(d.DatePattern); err != nil {
+		return err
+	}
+	if strings.TrimSpace(d.Rationale) == "" {
+		return fmt.Errorf("rationale 不能为空（必须说明规则依据）")
+	}
+	if len(d.Rationale) > MaxRationaleLen {
+		return fmt.Errorf("rationale 超过 %d 字符", MaxRationaleLen)
+	}
+	if strings.ContainsAny(d.Rationale, "\x00\r") {
+		return fmt.Errorf("rationale 含非法控制字符")
+	}
+	if len(d.MatchedSamples) > MaxSampleCount {
+		return fmt.Errorf("matched_samples 超过 %d 条", MaxSampleCount)
+	}
+	for i, s := range d.MatchedSamples {
+		if len(s) > MaxSampleLen {
+			return fmt.Errorf("matched_samples[%d] 超过 %d 字符", i, MaxSampleLen)
+		}
+		if strings.ContainsAny(s, "\x00\r") {
+			return fmt.Errorf("matched_samples[%d] 含非法控制字符", i)
+		}
+	}
+	// 复用 fail2ban 的 jail 参数边界，避免两套阈值漂移。
+	p := f2b.Params{
+		Name: d.Name, Filter: d.Name, LogPath: d.LogPath,
+		MaxRetry: d.Jail.MaxRetry, FindTime: d.Jail.FindTime, BanTime: d.Jail.BanTime,
+		Port: d.Jail.Port, Enabled: true,
+	}
+	if err := p.Validate(); err != nil {
+		return fmt.Errorf("jail 参数越界: %w", err)
+	}
+	if d.Jail.Port != "" && !portRe.MatchString(d.Jail.Port) {
+		return fmt.Errorf("jail.port 非法（只允许小写字母/数字/_,.-）: %q", d.Jail.Port)
+	}
+	return nil
+}
+
+func checkLogPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("log_path 不能为空")
+	}
+	if len(p) > MaxLogPathLen {
+		return fmt.Errorf("log_path 超过 %d 字符", MaxLogPathLen)
+	}
+	if strings.ContainsAny(p, "\x00\r\n") {
+		return fmt.Errorf("log_path 含换行/控制字符")
+	}
+	// 这里校验的是 Linux 目标机路径，必须用 path（斜杠语义），
+	// 不能用 filepath：后者在 Windows 上会把 /var/log 判成相对路径。
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("log_path 必须是绝对路径: %q", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("log_path 必须是规范化的绝对路径（不允许 .. 或重复斜杠）: %q", p)
+	}
+	if !strings.HasPrefix(p, "/var/log/") {
+		return fmt.Errorf("log_path 必须位于 /var/log/ 下（避免读取任意文件）: %q", p)
+	}
+	return nil
+}
+
+func checkFailRegex(s string) error {
+	if s == "" {
+		return fmt.Errorf("failregex 不能为空")
+	}
+	if len(s) > MaxFailRegexLen {
+		return fmt.Errorf("failregex 超过 %d 字符", MaxFailRegexLen)
+	}
+	if strings.TrimSpace(s) != s {
+		return fmt.Errorf("failregex 首尾不允许空白（避免锚定歧义）")
+	}
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return fmt.Errorf("failregex 含换行/控制字符")
+	}
+	if !strings.HasPrefix(s, "^") {
+		return fmt.Errorf("failregex 必须以 ^ 锚定（防止用户可控文本被任意匹配）")
+	}
+	if n := strings.Count(s, "<HOST>"); n != 1 {
+		return fmt.Errorf("failregex 必须且只能包含一个 <HOST>，实际 %d 个", n)
+	}
+	if err := checkRegexDanger(s); err != nil {
+		return err
+	}
+	// 去掉 <HOST> 后必须还有足够的固定字面量，否则 "^<HOST>.*$" 会封掉任何来源。
+	rest := strings.ReplaceAll(s, "<HOST>", "")
+	if !literalRun.MatchString(rest) {
+		return fmt.Errorf("failregex 除 <HOST> 外缺少至少 4 个连续字面量（拒绝 '匹配一切' 的规则）")
+	}
+	if err := compilePythonish(strings.ReplaceAll(s, "<HOST>", "198.51.100.7")); err != nil {
+		return fmt.Errorf("failregex 无法编译: %w", err)
+	}
+	return nil
+}
+
+func checkIgnoreRegex(s string) error {
+	if s == "" {
+		return nil
+	}
+	if len(s) > MaxIgnoreRegexLen {
+		return fmt.Errorf("ignoreregex 超过 %d 字符", MaxIgnoreRegexLen)
+	}
+	if strings.TrimSpace(s) != s {
+		return fmt.Errorf("ignoreregex 首尾不允许空白")
+	}
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return fmt.Errorf("ignoreregex 含换行/控制字符")
+	}
+	if err := checkRegexDanger(s); err != nil {
+		return err
+	}
+	if err := compilePythonish(strings.ReplaceAll(s, "<HOST>", "198.51.100.7")); err != nil {
+		return fmt.Errorf("ignoreregex 无法编译: %w", err)
+	}
+	return nil
+}
+
+func checkDatePattern(s string) error {
+	if s == "" {
+		return fmt.Errorf("datepattern 不能为空（缺少它 fail2ban 无法解析时间）")
+	}
+	if len(s) > MaxDatePatternLen {
+		return fmt.Errorf("datepattern 超过 %d 字符", MaxDatePatternLen)
+	}
+	if strings.TrimSpace(s) != s {
+		return fmt.Errorf("datepattern 首尾不允许空白")
+	}
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return fmt.Errorf("datepattern 含换行/控制字符")
+	}
+	if !strings.Contains(s, "{DATE}") {
+		return fmt.Errorf("datepattern 必须包含 {DATE} 占位符")
+	}
+	if err := checkRegexDanger(s); err != nil {
+		return err
+	}
+	if err := compilePythonish(strings.ReplaceAll(s, "{DATE}", `\d{4}-\d{2}-\d{2}`)); err != nil {
+		return fmt.Errorf("datepattern 无法编译: %w", err)
+	}
+	return nil
+}
+
+// checkRegexDanger 拒绝常见的 ReDoS / Python 专有扩展写法。
+func checkRegexDanger(s string) error {
+	if nestedQuant.MatchString(s) || nestedQuant2.MatchString(s) {
+		return fmt.Errorf("正则含嵌套重复量词（如 (a+)+ / (.*)* / ((a+))+），存在 ReDoS 风险，拒绝")
+	}
+	if altQuant.MatchString(s) {
+		return fmt.Errorf("正则含被量词修饰的择一分支（如 (a|aa)+），存在 ReDoS 风险，拒绝")
+	}
+	if backrefRe.MatchString(s) {
+		return fmt.Errorf("正则含反向引用（\\1..\\9），拒绝")
+	}
+	for _, bad := range []string{"(?=", "(?!", "(?<=", "(?<!", "(?P", "(?<"} {
+		if strings.Contains(s, bad) {
+			return fmt.Errorf("正则含 Python 专有/易滥用扩展 %q，拒绝（只允许基础语法与 (?:...)）", bad)
+		}
+	}
+	return nil
+}
+
+func compilePythonish(s string) error {
+	_, err := regexp.Compile(s)
+	return err
+}

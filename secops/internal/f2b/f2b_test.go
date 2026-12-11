@@ -1,10 +1,52 @@
 package f2b
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// TestApplyWritesCustomFilterText 保证 AI 生成的 filter 与 jail 一起落盘，
+// 而不是走"发行版自带 filter 只提示"的分支。
+func TestApplyWritesCustomFilterText(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("需要 shell 脚本桩 fail2ban-client")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "fail2ban-client"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	filterDir := filepath.Join(dir, "filter.d")
+	jailDir := filepath.Join(dir, "jail.d")
+	p := Params{Name: "secops-ai-test", Filter: "secops-ai-test",
+		LogPath: "/var/log/nginx/access.log", MaxRetry: 5, FindTime: 600, BanTime: 3600,
+		Action: "dummy", Enabled: true}
+	custom := "# custom\n[Definition]\nfailregex = ^<HOST> - GET /wp-login\\.php 404\n"
+	res, err := Apply(p, ApplyOptions{FilterDir: filterDir, JailDir: jailDir, FilterText: custom})
+	if err != nil {
+		t.Fatalf("Apply 失败: %v", err)
+	}
+	if !res.Wrote || !res.Tested {
+		t.Fatalf("应写入并通过 -t 校验: %+v", res)
+	}
+	got, err := os.ReadFile(res.FilterPath)
+	if err != nil || string(got) != custom {
+		t.Fatalf("自定义 filter 未按原样写入: %v\n%s", err, got)
+	}
+	jail, _ := os.ReadFile(res.JailPath)
+	if !strings.Contains(string(jail), "banaction = dummy") {
+		t.Fatalf("jail 未写入 banaction:\n%s", jail)
+	}
+}
 
 func TestAllTemplatesRender(t *testing.T) {
 	for name, p := range Templates() {

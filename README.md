@@ -58,6 +58,12 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
   `06` 需 clamav/yara，`09/10` 需 fail2ban，`11` 的内核/容器段需 root+docker —— 这些**未验证**，是本包最大的不确定点。
 - 未做真机验证的部分已在 `secops/README.md` §3.2 逐项列明，不做任何"已支持"的含糊表述；
   `fw install` 的真实装包（无 nft 机器）、`secopsd`/`secops web` 常驻启动、SMTP 成功发信仍是缺口。
+- AI 规则工厂（2026-12-11）：新增 OpenAI Chat Completions 兼容接入（同一套代码可指讯飞星火 MaaS
+  `/v2/chat/completions`）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、
+  log-only 影子期与人工 `approve`/`promote`，生成与确认全过程写哈希链审计，**绝不自动 fw apply**。
+  key 只从仓库外文件或环境变量读取，缺失即报错。dev-122 上 `make check` 全绿；单测用 httptest 桩覆盖
+  成功/格式错误/超时/429 限流/危险规则拒绝。**未用真实模型 key 调用，也未在装 fail2ban 的机器上验证真实写盘**，
+  详见 `secops/README.md` 6.16。
 - AV 真机（Ubuntu 24.04 / ClamAV 1.5.4）：`av install` 实装成功；EICAR 命中→隔离→webhook 告警、
   以及 `RunDue` 增量调度路径均实跑通过（命中链路用真实 clamscan + 本机最小签名库，官方库因带宽
   只下了 17 MB，未跑完整全盘，详见 `secops/README.md` 6.9.4）。

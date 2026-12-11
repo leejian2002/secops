@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -145,6 +148,25 @@ type Config struct {
 		FilterDir string `json:"filter_dir"`
 	} `json:"f2b"`
 
+	// AI 是 AI 规则工厂的模型接入配置。
+	//
+	// 刻意不提供 api_key 字段：key 只允许来自环境变量（KeyEnv）或仓库外文件
+	// （KeyFile，建议 0600），这样 config.json 可以安全地进版本库。
+	AI struct {
+		// Enabled 默认 false。未显式开启时 ai 子命令直接拒绝，避免误把日志发到外部。
+		Enabled bool `json:"enabled"`
+		// Endpoint 是完整的 OpenAI Chat Completions 兼容地址。
+		// 讯飞星火 MaaS 用 https://spark-api-open.xf-yun.com/v2/chat/completions。
+		Endpoint string `json:"endpoint"`
+		Model    string `json:"model"`
+		// KeyFile 是 key 文件路径（仓库外，建议 0600）。
+		KeyFile string `json:"key_file"`
+		// KeyEnv 是 key 环境变量名；非空且已设置时优先于 KeyFile。
+		KeyEnv         string `json:"key_env"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+		MaxTokens      int    `json:"max_tokens"`
+	} `json:"ai"`
+
 	Notify struct {
 		SMTPHost     string   `json:"smtp_host"`
 		SMTPPort     int      `json:"smtp_port"`
@@ -217,6 +239,15 @@ func Default() *Config {
 	c.F2B.Enabled = true
 	c.F2B.JailDir = "/etc/fail2ban/jail.d"
 	c.F2B.FilterDir = "/etc/fail2ban/filter.d"
+	// AI 规则工厂默认关闭；endpoint 预置讯飞星火 MaaS（OpenAI 兼容路径），
+	// 模型名需按账号实际开通的版本改。key 不在配置里，见 AIKey()。
+	c.AI.Enabled = false
+	c.AI.Endpoint = "https://spark-api-open.xf-yun.com/v2/chat/completions"
+	c.AI.Model = "generalv3.5"
+	c.AI.KeyFile = "/etc/secops/ai.key"
+	c.AI.KeyEnv = "SECOPS_AI_KEY"
+	c.AI.TimeoutSeconds = 30
+	c.AI.MaxTokens = 1024
 	c.Report.Enabled = true
 	c.Report.KeepDays = 90
 	return c
@@ -339,6 +370,49 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("intel.feeds[%d] accept 含换行", i)
 		}
 	}
+	if c.AI.TimeoutSeconds == 0 {
+		c.AI.TimeoutSeconds = 30
+	}
+	if c.AI.MaxTokens == 0 {
+		c.AI.MaxTokens = 1024
+	}
+	if c.AI.KeyEnv == "" {
+		c.AI.KeyEnv = "SECOPS_AI_KEY"
+	}
+	if c.AI.TimeoutSeconds < 5 || c.AI.TimeoutSeconds > 120 {
+		return fmt.Errorf("ai.timeout_seconds 必须在 5..120")
+	}
+	if c.AI.MaxTokens < 64 || c.AI.MaxTokens > 8192 {
+		return fmt.Errorf("ai.max_tokens 必须在 64..8192")
+	}
+	// key 文件路径按 Linux 目标机校验（斜杠语义）；filepath 在 Windows 上会误判。
+	if c.AI.KeyFile != "" && !path.IsAbs(c.AI.KeyFile) {
+		return fmt.Errorf("ai.key_file 必须是绝对路径（且放在仓库外）: %q", c.AI.KeyFile)
+	}
+	if c.AI.Enabled {
+		if c.AI.Model == "" {
+			return fmt.Errorf("ai.enabled=true 时必须配置 ai.model")
+		}
+		u, err := url.Parse(c.AI.Endpoint)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("ai.endpoint 不是合法 URL: %q", c.AI.Endpoint)
+		}
+		if u.User != nil {
+			return fmt.Errorf("ai.endpoint 不允许携带用户名/密码")
+		}
+		switch u.Scheme {
+		case "https":
+		case "http":
+			// 仅允许回环 http（本地桩服务）；把日志发到明文公网等于泄露。
+			host := u.Hostname()
+			ip := net.ParseIP(host)
+			if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+				return fmt.Errorf("ai.endpoint 的 http 只允许回环地址（本地桩服务），当前 %q；生产必须 https", c.AI.Endpoint)
+			}
+		default:
+			return fmt.Errorf("ai.endpoint 必须是 https（或回环 http）: %q", c.AI.Endpoint)
+		}
+	}
 	if c.Web.UsersFile == "" {
 		c.Web.UsersFile = DefaultRoot + "/web/users.json"
 	}
@@ -364,6 +438,54 @@ func (c *Config) Validate() error {
 
 // GeoEnabled 返回 GeoIP 总开关（缺省为开）。
 func (c *Config) GeoEnabled() bool { return c.Geo.Enabled == nil || *c.Geo.Enabled }
+
+// AIKey 解析模型 key：环境变量优先，其次仓库外的 0600 文件。
+//
+// 任何"把 key 写进 config.json"的路径都不存在；缺失时返回可操作的中文错误，
+// 而不是拿空 key 去请求、让上游回一个含糊的 401。
+func (c *Config) AIKey() (string, error) {
+	if c.AI.KeyEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(c.AI.KeyEnv)); v != "" {
+			return cleanKey(v, "环境变量 "+c.AI.KeyEnv)
+		}
+	}
+	if c.AI.KeyFile == "" {
+		return "", fmt.Errorf("缺少模型 key：请设置环境变量 %s，或配置 ai.key_file（仓库外、0600）", c.AI.KeyEnv)
+	}
+	st, err := os.Stat(c.AI.KeyFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("缺少模型 key：环境变量 %s 未设置，且 key 文件 %s 不存在", c.AI.KeyEnv, c.AI.KeyFile)
+		}
+		return "", fmt.Errorf("读取 key 文件 %s 失败: %w", c.AI.KeyFile, err)
+	}
+	if st.IsDir() {
+		return "", fmt.Errorf("ai.key_file 指向目录: %s", c.AI.KeyFile)
+	}
+	// Windows 的权限位语义不同，只在类 Unix 上做强校验。
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("key 文件 %s 权限过宽（%o），应为 0600（chmod 600 %s）", c.AI.KeyFile, st.Mode().Perm(), c.AI.KeyFile)
+	}
+	b, err := os.ReadFile(c.AI.KeyFile)
+	if err != nil {
+		return "", fmt.Errorf("读取 key 文件 %s 失败: %w", c.AI.KeyFile, err)
+	}
+	return cleanKey(string(b), "文件 "+c.AI.KeyFile)
+}
+
+func cleanKey(s, from string) (string, error) {
+	k := strings.TrimSpace(s)
+	if k == "" {
+		return "", fmt.Errorf("模型 key 为空（来源：%s）", from)
+	}
+	if strings.ContainsAny(k, "\r\n") {
+		return "", fmt.Errorf("模型 key 含换行（来源：%s），拒绝用于请求头", from)
+	}
+	if len(k) > 4096 {
+		return "", fmt.Errorf("模型 key 异常过长（%d 字节，来源：%s）", len(k), from)
+	}
+	return k, nil
+}
 
 // DefaultRoot 是出厂数据根。Rebase 会把"仍挂在出厂根下"的绝对路径一并迁移，
 // 这样同一份 config.json 既能用于生产，也能被 --root 指到临时目录做演练。
