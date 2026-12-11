@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>secops 管理台</title>
+<link rel="icon" href="data:,">
 <style>
   :root {
     --bg: #0f1416; --panel: #161d20; --line: #24313a; --text: #d8e2e6;
@@ -23,10 +24,57 @@
   .rptcard input[type=text], .rptcard select { width: 100%; }
   .rptcard select { font-family: inherit; }
   .msg { font-size: 12.5px; color: var(--muted); }
-  main { padding: 20px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  main { padding: 18px 24px 28px; display: block; }
+  .view { display: flex; flex-direction: column; gap: 18px; }
+  .view[hidden] { display: none !important; }
+  .tabs { position: sticky; top: 0; z-index: 20; display: flex; gap: 4px; margin: 0 0 18px;
+          padding: 6px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  .tab { border: 1px solid transparent; background: transparent; color: var(--muted);
+         padding: 7px 14px; border-radius: 5px; font-size: 13.5px; }
+  .tab:hover { color: var(--text); border-color: var(--line); }
+  .tab.active { color: var(--text); background: var(--panel); border-color: var(--line); font-weight: 600; }
+  .tabbadge { display: inline-block; margin-left: 7px; padding: 0 6px; border-radius: 999px;
+        font-size: 11px; font-weight: 600; color: #2a1c05; background: var(--warn); }
+  .tabbadge[hidden] { display: none !important; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
   section h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; letter-spacing: .4px; }
   .wide { grid-column: 1 / -1; }
+  .decision { border-left: 3px solid var(--line); }
+  .decision.has-pending { border-left-color: var(--warn); }
+  .decision:not(.has-pending) { padding: 10px 16px; }
+  .decision:not(.has-pending) h2 { margin-bottom: 4px; }
+  .decision:not(.has-pending) > p { display: none; }
+  .decision:not(.has-pending) .row { display: none; }
+  /* 配置分组：默认收起，标题行给出状态提示，展开后内部仍是原有卡片 */
+  .group { border: 0; }
+  .group > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline;
+        gap: 10px; flex-wrap: wrap; padding: 12px 2px; border-bottom: 1px solid var(--line); }
+  .group > summary::-webkit-details-marker { display: none; }
+  .group > summary:hover .gtitle { color: var(--accent); }
+  .gchev { color: var(--muted); font-size: 11px; transition: transform .15s; }
+  .group[open] .gchev { transform: rotate(90deg); }
+  .gtitle { font-size: 14.5px; font-weight: 600; color: var(--text); }
+  .gdesc { color: var(--muted); font-size: 12.5px; }
+  .ghint { margin-left: auto; font-size: 12px; color: var(--muted); text-align: right; }
+  .ghint.ok { color: var(--accent); } .ghint.warn { color: var(--warn); } .ghint.bad { color: var(--danger); }
+  .group-body { display: flex; flex-direction: column; gap: 16px; padding-top: 16px; min-width: 0; }
+  .group { min-width: 0; }
+  /* 首屏「需要处理」：只列未就绪项，每项给唯一去向 */
+  .readiness { display: flex; flex-direction: column; gap: 8px; }
+  .ready-item { display: flex; align-items: center; gap: 12px; padding: 9px 12px;
+        border: 1px solid var(--line); border-left-width: 3px; border-radius: 5px; background: #121a1d; }
+  .ready-item.ok { border-left-color: var(--accent); }
+  .ready-item.warn { border-left-color: var(--warn); }
+  .ready-item.bad { border-left-color: var(--danger); }
+  .ready-main { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; min-width: 0; }
+  .ready-main b { font-weight: 600; }
+  .ready-text { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .ready-item button { margin-left: auto; white-space: nowrap; }
+  .ready-empty { color: var(--muted); font-size: 12.5px; padding: 2px 0; }
+  .inline-details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+  .inline-details pre { margin-top: 6px; max-height: 180px; }
+  button.busy { opacity: .7; cursor: progress; }
+  .view section { min-width: 0; }
   button { background: #1d2a30; color: var(--text); border: 1px solid var(--line); border-radius: 4px;
            padding: 7px 12px; cursor: pointer; font-size: 13px; }
   button:hover { border-color: var(--accent); }
@@ -35,8 +83,9 @@
   .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
   pre { background: #0b1013; border: 1px solid var(--line); border-radius: 4px; padding: 10px;
         overflow: auto; max-height: 320px; margin: 0; font-size: 12.5px; }
-  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; }
+  .kv { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 6px 12px; }
   .kv b { color: var(--muted); font-weight: 500; }
+  .kv > div { min-width: 0; overflow-wrap: anywhere; }
   .ok { color: var(--accent); } .bad { color: var(--danger); } .warn { color: var(--warn); }
   footer { padding: 10px 24px 24px; color: var(--muted); font-size: 12px; }
   footer a { color: var(--muted); }
@@ -86,6 +135,22 @@
         flex-wrap: wrap; margin-top: 9px; }
   .sugitem .sugops button { min-width: 96px; white-space: nowrap; }
   .sugitem .sugops .sugmanual { color: var(--muted); font-size: 12.5px; margin-right: auto; }
+  /* 窄窗口：单列、表头提示换行、操作按钮不挤在一起；宽表格仍由 .tablewrap 横向滚动 */
+  @media (max-width: 1100px) {
+    .rptgrid { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 860px) {
+    main { padding: 14px; }
+    .tabs { margin-left: -14px; margin-right: -14px; padding: 6px 14px; overflow-x: auto; }
+    .rptgrid { grid-template-columns: 1fr; }
+    .kv { grid-template-columns: 92px minmax(0, 1fr); }
+    input[type=password] { width: 100%; }
+    .gdesc { display: none; }
+    .ghint { margin-left: 0; width: 100%; text-align: left; }
+    .ready-item { align-items: flex-start; flex-wrap: wrap; }
+    .ready-item button { margin-left: 0; }
+    .sugitem .sugops button { min-width: 0; }
+  }
 </style>
 </head>
 <body>
@@ -99,13 +164,7 @@
 </header>
 
 <main>
-  <section>
-    <h2>运行状态</h2>
-    <div class="kv" id="status">—</div>
-    <div class="row"><button id="refresh">刷新</button></div>
-  </section>
-
-  <section>
+  <section id="sec-pending" class="decision">
     <h2>待确认变更</h2>
     <div class="kv" id="pending">无</div>
     <div class="row">
@@ -119,398 +178,36 @@
     </p>
   </section>
 
-  <section class="wide">
+  <nav class="tabs" role="tablist" aria-label="管理台分区">
+    <button class="tab active" role="tab" aria-selected="true" data-view="overview">概览<span id="tab-pending-badge" class="tabbadge" hidden>待确认</span></button>
+    <button class="tab" role="tab" aria-selected="false" data-view="config">配置</button>
+    <button class="tab" role="tab" aria-selected="false" data-view="records">记录</button>
+  </nav>
+
+  <div class="view" id="view-overview" role="tabpanel">
+<section id="sec-status">
+    <h2>运行状态</h2>
+    <div class="kv" id="status">—</div>
+    <div class="row"><button id="refresh">刷新</button></div>
+  </section>
+<section class="wide" id="sec-readiness">
+    <h2>需要处理 <span id="readiness-count" class="kv" style="color:var(--muted)"></span></h2>
+    <div id="readiness" class="readiness">加载中…</div>
+    <p class="msg" style="margin:10px 0 0">这里只列需要你决定或补齐的项；配置在「配置」页签，报告与记录在「记录」页签。</p>
+  </section>
+<section class="wide" id="sec-suggestions">
     <h2>容器暴露面建议 <span id="sugcount" class="kv" style="color:var(--muted)"></span></h2>
     <div class="suglist" id="suggestions">（未扫描）</div>
-    <div class="row"><button id="scan">立即扫描</button></div>
+    <div class="row"><button id="scan">立即扫描</button><span id="sugscan-msg" class="msg"></span></div>
     <p style="color:var(--muted);margin:10px 0 0">扫描只产出建议，不改规则。「接受」会写入 policy/overlay.json 并立即应用，仍受 60 秒确认窗口约束。</p>
   </section>
-
-  <section class="wide">
-    <h2>docker 网络治理 <span id="dkcount" class="kv" style="color:var(--muted)"></span></h2>
-    <div class="kv" id="dockernet">（未加载）</div>
-    <div class="row">
-      <button id="dkrefresh">刷新对照</button>
-      <button class="primary" id="dkattach" disabled>纳入新网桥</button>
-      <button class="danger" id="dkprune" disabled>清理失效网桥</button>
-    </div>
-    <p style="color:var(--muted);margin:10px 0 0">docker 网络重建后网桥名会变：旧名字留在规则里永不命中，新名字默认不受治理。两个按钮各自只做一次批量变更（写 overlay、不动 fw.json），并且仍然走 60 秒确认窗口。</p>
-  </section>
-
-  <section class="wide">
-    <h2>运行报告（日报 / 周报 / 月报）<span id="rptstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptgrid">
-  <div class="rptcard">
-    <h3>日报</h3>
-    <label><input type="checkbox" id="rpt-daily-en"> 启用（关闭时仍可手工生成）</label>
-    <label>发送时间</label>
-    <input type="text" id="rpt-daily-at" placeholder="08:30">
-    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
-    <textarea id="rpt-daily-to" rows="3" placeholder="ops@example.com"></textarea>
-    <div class="rptch">
-      <label><input type="checkbox" id="rpt-daily-ch-file"> 落盘</label>
-      <label><input type="checkbox" id="rpt-daily-ch-mail"> 邮件</label>
-      <label><input type="checkbox" id="rpt-daily-ch-hook"> webhook</label>
-    </div>
-    <div class="row">
-      <button id="rpt-daily-save">保存日报</button>
-      <button id="rpt-daily-prev">预览</button>
-      <button class="primary" id="rpt-daily-send">立即发送</button>
-    </div>
-    <div id="rpt-daily-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
   </div>
-  <div class="rptcard">
-    <h3>周报</h3>
-    <label><input type="checkbox" id="rpt-weekly-en"> 启用（关闭时仍可手工生成）</label>
-    <label>发送时间</label>
-    <input type="text" id="rpt-weekly-at" placeholder="MON 08:30">
-    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
-    <textarea id="rpt-weekly-to" rows="3" placeholder="team@example.com"></textarea>
-    <div class="rptch">
-      <label><input type="checkbox" id="rpt-weekly-ch-file"> 落盘</label>
-      <label><input type="checkbox" id="rpt-weekly-ch-mail"> 邮件</label>
-      <label><input type="checkbox" id="rpt-weekly-ch-hook"> webhook</label>
-    </div>
-    <div class="row">
-      <button id="rpt-weekly-save">保存周报</button>
-      <button id="rpt-weekly-prev">预览</button>
-      <button class="primary" id="rpt-weekly-send">立即发送</button>
-    </div>
-    <div id="rpt-weekly-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
-  </div>
-  <div class="rptcard">
-    <h3>月报</h3>
-    <label><input type="checkbox" id="rpt-monthly-en"> 启用（关闭时仍可手工生成）</label>
-    <label>发送时间</label>
-    <input type="text" id="rpt-monthly-at" placeholder="1 08:30">
-    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
-    <textarea id="rpt-monthly-to" rows="3" placeholder="it@example.com"></textarea>
-    <div class="rptch">
-      <label><input type="checkbox" id="rpt-monthly-ch-file"> 落盘</label>
-      <label><input type="checkbox" id="rpt-monthly-ch-mail"> 邮件</label>
-      <label><input type="checkbox" id="rpt-monthly-ch-hook"> webhook</label>
-    </div>
-    <div class="row">
-      <button id="rpt-monthly-save">保存月报</button>
-      <button id="rpt-monthly-prev">预览</button>
-      <button class="primary" id="rpt-monthly-send">立即发送</button>
-    </div>
-    <div id="rpt-monthly-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
-  </div>
-    </div>
-    <div class="row">
-      <button id="rptrefresh">刷新计划</button>
-      <span style="color:var(--muted);font-size:12.5px">改计划只写 <code>report-plan.json</code>（不动 config.json、不动规则）；「立即发送」是真的外发，会再二次确认。</span>
-    </div>
-    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">最近归档</h3>
-    <div id="rptarch" style="color:var(--muted);font-size:12.5px">（未加载）</div>
-    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">预览输出（Markdown）</h3>
-    <pre id="rptmd">（点「预览」生成一份不发送的报告）</pre>
-  </section>
 
-  <section class="wide">
-    <h2>病毒扫描计划 <span id="scanstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptgrid">
-      <div class="rptcard">
-        <h3>全盘扫描</h3>
-        <label><input type="checkbox" id="scan-full-en"> 启用</label>
-        <label>时间（HH:MM 或 SUN 03:00）</label>
-        <input type="text" id="scan-full-at" placeholder="SUN 03:00">
-        <label>扫描根（逗号/换行分隔；留空回退基础扫描根）</label>
-        <textarea id="scan-full-roots" rows="2" placeholder="/"></textarea>
-      </div>
-      <div class="rptcard">
-        <h3>增量扫描</h3>
-        <label><input type="checkbox" id="scan-inc-en"> 启用</label>
-        <label>间隔（分钟，1..1440）</label>
-        <input type="text" id="scan-inc-min" placeholder="10">
-        <label>扫描根（留空回退全盘/基础扫描根）</label>
-        <textarea id="scan-inc-roots" rows="2"></textarea>
-      </div>
-      <div class="rptcard">
-        <h3>基础扫描根 / 排除目录</h3>
-        <label>扫描根（scan_roots）</label>
-        <textarea id="scan-roots" rows="2" placeholder="/"></textarea>
-        <label>排除目录</label>
-        <textarea id="scan-excludes" rows="4"></textarea>
-      </div>
-    </div>
-    <div class="row">
-      <button class="primary" id="scan-save">保存扫描计划</button>
-      <span id="scan-msg" class="msg"></span>
-    </div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      只写数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>；
-      扫描根必须是绝对路径。修改从下一轮调度（最多 30 秒）开始生效。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>手动扫描与隔离区 <span id="avstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptgrid">
-      <div class="rptcard">
-        <h3>手动扫描</h3>
-        <label>路径（绝对路径；文件或目录）</label>
-        <input type="text" id="av-path" placeholder="/tmp/upload 或 /home/user/file">
-        <label>命中处置</label>
-        <select id="av-action">
-          <option value="quarantine">隔离（默认）</option>
-          <option value="alert">只告警</option>
-          <option value="delete">删除（系统路径自动降级为隔离）</option>
-        </select>
-        <label><input type="checkbox" id="av-dry"> 只演练（不搬文件、不删除）</label>
-        <div class="row">
-          <button class="primary" id="av-scan-btn">开始扫描</button>
-          <button id="av-refresh">刷新状态</button>
-        </div>
-        <div id="av-scan-msg" class="msg" style="margin-top:8px">尚未启动扫描</div>
-      </div>
-      <div class="rptcard">
-        <h3>最近一次手动扫描</h3>
-        <div id="av-result" style="color:var(--muted);font-size:12.5px">（无）</div>
-      </div>
-      <div class="rptcard">
-        <h3>扫描组件</h3>
-        <div id="av-health" style="color:var(--muted);font-size:12.5px">检测中…</div>
-        <div id="av-install-plan" class="msg" style="margin-top:6px"></div>
-        <div class="row" style="margin-top:8px">
-          <button class="primary" id="av-install-btn" disabled>一键安装 ClamAV</button>
-        </div>
-        <div id="av-install-msg" class="msg" style="margin-top:6px"></div>
-        <pre id="av-install-out" style="display:none;margin-top:8px;max-height:220px"></pre>
-      </div>
-    </div>
-    <div class="rptcard" style="margin-top:12px">
-      <h3>扫描引擎（ClamAV / YARA / LMD） <span id="av-engine-summary" class="msg" style="font-weight:400"></span></h3>
-      <div class="kv" style="grid-template-columns:96px 1fr;align-items:start">
-        <b>ClamAV</b>
-        <div id="av-eng-clamav" class="msg">检测中…</div>
-        <b>YARA</b>
-        <div id="av-eng-yara" class="msg">检测中…</div>
-        <b>LMD</b>
-        <div>
-          <div id="av-eng-lmd" class="msg">检测中…</div>
-          <div class="row" style="margin-top:6px">
-            <button id="av-lmd-btn" disabled>更新 LMD 签名</button>
-          </div>
-        </div>
-      </div>
-      <div id="av-lmd-out" class="msg" style="margin-top:6px"></div>
-      <div id="av-realtime" class="msg" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">实时监控：检测中…</div>
-    </div>
-    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">隔离区</h3>
-    <div class="row" style="margin-top:0">
-      <button id="av-q-refresh">刷新隔离区</button>
-      <span id="av-q-msg" class="msg"></span>
-    </div>
-    <div id="av-qtable" style="color:var(--muted);margin-top:10px">（未加载）</div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      扫描在后台执行，页面只轮询进度；隔离 payload 权限 0000，元数据保留原路径/属主/权限/mtime。
-      还原与永久删除都会写审计；<b>永久删除不可恢复</b>。系统路径的 delete 会自动降级为隔离。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>告警渠道 <span id="alertstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptgrid">
-      <div class="rptcard">
-        <h3>通道</h3>
-        <label><input type="checkbox" id="alert-ch-mail"> 邮件（SMTP）</label>
-        <label><input type="checkbox" id="alert-ch-hook"> webhook</label>
-        <label>Webhook URL（留空=不改）</label>
-        <input type="text" id="alert-webhook" placeholder="https://...">
-        <label><input type="checkbox" id="alert-webhook-clear"> 清除已保存的 webhook</label>
-      </div>
-      <div class="rptcard">
-        <h3>SMTP</h3>
-        <label>服务器</label>
-        <input type="text" id="alert-smtp-host" placeholder="smtp.example.com">
-        <label>端口（0 = 默认 587）</label>
-        <input type="text" id="alert-smtp-port" placeholder="587">
-        <label>用户名</label>
-        <input type="text" id="alert-smtp-user">
-        <label>密码（留空=不改）</label>
-        <input type="password" id="alert-smtp-pass" autocomplete="new-password">
-        <label><input type="checkbox" id="alert-smtp-pass-clear"> 清除已保存的密码</label>
-        <label>发件人</label>
-        <input type="text" id="alert-smtp-from" placeholder="secops@example.com">
-        <label>接收人（逗号/换行分隔）</label>
-        <textarea id="alert-smtp-to" rows="3" placeholder="ops@example.com"></textarea>
-      </div>
-    </div>
-    <div class="row">
-      <button class="primary" id="alert-save">保存告警渠道</button>
-      <span id="alert-msg" class="msg"></span>
-    </div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      两个通道都不勾 = 自动（配了哪个用哪个）。密码与 webhook 的路径/查询串只写 0600 文件，界面不回显明文。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>AI 模型接入（规则工厂）<span id="aistate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptgrid">
-      <div class="rptcard">
-        <h3>上游</h3>
-        <label>上游协议</label>
-        <select id="ai-protocol">
-          <option value="openai">OpenAI Chat Completions</option>
-          <option value="openai-responses">OpenAI Responses</option>
-          <option value="anthropic">Anthropic Messages</option>
-          <option value="gemini">Gemini 原生 Generate Content</option>
-        </select>
-        <label>Base URL（留空 = 按协议用厂商默认）</label>
-        <input type="text" id="ai-base-url" placeholder="https://api.openai.com/v1">
-        <div id="ai-base-hint" style="color:var(--muted);font-size:12px;margin-top:4px"></div>
-        <div style="color:var(--muted);font-size:12px;margin-top:6px">
-          实际请求地址：<code id="ai-endpoint">-</code>
-        </div>
-        <label>上游 API Key（留空 = 不改）</label>
-        <input type="password" id="ai-key" autocomplete="new-password" style="width:100%">
-      </div>
-      <div class="rptcard">
-        <h3>模型</h3>
-        <label>模型列表（英文逗号或每行一个）</label>
-        <textarea id="ai-models" rows="4" placeholder="gpt-4o-mini&#10;gpt-4.1-mini"></textarea>
-        <label>默认模型（留空 = 列表第一项）</label>
-        <input type="text" id="ai-default-model" placeholder="gpt-4o-mini">
-        <div class="row">
-          <button class="primary" id="ai-save">保存 AI 配置</button>
-          <button id="ai-test">测试连接</button>
-        </div>
-        <div class="row" style="margin-top:8px"><span id="ai-msg" class="msg"></span></div>
-        <div class="row" style="margin-top:2px"><span id="ai-test-result" class="msg"></span></div>
-      </div>
-    </div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      四种协议各自按官方格式构造请求与解析响应：Chat Completions（<code>messages</code>）、Responses（<code>input</code>/<code>output</code>）、
-      Anthropic Messages（<code>system</code> 独立字段 + <code>x-api-key</code>）、Gemini（<code>contents</code> + <code>systemInstruction</code> + <code>?key=</code>）。
-      切换协议会自动带出该协议的默认 Base URL，仍可改成自建网关；历史值 spark/custom 继续按 OpenAI 兼容格式发送。
-      配置写入数据目录的 0600 运行期文件，<b>不写进仓库、不回写 config.json</b>；Key 只回显尾号。
-      保存后配置变更进审计，只记协议 / Base URL 主机名 / 请求路径 / 模型，不记 Key。
-      「测试连接」只发一句“你好”（非流式、限制长度），不落库、不写业务数据；它只验证当前填写的上游是否可达。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>情报源（IP 黑名单）<span id="intelstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div id="intelfeeds" style="color:var(--muted)">（未加载）</div>
-    <div class="row"><button id="intelrefresh">刷新</button></div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      这里做两件事：把第三方黑名单拉进来，以及让每个源自己去注册、回填属于你的 key。
-      拉黑名单<b>不消耗逐 IP 查询额度</b>；key 只存在数据目录的 0600 文件里，界面只回显尾 4 位。
-      IP 只进 <code>intel4/intel6</code> 集合，链序是白名单(-200)先于封禁(-100)，<b>外部情报盖不掉你自己的 allow</b>。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>地理解析库（MaxMind GeoLite2）<span id="geostate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptcard" style="margin-bottom:10px">
-      <h3>数据源与开关</h3>
-      <label><input type="checkbox" id="geo-enabled"> 启用 GeoIP</label>
-      <label>数据源</label>
-      <select id="geo-source">
-        <option value="auto">自动（沿用 config.json）</option>
-        <option value="maxmind">MaxMind GeoLite2（在线下载）</option>
-        <option value="local">本地 CSV（禁止在线下载）</option>
-      </select>
-      <div class="row">
-        <button class="primary" id="geo-save">保存 GeoIP 配置</button>
-        <span id="geo-msg" class="msg"></span>
-      </div>
-      <div style="color:var(--muted);font-size:12px;margin-top:6px">
-        关闭开关或选择本地 CSV 后，界面禁止 MaxMind 在线下载；不会自动改动已有策略里的 geo 规则。
-      </div>
-    </div>
-    <div id="geobox" style="color:var(--muted)">（未加载）</div>
-    <div class="row"><button id="georefresh">刷新</button></div>
-    <div class="rptcard" style="margin-top:10px">
-      <h3>本地 CSV 构建（不联网）</h3>
-      <label>CSV 路径（留空 = 当前数据源指向的文件）</label>
-      <input type="text" id="geo-csv-path" placeholder="/var/lib/secops/geo/geolite2-country.csv">
-      <label>国家代码（逗号/空格分隔；留空 = config.json 的 geo.countries）</label>
-      <input type="text" id="geo-build-countries" placeholder="CN,US">
-      <label>省/州（可选，精确匹配）</label>
-      <input type="text" id="geo-build-province">
-      <label><input type="checkbox" id="geo-build-skip-header"> CSV 首行是表头</label>
-      <div class="row">
-        <button class="primary" id="geo-build-btn">开始构建</button>
-        <button id="geo-build-refresh">刷新构建状态</button>
-      </div>
-      <div id="geo-build-msg" class="msg" style="margin-top:8px">未启动构建</div>
-    </div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      串行 + 状态轮询，避免大 CSV 解析把请求卡死；构建结果写入 state，防火墙规则仍需重新应用一次才生效。
-      本地文件由你自行准备（DB-IP City Lite 或同列序 CSV），程序不联网、不代下。
-    </p>
-    <p style="color:var(--muted);margin:10px 0 0">
-      地理封禁要先有一份国家归属库。GeoLite2 是免费的，但<b>必须你自己注册</b>——我们不代持账号、也不内置任何人的 key。
-      下载后会在本机解包、转成 secops 自己的 CSV，再按 <code>geo.countries</code> 里点名的国家生成集合。
-      本程序使用官方 <b>CSV 包</b>转换（不引入 .mmdb 第三方库），在线库固定写在
-      <code>/var/lib/secops/geo/geolite2-country.csv</code>；<code>geo.data_file</code> 只是本地库备用路径。
-      使用与再分发受 MaxMind EULA 约束，界面与文档需保留署名。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>fail2ban <span id="f2bstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="rptcard" style="margin-bottom:12px">
-      <h3>组件安装</h3>
-      <div id="f2b-install-info" style="color:var(--muted);font-size:12.5px">检测中…</div>
-      <div class="row" style="margin-top:8px">
-        <button class="primary" id="f2b-install-btn" disabled>一键安装 fail2ban</button>
-      </div>
-      <div id="f2b-install-msg" class="msg" style="margin-top:8px">尚未安装</div>
-      <pre id="f2b-install-out" style="display:none;margin-top:8px"></pre>
-    </div>
-    <div class="rptcard">
-      <h3>运行状态</h3>
-      <div id="f2bjails" style="color:var(--muted);font-size:12.5px">（未加载）</div>
-      <div class="row"><button id="f2b-refresh">刷新</button></div>
-    </div>
-    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">内置 jail 模板</h3>
-    <div id="f2btemplates" style="color:var(--muted)">（未加载）</div>
-    <pre id="f2bpreview" style="display:none;margin-top:10px"></pre>
-    <p style="color:var(--muted);margin:10px 0 0">
-      安装走系统包管理器（按发行版家族选 apt / dnf / zypper / pacman / apk），装完会复查
-      <code>fail2ban-client --version</code>、服务是否 active、<code>fail2ban-client -t</code> 与自带 filter 是否就位。
-      <b>安装只装包与启动服务，不写任何 jail、不改防火墙规则</b>，审计记录在 <code>f2b.install</code>。
-      写入 <code>jail.d/&lt;name&gt;.local</code>（自建 filter 同时写 <code>filter.d</code>）后执行
-      <code>fail2ban-client -t</code> 校验，失败会自动恢复原文件；不会覆盖发行版自带 filter。
-      预览只渲染不落盘。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>管理入口（SSH 来源）<span id="peersstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="kv" id="peersmeta">（未加载）</div>
-    <div id="peertable" style="margin-top:10px;color:var(--muted)">（未加载）</div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      只读面板：从 <code>/proc/net/tcp{,6}</code> 解析当前已建立的 SSH 来源，并判断是否已在策略 allow 里。
-      「加入白名单」仍走防火墙策略的 60 秒确认窗口，不会绕过。云控制台走带外管理通道，通常不需要也不要试图加白。
-    </p>
-  </section>
-
-  <section class="wide">
-    <h2>本地恶意 IP <span id="ipstate" style="color:var(--muted);font-weight:400"></span></h2>
-    <div class="row" style="margin-top:0">
-      <select id="ipsource" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px"></select>
-      <select id="ipfamily" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px">
-        <option value="">全部</option><option value="v4">仅 IPv4</option><option value="v6">仅 IPv6</option>
-      </select>
-      <input id="ipq" type="text" autocomplete="off" placeholder="搜网段（如 1.2.3）" style="width:200px">
-      <button id="ipquery" class="primary">查询</button>
-      <button id="ipcsv">导出 CSV</button>
-      <button id="iptxt">导出 TXT</button>
-    </div>
-    <div id="iptable" style="color:var(--muted)">（未加载）</div>
-    <p style="color:var(--muted);margin:10px 0 0">
-      这里只展示<b>本机已经收集到的</b>条目，不提供任何"提交/举报"入口——产品不发帖子、不收 UGC，也就不需要审核、申诉和备案。
-      条目是聚合后的 CIDR（nft 里存的就是这个），不是原始散 IP；默认显示前 200 条，导出拿全量。
-    </p>
-  </section>
-
-  <section class="wide">
+  <div class="view" id="view-config" role="tabpanel" hidden>
+<details class="group" id="grp-fw">
+  <summary><span class="gchev">▸</span><span class="gtitle">防火墙与网络</span><span class="gdesc">策略、端口规则、docker 网络治理</span><span class="ghint" id="grp-fw-hint"></span></summary>
+  <div class="group-body">
+<section class="wide" id="sec-policy">
     <h2>防火墙策略 <span id="polstate" style="color:var(--muted);font-weight:400"></span></h2>
     <div class="kv" id="polmeta">（未加载）</div>
 
@@ -586,8 +283,301 @@
     <h2 style="margin-top:16px">预览输出</h2>
     <pre id="out">（未预览）</pre>
   </section>
+<section class="wide" id="sec-docker">
+    <h2>docker 网络治理 <span id="dkcount" class="kv" style="color:var(--muted)"></span></h2>
+    <div class="kv" id="dockernet">（未加载）</div>
+    <div class="row">
+      <button id="dkrefresh">刷新对照</button>
+      <button class="primary" id="dkattach" disabled>纳入新网桥</button>
+      <button class="danger" id="dkprune" disabled>清理失效网桥</button>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">docker 网络重建后网桥名会变：旧名字留在规则里永不命中，新名字默认不受治理。两个按钮各自只做一次批量变更（写 overlay、不动 fw.json），并且仍然走 60 秒确认窗口。</p>
+  </section>
+  </div>
+</details>
 
-  <section class="wide">
+<details class="group" id="grp-scan">
+  <summary><span class="gchev">▸</span><span class="gtitle">扫描与防护</span><span class="gdesc">扫描计划、手动扫描与隔离区、扫描引擎、fail2ban</span><span class="ghint" id="grp-scan-hint"></span></summary>
+  <div class="group-body">
+<section class="wide" id="sec-scanplan">
+    <h2>病毒扫描计划 <span id="scanstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>全盘扫描</h3>
+        <label><input type="checkbox" id="scan-full-en"> 启用</label>
+        <label>时间（HH:MM 或 SUN 03:00）</label>
+        <input type="text" id="scan-full-at" placeholder="SUN 03:00">
+        <label>扫描根（逗号/换行分隔；留空回退基础扫描根）</label>
+        <textarea id="scan-full-roots" rows="2" placeholder="/"></textarea>
+      </div>
+      <div class="rptcard">
+        <h3>增量扫描</h3>
+        <label><input type="checkbox" id="scan-inc-en"> 启用</label>
+        <label>间隔（分钟，1..1440）</label>
+        <input type="text" id="scan-inc-min" placeholder="10">
+        <label>扫描根（留空回退全盘/基础扫描根）</label>
+        <textarea id="scan-inc-roots" rows="2"></textarea>
+      </div>
+      <div class="rptcard">
+        <h3>基础扫描根 / 排除目录</h3>
+        <label>扫描根（scan_roots）</label>
+        <textarea id="scan-roots" rows="2" placeholder="/"></textarea>
+        <label>排除目录</label>
+        <textarea id="scan-excludes" rows="4"></textarea>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="scan-save">保存扫描计划</button>
+      <span id="scan-msg" class="msg"></span>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      只写数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>；
+      扫描根必须是绝对路径。修改从下一轮调度（最多 30 秒）开始生效。
+    </p>
+  </section>
+<section class="wide" id="sec-av">
+    <h2>手动扫描与隔离区 <span id="avstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>手动扫描</h3>
+        <label>路径（绝对路径；文件或目录）</label>
+        <input type="text" id="av-path" placeholder="/tmp/upload 或 /home/user/file">
+        <label>命中处置</label>
+        <select id="av-action">
+          <option value="quarantine">隔离（默认）</option>
+          <option value="alert">只告警</option>
+          <option value="delete">删除（系统路径自动降级为隔离）</option>
+        </select>
+        <label><input type="checkbox" id="av-dry"> 只演练（不搬文件、不删除）</label>
+        <div class="row">
+          <button class="primary" id="av-scan-btn">开始扫描</button>
+          <button id="av-refresh">刷新状态</button>
+        </div>
+        <div id="av-scan-msg" class="msg" style="margin-top:8px">尚未启动扫描</div>
+      </div>
+      <div class="rptcard">
+        <h3>最近一次手动扫描</h3>
+        <div id="av-result" style="color:var(--muted);font-size:12.5px">（无）</div>
+      </div>
+      <div class="rptcard">
+        <h3>扫描组件</h3>
+        <div id="av-health" style="color:var(--muted);font-size:12.5px">检测中…</div>
+        <div id="av-install-plan" class="msg" style="margin-top:6px"></div>
+        <div class="row" style="margin-top:8px">
+          <button class="primary" id="av-install-btn" disabled>一键安装 ClamAV</button>
+        </div>
+        <div id="av-install-msg" class="msg" style="margin-top:6px"></div>
+        <pre id="av-install-out" style="display:none;margin-top:8px;max-height:220px"></pre>
+      </div>
+    </div>
+    <div class="rptcard" style="margin-top:12px">
+      <h3>扫描引擎（ClamAV / YARA / LMD） <span id="av-engine-summary" class="msg" style="font-weight:400"></span></h3>
+      <div class="kv" style="grid-template-columns:96px 1fr;align-items:start">
+        <b>ClamAV</b>
+        <div id="av-eng-clamav" class="msg">检测中…</div>
+        <b>YARA</b>
+        <div id="av-eng-yara" class="msg">检测中…</div>
+        <b>LMD</b>
+        <div>
+          <div id="av-eng-lmd" class="msg">检测中…</div>
+          <div class="row" style="margin-top:6px">
+            <button id="av-lmd-btn" disabled>更新 LMD 签名</button>
+          </div>
+        </div>
+      </div>
+      <div id="av-lmd-out" class="msg" style="margin-top:6px"></div>
+      <div id="av-realtime" class="msg" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">实时监控：检测中…</div>
+    </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">隔离区</h3>
+    <div class="row" style="margin-top:0">
+      <button id="av-q-refresh">刷新隔离区</button>
+      <span id="av-q-msg" class="msg"></span>
+    </div>
+    <div id="av-qtable" style="color:var(--muted);margin-top:10px">（未加载）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      扫描在后台执行，页面只轮询进度；隔离 payload 权限 0000，元数据保留原路径/属主/权限/mtime。
+      还原与永久删除都会写审计；<b>永久删除不可恢复</b>。系统路径的 delete 会自动降级为隔离。
+    </p>
+  </section>
+<section class="wide" id="sec-f2b">
+    <h2>fail2ban <span id="f2bstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptcard" style="margin-bottom:12px">
+      <h3>组件安装</h3>
+      <div id="f2b-install-info" style="color:var(--muted);font-size:12.5px">检测中…</div>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="f2b-install-btn" disabled>一键安装 fail2ban</button>
+      </div>
+      <div id="f2b-install-msg" class="msg" style="margin-top:8px">尚未安装</div>
+      <pre id="f2b-install-out" style="display:none;margin-top:8px"></pre>
+    </div>
+    <div class="rptcard">
+      <h3>运行状态</h3>
+      <div id="f2bjails" style="color:var(--muted);font-size:12.5px">（未加载）</div>
+      <div class="row"><button id="f2b-refresh">刷新</button></div>
+    </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">内置 jail 模板</h3>
+    <div id="f2btemplates" style="color:var(--muted)">（未加载）</div>
+    <pre id="f2bpreview" style="display:none;margin-top:10px"></pre>
+    <p style="color:var(--muted);margin:10px 0 0">
+      安装走系统包管理器（按发行版家族选 apt / dnf / zypper / pacman / apk），装完会复查
+      <code>fail2ban-client --version</code>、服务是否 active、<code>fail2ban-client -t</code> 与自带 filter 是否就位。
+      <b>安装只装包与启动服务，不写任何 jail、不改防火墙规则</b>，审计记录在 <code>f2b.install</code>。
+      写入 <code>jail.d/&lt;name&gt;.local</code>（自建 filter 同时写 <code>filter.d</code>）后执行
+      <code>fail2ban-client -t</code> 校验，失败会自动恢复原文件；不会覆盖发行版自带 filter。
+      预览只渲染不落盘。
+    </p>
+  </section>
+  </div>
+</details>
+
+<details class="group" id="grp-notify">
+  <summary><span class="gchev">▸</span><span class="gtitle">通知与情报</span><span class="gdesc">告警渠道、情报源、AI 模型接入</span><span class="ghint" id="grp-notify-hint"></span></summary>
+  <div class="group-body">
+<section class="wide" id="sec-alert">
+    <h2>告警渠道 <span id="alertstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>通道</h3>
+        <label><input type="checkbox" id="alert-ch-mail"> 邮件（SMTP）</label>
+        <label><input type="checkbox" id="alert-ch-hook"> webhook</label>
+        <label>Webhook URL（留空=不改）</label>
+        <input type="text" id="alert-webhook" placeholder="https://...">
+        <label><input type="checkbox" id="alert-webhook-clear"> 清除已保存的 webhook</label>
+      </div>
+      <div class="rptcard">
+        <h3>SMTP</h3>
+        <label>服务器</label>
+        <input type="text" id="alert-smtp-host" placeholder="smtp.example.com">
+        <label>端口（0 = 默认 587）</label>
+        <input type="text" id="alert-smtp-port" placeholder="587">
+        <label>用户名</label>
+        <input type="text" id="alert-smtp-user">
+        <label>密码（留空=不改）</label>
+        <input type="password" id="alert-smtp-pass" autocomplete="new-password">
+        <label><input type="checkbox" id="alert-smtp-pass-clear"> 清除已保存的密码</label>
+        <label>发件人</label>
+        <input type="text" id="alert-smtp-from" placeholder="secops@example.com">
+        <label>接收人（逗号/换行分隔）</label>
+        <textarea id="alert-smtp-to" rows="3" placeholder="ops@example.com"></textarea>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="alert-save">保存告警渠道</button>
+      <span id="alert-msg" class="msg"></span>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      两个通道都不勾 = 自动（配了哪个用哪个）。密码与 webhook 的路径/查询串只写 0600 文件，界面不回显明文。
+    </p>
+  </section>
+<section class="wide" id="sec-intel">
+    <h2>情报源（IP 黑名单）<span id="intelstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div id="intelfeeds" style="color:var(--muted)">（未加载）</div>
+    <div class="row"><button id="intelrefresh">刷新</button></div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      这里做两件事：把第三方黑名单拉进来，以及让每个源自己去注册、回填属于你的 key。
+      拉黑名单<b>不消耗逐 IP 查询额度</b>；key 只存在数据目录的 0600 文件里，界面只回显尾 4 位。
+      IP 只进 <code>intel4/intel6</code> 集合，链序是白名单(-200)先于封禁(-100)，<b>外部情报盖不掉你自己的 allow</b>。
+    </p>
+  </section>
+<section class="wide" id="sec-ai">
+    <h2>AI 模型接入（规则工厂）<span id="aistate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>上游</h3>
+        <label>上游协议</label>
+        <select id="ai-protocol">
+          <option value="openai">OpenAI Chat Completions</option>
+          <option value="openai-responses">OpenAI Responses</option>
+          <option value="anthropic">Anthropic Messages</option>
+          <option value="gemini">Gemini 原生 Generate Content</option>
+        </select>
+        <label>Base URL（留空 = 按协议用厂商默认）</label>
+        <input type="text" id="ai-base-url" placeholder="https://api.openai.com/v1">
+        <div id="ai-base-hint" style="color:var(--muted);font-size:12px;margin-top:4px"></div>
+        <div style="color:var(--muted);font-size:12px;margin-top:6px">
+          实际请求地址：<code id="ai-endpoint">-</code>
+        </div>
+        <label>上游 API Key（留空 = 不改）</label>
+        <input type="password" id="ai-key" autocomplete="new-password" style="width:100%">
+      </div>
+      <div class="rptcard">
+        <h3>模型</h3>
+        <label>模型列表（英文逗号或每行一个）</label>
+        <textarea id="ai-models" rows="4" placeholder="gpt-4o-mini&#10;gpt-4.1-mini"></textarea>
+        <label>默认模型（留空 = 列表第一项）</label>
+        <input type="text" id="ai-default-model" placeholder="gpt-4o-mini">
+        <div class="row">
+          <button class="primary" id="ai-save">保存 AI 配置</button>
+          <button id="ai-test">测试连接</button>
+        </div>
+        <div class="row" style="margin-top:8px"><span id="ai-msg" class="msg"></span></div>
+        <div class="row" style="margin-top:2px"><span id="ai-test-result" class="msg"></span></div>
+      </div>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      四种协议各自按官方格式构造请求与解析响应：Chat Completions（<code>messages</code>）、Responses（<code>input</code>/<code>output</code>）、
+      Anthropic Messages（<code>system</code> 独立字段 + <code>x-api-key</code>）、Gemini（<code>contents</code> + <code>systemInstruction</code> + <code>?key=</code>）。
+      切换协议会自动带出该协议的默认 Base URL，仍可改成自建网关；历史值 spark/custom 继续按 OpenAI 兼容格式发送。
+      配置写入数据目录的 0600 运行期文件，<b>不写进仓库、不回写 config.json</b>；Key 只回显尾号。
+      保存后配置变更进审计，只记协议 / Base URL 主机名 / 请求路径 / 模型，不记 Key。
+      「测试连接」只发一句“你好”（非流式、限制长度），不落库、不写业务数据；它只验证当前填写的上游是否可达。
+    </p>
+  </section>
+  </div>
+</details>
+
+<details class="group" id="grp-geo">
+  <summary><span class="gchev">▸</span><span class="gtitle">地理与账号</span><span class="gdesc">GeoLite2 数据源与本地构建、当前账号改密</span><span class="ghint" id="grp-geo-hint"></span></summary>
+  <div class="group-body">
+<section class="wide" id="sec-geo">
+    <h2>地理解析库（MaxMind GeoLite2）<span id="geostate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptcard" style="margin-bottom:10px">
+      <h3>数据源与开关</h3>
+      <label><input type="checkbox" id="geo-enabled"> 启用 GeoIP</label>
+      <label>数据源</label>
+      <select id="geo-source">
+        <option value="auto">自动（沿用 config.json）</option>
+        <option value="maxmind">MaxMind GeoLite2（在线下载）</option>
+        <option value="local">本地 CSV（禁止在线下载）</option>
+      </select>
+      <div class="row">
+        <button class="primary" id="geo-save">保存 GeoIP 配置</button>
+        <span id="geo-msg" class="msg"></span>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-top:6px">
+        关闭开关或选择本地 CSV 后，界面禁止 MaxMind 在线下载；不会自动改动已有策略里的 geo 规则。
+      </div>
+    </div>
+    <div id="geobox" style="color:var(--muted)">（未加载）</div>
+    <div class="row"><button id="georefresh">刷新</button></div>
+    <div class="rptcard" style="margin-top:10px">
+      <h3>本地 CSV 构建（不联网）</h3>
+      <label>CSV 路径（留空 = 当前数据源指向的文件）</label>
+      <input type="text" id="geo-csv-path" placeholder="/var/lib/secops/geo/geolite2-country.csv">
+      <label>国家代码（逗号/空格分隔；留空 = config.json 的 geo.countries）</label>
+      <input type="text" id="geo-build-countries" placeholder="CN,US">
+      <label>省/州（可选，精确匹配）</label>
+      <input type="text" id="geo-build-province">
+      <label><input type="checkbox" id="geo-build-skip-header"> CSV 首行是表头</label>
+      <div class="row">
+        <button class="primary" id="geo-build-btn">开始构建</button>
+        <button id="geo-build-refresh">刷新构建状态</button>
+      </div>
+      <div id="geo-build-msg" class="msg" style="margin-top:8px">未启动构建</div>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      串行 + 状态轮询，避免大 CSV 解析把请求卡死；构建结果写入 state，防火墙规则仍需重新应用一次才生效。
+      本地文件由你自行准备（DB-IP City Lite 或同列序 CSV），程序不联网、不代下。
+    </p>
+    <p style="color:var(--muted);margin:10px 0 0">
+      地理封禁要先有一份国家归属库。GeoLite2 是免费的，但<b>必须你自己注册</b>——我们不代持账号、也不内置任何人的 key。
+      下载后会在本机解包、转成 secops 自己的 CSV，再按 <code>geo.countries</code> 里点名的国家生成集合。
+      本程序使用官方 <b>CSV 包</b>转换（不引入 .mmdb 第三方库），在线库固定写在
+      <code>/var/lib/secops/geo/geolite2-country.csv</code>；<code>geo.data_file</code> 只是本地库备用路径。
+      使用与再分发受 MaxMind EULA 约束，界面与文档需保留署名。
+    </p>
+  </section>
+<section class="wide" id="sec-account">
     <h2>账号安全 <span id="pwstate" style="color:var(--muted);font-weight:400"></span></h2>
     <div class="rptcard" style="max-width:560px">
       <label>当前密码</label>
@@ -605,8 +595,82 @@
       只修改当前登录账号；密码只存 PBKDF2 哈希，改密事件写入审计链。
     </p>
   </section>
+  </div>
+</details>
+  </div>
 
-  <section class="wide">
+  <div class="view" id="view-records" role="tabpanel" hidden>
+<section class="wide" id="sec-reports">
+    <h2>运行报告（日报 / 周报 / 月报）<span id="rptstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+  <div class="rptcard">
+    <h3>日报</h3>
+    <label><input type="checkbox" id="rpt-daily-en"> 启用（关闭时仍可手工生成）</label>
+    <label>发送时间</label>
+    <input type="text" id="rpt-daily-at" placeholder="08:30">
+    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
+    <textarea id="rpt-daily-to" rows="3" placeholder="ops@example.com"></textarea>
+    <div class="rptch">
+      <label><input type="checkbox" id="rpt-daily-ch-file"> 落盘</label>
+      <label><input type="checkbox" id="rpt-daily-ch-mail"> 邮件</label>
+      <label><input type="checkbox" id="rpt-daily-ch-hook"> webhook</label>
+    </div>
+    <div class="row">
+      <button id="rpt-daily-save">保存日报</button>
+      <button id="rpt-daily-prev">预览</button>
+      <button class="primary" id="rpt-daily-send">立即发送</button>
+    </div>
+    <div id="rpt-daily-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
+  </div>
+  <div class="rptcard">
+    <h3>周报</h3>
+    <label><input type="checkbox" id="rpt-weekly-en"> 启用（关闭时仍可手工生成）</label>
+    <label>发送时间</label>
+    <input type="text" id="rpt-weekly-at" placeholder="MON 08:30">
+    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
+    <textarea id="rpt-weekly-to" rows="3" placeholder="team@example.com"></textarea>
+    <div class="rptch">
+      <label><input type="checkbox" id="rpt-weekly-ch-file"> 落盘</label>
+      <label><input type="checkbox" id="rpt-weekly-ch-mail"> 邮件</label>
+      <label><input type="checkbox" id="rpt-weekly-ch-hook"> webhook</label>
+    </div>
+    <div class="row">
+      <button id="rpt-weekly-save">保存周报</button>
+      <button id="rpt-weekly-prev">预览</button>
+      <button class="primary" id="rpt-weekly-send">立即发送</button>
+    </div>
+    <div id="rpt-weekly-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
+  </div>
+  <div class="rptcard">
+    <h3>月报</h3>
+    <label><input type="checkbox" id="rpt-monthly-en"> 启用（关闭时仍可手工生成）</label>
+    <label>发送时间</label>
+    <input type="text" id="rpt-monthly-at" placeholder="1 08:30">
+    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
+    <textarea id="rpt-monthly-to" rows="3" placeholder="it@example.com"></textarea>
+    <div class="rptch">
+      <label><input type="checkbox" id="rpt-monthly-ch-file"> 落盘</label>
+      <label><input type="checkbox" id="rpt-monthly-ch-mail"> 邮件</label>
+      <label><input type="checkbox" id="rpt-monthly-ch-hook"> webhook</label>
+    </div>
+    <div class="row">
+      <button id="rpt-monthly-save">保存月报</button>
+      <button id="rpt-monthly-prev">预览</button>
+      <button class="primary" id="rpt-monthly-send">立即发送</button>
+    </div>
+    <div id="rpt-monthly-msg" style="margin-top:8px;font-size:12.5px;color:var(--muted)">尚未发送过</div>
+  </div>
+    </div>
+    <div class="row">
+      <button id="rptrefresh">刷新计划</button>
+      <span style="color:var(--muted);font-size:12.5px">改计划只写 <code>report-plan.json</code>（不动 config.json、不动规则）；「立即发送」是真的外发，会再二次确认。</span>
+    </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">最近归档</h3>
+    <div id="rptarch" style="color:var(--muted);font-size:12.5px">（未加载）</div>
+    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">预览输出（Markdown）</h3>
+    <pre id="rptmd">（点「预览」生成一份不发送的报告）</pre>
+  </section>
+<section class="wide" id="sec-audit">
     <h2>审计日志（查询 / 导出 / 哈希链校验）</h2>
     <div class="row" style="margin-top:0">
       <input id="audit-action" type="text" placeholder="动作包含，如 fw." autocomplete="off">
@@ -632,6 +696,34 @@
       审计是追加写 + 哈希链，任何一条被改动都会让后续校验失败。导出会把“谁在什么时候导出了审计”本身记进链里。
     </p>
   </section>
+<section class="wide" id="sec-ip">
+    <h2>本地恶意 IP <span id="ipstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="row" style="margin-top:0">
+      <select id="ipsource" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px"></select>
+      <select id="ipfamily" style="background:#0b1013;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 8px">
+        <option value="">全部</option><option value="v4">仅 IPv4</option><option value="v6">仅 IPv6</option>
+      </select>
+      <input id="ipq" type="text" autocomplete="off" placeholder="搜网段（如 1.2.3）" style="width:200px">
+      <button id="ipquery" class="primary">查询</button>
+      <button id="ipcsv">导出 CSV</button>
+      <button id="iptxt">导出 TXT</button>
+    </div>
+    <div id="iptable" style="color:var(--muted)">（未加载）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      这里只展示<b>本机已经收集到的</b>条目，不提供任何"提交/举报"入口——产品不发帖子、不收 UGC，也就不需要审核、申诉和备案。
+      条目是聚合后的 CIDR（nft 里存的就是这个），不是原始散 IP；默认显示前 200 条，导出拿全量。
+    </p>
+  </section>
+<section class="wide" id="sec-peers">
+    <h2>管理入口（SSH 来源）<span id="peersstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="kv" id="peersmeta">（未加载）</div>
+    <div id="peertable" style="margin-top:10px;color:var(--muted)">（未加载）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      只读面板：从 <code>/proc/net/tcp{,6}</code> 解析当前已建立的 SSH 来源，并判断是否已在策略 allow 里。
+      「加入白名单」仍走防火墙策略的 60 秒确认窗口，不会绕过。云控制台走带外管理通道，通常不需要也不要试图加白。
+    </p>
+  </section>
+  </div>
 </main>
 
 <footer>
@@ -695,6 +787,29 @@ function kv(el, rows) {
     `<b>${k}</b><div class="${cls || ''}">${v}</div>`).join('');
 }
 
+// 长任务统一反馈：按钮进入 busy 态，结束后恢复原文字，避免“点下去没反应”。
+function setBusy(btn, on, label) {
+  if (!btn) return;
+  if (on) {
+    if (!btn.dataset.idleText) btn.dataset.idleText = btn.textContent;
+    btn.disabled = true;
+    btn.classList.add('busy');
+    if (label) btn.textContent = label;
+  } else {
+    btn.disabled = false;
+    btn.classList.remove('busy');
+    if (btn.dataset.idleText) {
+      btn.textContent = btn.dataset.idleText;
+      delete btn.dataset.idleText;
+    }
+  }
+}
+
+async function withBusy(btn, label, work) {
+  setBusy(btn, true, label);
+  try { return await work(); } finally { setBusy(btn, false); }
+}
+
 async function loadStatus() {
   const st = await api('/api/v1/status');
   const b = st.backend || {};
@@ -705,7 +820,10 @@ async function loadStatus() {
     ['管理器', b.manager || '-'],
     ['ufw / firewalld', `${b.ufw_active ? '启用' : '未启用'} / ${b.firewalld_active ? '启用' : '未启用'}`],
     ['告警', notes, notes === '无' ? '' : 'warn'],
-    ['计数器', st.counters && st.counters.length ? JSON.stringify(st.counters) : '（表不存在或未授权读取）'],
+    ['计数器', st.counters && st.counters.length
+      ? '<details class="inline-details"><summary>' + st.counters.length + ' 个集合（点开明细）</summary><pre>'
+        + JSON.stringify(st.counters, null, 2) + '</pre></details>'
+      : '（表不存在或未授权读取）'],
   ];
   // 容器行：0.0.0.0 发布端口由 Docker 的 DNAT 直接放行，input 链管不到 —— 必须标红
   const dk = st.docker;
@@ -728,6 +846,10 @@ async function loadStatus() {
   kv($('status'), rows);
   const p = st.pending;
   $('confirm').disabled = !p; $('rollback').disabled = !p;
+  const pendSec = $('sec-pending');
+  if (pendSec) pendSec.classList.toggle('has-pending', !!p);
+  const badge = $('tab-pending-badge');
+  if (badge) badge.hidden = !p;
   if (!p) { kv($('pending'), [['状态', '无待确认变更', 'ok']]); return; }
   const left = Math.max(0, Math.round((new Date(p.deadline) - Date.now()) / 1000));
   kv($('pending'), [
@@ -1112,7 +1234,7 @@ RPT_KINDS.forEach(function (k) {
     } catch (e) { rptMsg(k, '发送失败：' + e.message, 'bad'); }
   };
 });
-$('rptrefresh').onclick = () => loadReports().catch(e => $('rptarch').textContent = '加载失败：' + e.message);
+$('rptrefresh').onclick = () => withBusy($('rptrefresh'), '刷新中…', () => loadReports()).catch(e => $('rptarch').textContent = '加载失败：' + e.message);
 
 // ---------- 配置入口：扫描计划 / 告警渠道 / GeoIP / 账号改密 ----------
 function setMsg(id, text, cls) {
@@ -1144,6 +1266,8 @@ async function loadScanSettings() {
     + ' / 增量 ' + (r.incremental_enabled ? (r.incremental_minutes + ' 分钟') : '关')
     + ' · 上次增量 ' + fmtTime(r.last_incremental)
     + (r.last_error ? ' · 上次错误：' + r.last_error : '');
+  $('scanstate').className = (r.full_scan_enabled || r.incremental_enabled) ? 'ok' : 'warn';
+  refreshOverview();
 }
 
 $('scan-save').onclick = async () => {
@@ -1187,8 +1311,10 @@ async function loadAlertSettings() {
   $('alert-smtp-to').value = (r.to || []).join('\n');
   $('alertstate').textContent = '　生效通道：' + ((r.effective_channels || []).join(', ') || '无')
     + (r.has_password ? ' · 密码已配置' : '');
+  $('alertstate').className = (r.effective_channels || []).length ? 'ok' : 'warn';
   const w = r.warnings || [];
   if (w.length) setMsg('alert-msg', '注意：' + w.join('；'), 'bad');
+  refreshOverview();
 }
 
 $('alert-save').onclick = async () => {
@@ -1318,7 +1444,9 @@ async function loadAISettings() {
     : '（未配置）';
   $('aistate').textContent = '　' + (AI_PROTOCOL_LABEL[r.protocol] || r.protocol || '-')
     + ' · ' + (r.endpoint || '未配置') + (r.has_key ? '' : ' · 缺 Key');
+  $('aistate').className = r.has_key ? 'ok' : 'warn';
   updateAIHint();
+  refreshOverview();
 }
 
 $('ai-save').onclick = async () => {
@@ -1529,6 +1657,7 @@ async function loadIntel() {
   box.innerHTML = '';
   const on = r.feeds.filter(f => f.enabled).length;
   $('intelstate').textContent = '　' + on + '/' + r.feeds.length + ' 个已启用 · 回填的 key 存在 ' + r.runtime_path;
+  $('intelstate').className = on ? 'ok' : 'warn';
   for (const f of r.feeds) box.appendChild(intelCard(f));
 }
 
@@ -1855,6 +1984,8 @@ async function loadGeo() {
     + (g.has_key ? ' · 凭据已配置' : ' · 未配置凭据')
     + (g.enabled ? '' : ' · 已关闭')
     + ' · 数据源 ' + (g.source || 'auto');
+  $('geostate').className = g.present ? 'ok' : 'warn';
+  refreshOverview();
   box.appendChild(geoCard(g));
   if (!$('geo-csv-path').value) $('geo-csv-path').value = g.data_file || '';
 }
@@ -2367,6 +2498,7 @@ async function loadAV() {
   if (r.running) renderAVJob(r.running);
   else if ((r.recent || []).length) renderAVJob(r.recent[0]);
   if (r.action) $('av-action').value = r.action;
+  refreshOverview();
 }
 
 async function loadQuarantine() {
@@ -2460,8 +2592,11 @@ $('av-scan-btn').onclick = async () => {
   }
   await loadAV().catch(() => { btn.disabled = false; });
 };
-$('av-refresh').onclick = () => { loadAV().catch(e => setMsg('av-scan-msg', '加载失败：' + e.message, 'bad')); loadQuarantine().catch(() => {}); };
-$('av-q-refresh').onclick = () => loadQuarantine().catch(e => setMsg('av-q-msg', '加载失败：' + e.message, 'bad'));
+$('av-refresh').onclick = () => withBusy($('av-refresh'), '刷新中…', async () => {
+  await loadAV().catch(e => setMsg('av-scan-msg', '加载失败：' + e.message, 'bad'));
+  await loadQuarantine().catch(() => {});
+});
+$('av-q-refresh').onclick = () => withBusy($('av-q-refresh'), '刷新中…', () => loadQuarantine()).catch(e => setMsg('av-q-msg', '加载失败：' + e.message, 'bad'));
 
 // ---------- fail2ban ----------
 // 宽表格统一放进 .tablewrap：窗口窄时横向滚动，操作列不会被裁掉。
@@ -2657,6 +2792,7 @@ async function loadF2B() {
   el.textContent = '　' + st + ' · ' + (r.templates || []).length + ' 个模板'
     + (r.error ? ' · ' + r.error : '');
   el.className = (r.available && r.running) ? 'ok' : 'warn';
+  refreshOverview();
   renderF2BInstall(r);
   if (r.install_running) watchF2BInstall(r.install_running);
   if (!r.available && !r.install_running && (r.install_recent || []).length) {
@@ -2691,7 +2827,7 @@ async function loadF2B() {
   renderF2BTemplates(r);
 }
 
-$('f2b-refresh').onclick = () => loadF2B().catch(e => alert('加载失败：' + e.message));
+$('f2b-refresh').onclick = () => withBusy($('f2b-refresh'), '刷新中…', () => loadF2B()).catch(e => alert('加载失败：' + e.message));
 
 // ---------- 管理入口 peers ----------
 async function loadPeers() {
@@ -2871,6 +3007,7 @@ async function exportEntries(format) {
 async function loadAll() {
   try {
     await loadStatus();
+    await loadDocker().catch(() => { $('dockernet').textContent = 'docker 状态加载失败（daemon 未启动？）'; });
     await loadSuggestions().catch(() => { $('suggestions').textContent = '建议加载失败（daemon 未启动？）'; });
     await loadScanSettings().catch(() => { setMsg('scan-msg', '扫描计划加载失败（daemon 未启动？）', 'bad'); });
     await loadAV().catch(() => { $('avstate').textContent = '　扫描状态加载失败（daemon 未启动？）'; });
@@ -2888,9 +3025,10 @@ async function loadAll() {
   } catch (e) {
     $('status').innerHTML = '<b>错误</b><div class="bad">' + e.message + '</div>';
   }
+  refreshOverview();
 }
 
-$('dkrefresh').onclick = () => loadDocker().catch(e => alert(e.message));
+$('dkrefresh').onclick = () => withBusy($('dkrefresh'), '刷新中…', () => loadDocker()).catch(e => alert(e.message));
 $('dkattach').onclick = async () => {
   if (!confirm('把当前所有"未纳管"的 docker 网桥写入 overlay 并 apply（会打开 docker 段），60 秒内未确认将自动回滚。继续？')) return;
   try {
@@ -2907,14 +3045,23 @@ $('dkprune').onclick = async () => {
     await loadStatus(); await loadDocker(); await loadSuggestions();
   } catch (e) { alert('清理失败: ' + e.message); }
 };
-$('refresh').onclick = loadAll;
+$('refresh').onclick = () => withBusy($('refresh'), '刷新中…', loadAll);
 $('scan').onclick = async () => {
-  try { await api('/api/v1/suggestions/scan', { method: 'POST', json: true, body: '{}' });
+  const btn = $('scan');
+  setBusy(btn, true, '扫描中…');
+  setMsg('sugscan-msg', '正在扫描容器暴露面…', '');
+  try {
+    await api('/api/v1/suggestions/scan', { method: 'POST', json: true, body: '{}' });
     await loadSuggestions();
-  } catch (e) { alert('扫描失败: ' + e.message); }
+    setMsg('sugscan-msg', '扫描完成', 'ok');
+  } catch (e) {
+    setMsg('sugscan-msg', '扫描失败：' + e.message, 'bad');
+  } finally {
+    setBusy(btn, false);
+  }
 };
 // 审计
-$('loadaudit').onclick = () => loadAudit(true).catch(e => { $('audittable').textContent = '审计加载失败：' + e.message; });
+$('loadaudit').onclick = () => withBusy($('loadaudit'), '查询中…', () => loadAudit(true)).catch(e => { $('audittable').textContent = '审计加载失败：' + e.message; });
 $('auditprev').onclick = () => {
   auditPage.offset = Math.max(0, auditPage.offset - auditPage.limit);
   loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
@@ -2936,7 +3083,7 @@ $('auditexport-csv').onclick = () => exportAudit('csv').catch(e => setMsg('audit
 $('auditexport-jsonl').onclick = () => exportAudit('jsonl').catch(e => setMsg('auditmsg', '导出失败：' + e.message, 'bad'));
 
 // 策略
-$('polreload').onclick = () => loadPolicy().catch(e => setMsg('planmsg', '加载失败：' + e.message, 'bad'));
+$('polreload').onclick = () => withBusy($('polreload'), '加载中…', () => loadPolicy()).catch(e => setMsg('planmsg', '加载失败：' + e.message, 'bad'));
 $('allow-add-btn').onclick = async () => {
   const v = $('allow-add').value.trim();
   if (!v) { setMsg('planmsg', '先填一个 IP 或 CIDR', 'bad'); return; }
@@ -3035,8 +3182,8 @@ $('rollback').onclick = async () => {
     await loadStatus(); } catch (e) { alert(e.message); }
 };
 
-$('intelrefresh').onclick = () => loadIntel().catch(e => alert(e.message));
-$('georefresh').onclick = () => loadGeo().catch(e => alert(e.message));
+$('intelrefresh').onclick = () => withBusy($('intelrefresh'), '刷新中…', () => loadIntel()).catch(e => alert(e.message));
+$('georefresh').onclick = () => withBusy($('georefresh'), '刷新中…', () => loadGeo()).catch(e => alert(e.message));
 $('ipquery').onclick = () => {
   ipQuery = { source: $('ipsource').value, family: $('ipfamily').value, q: $('ipq').value.trim() };
   loadEntries().catch(e => alert(e.message));
@@ -3045,6 +3192,145 @@ $('ipsource').onchange = () => { ipQuery.source = $('ipsource').value; loadEntri
 $('ipfamily').onchange = () => { ipQuery.family = $('ipfamily').value; loadEntries().catch(e => alert(e.message)); };
 $('ipcsv').onclick = () => exportEntries('csv').catch(e => alert('导出失败：' + e.message));
 $('iptxt').onclick = () => exportEntries('txt').catch(e => alert('导出失败：' + e.message));
+
+// ---------- 三层视图：概览（要决策）/ 配置（偶尔改）/ 记录（只看） ----------
+const VIEW_NAMES = ['overview', 'config', 'records'];
+
+function showView(name) {
+  if (VIEW_NAMES.indexOf(name) < 0) name = 'overview';
+  VIEW_NAMES.forEach(function (n) {
+    const v = $('view-' + n);
+    if (v) v.hidden = n !== name;
+  });
+  document.querySelectorAll('.tab').forEach(function (t) {
+    const on = t.dataset.view === name;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+}
+
+document.querySelectorAll('.tab').forEach(function (t) {
+  t.addEventListener('click', function () { showView(t.dataset.view); });
+});
+
+function gotoGroup(groupId, sectionId) {
+  showView('config');
+  const g = $(groupId);
+  if (g) g.open = true;
+  const target = (sectionId && $(sectionId)) || g;
+  if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function stateOf(id) {
+  const el = $(id);
+  if (!el) return '';
+  const c = ' ' + (el.className || '') + ' ';
+  if (c.indexOf(' bad ') >= 0) return 'bad';
+  if (c.indexOf(' warn ') >= 0) return 'warn';
+  if (c.indexOf(' ok ') >= 0) return 'ok';
+  return '';
+}
+
+function stateText(id) {
+  const el = $(id);
+  return el ? (el.textContent || '').replace(/\s+/g, ' ').replace(/^　/, '').trim() : '';
+}
+
+function setHint(id, text, state) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text ? '· ' + text : '';
+  el.className = 'ghint' + (state ? ' ' + state : '');
+}
+
+function firstPart(text) {
+  return String(text || '').split(' · ')[0];
+}
+
+// 首屏只给一句能行动的原因，完整状态留在配置分组里。
+function readyReason(id, txt) {
+  if (id === 'avstate') {
+    if (txt.indexOf('未安装') >= 0) return 'ClamAV 未安装';
+    if (txt.indexOf('clamd 未运行') >= 0) return 'clamd 未运行，扫描会降级为 clamscan';
+    if (txt.indexOf('病毒库未就绪') >= 0) return '病毒库未就绪';
+  }
+  if (id === 'f2bstate') {
+    if (txt.indexOf('未安装') >= 0) return '未安装';
+    if (txt.indexOf('未运行') >= 0) return '已安装但未运行';
+  }
+  if (id === 'alertstate') return '未配置生效的告警通道';
+  if (id === 'scanstate' && txt.indexOf('全盘 关') >= 0 && txt.indexOf('增量 关') >= 0) {
+    return '未启用任何扫描计划';
+  }
+  if (id === 'geostate') return '地理库未安装';
+  return firstPart(txt) || '需要检查';
+}
+
+function refreshGroupHints() {
+  setHint('grp-fw-hint', firstPart(stateText('polstate')), stateOf('polstate'));
+  setHint('grp-scan-hint', firstPart(stateText('avstate')), stateOf('avstate'));
+  setHint('grp-notify-hint', firstPart(stateText('alertstate')), stateOf('alertstate'));
+  setHint('grp-geo-hint', firstPart(stateText('geostate')), stateOf('geostate'));
+}
+
+// 首屏只列“未就绪/需注意”的项；每项只给一个去向，状态和动作一眼对应。
+function refreshReadiness() {
+  const box = $('readiness');
+  const count = $('readiness-count');
+  if (!box) return;
+  const defs = [
+    { id: 'avstate', label: '扫描引擎', group: 'grp-scan', sec: 'sec-av', action: '去处理' },
+    { id: 'f2bstate', label: 'fail2ban', group: 'grp-scan', sec: 'sec-f2b', action: '去处理' },
+    { id: 'alertstate', label: '告警渠道', group: 'grp-notify', sec: 'sec-alert', action: '去配置' },
+    { id: 'scanstate', label: '扫描计划', group: 'grp-scan', sec: 'sec-scanplan', action: '去配置' },
+    { id: 'geostate', label: '地理库', group: 'grp-geo', sec: 'sec-geo', action: '去配置' },
+  ];
+  const items = [];
+  defs.forEach(function (d) {
+    let st = stateOf(d.id);
+    const txt = stateText(d.id);
+    if (d.id === 'avstate' && txt.indexOf('病毒库未就绪') >= 0) st = 'warn';
+    if (d.id === 'scanstate' && txt.indexOf('上次错误') >= 0) st = 'warn';
+    // GeoIP 明确关闭时不当作“未就绪”，避免把可选配置变成噪音。
+    if (d.id === 'geostate' && txt.indexOf('已关闭') >= 0) st = '';
+    if (st === 'warn' || st === 'bad') items.push({ d: d, st: st, text: readyReason(d.id, txt) });
+  });
+  box.innerHTML = '';
+  if (!items.length) {
+    if (count) count.textContent = '全部就绪';
+    const ok = document.createElement('div');
+    ok.className = 'ready-empty';
+    ok.textContent = '没有需要立即处理的项。';
+    box.appendChild(ok);
+    return;
+  }
+  if (count) count.textContent = items.length + ' 项待处理';
+  items.forEach(function (it) {
+    const row = document.createElement('div');
+    row.className = 'ready-item ' + it.st;
+    const main = document.createElement('div');
+    main.className = 'ready-main';
+    const b = document.createElement('b');
+    b.textContent = it.d.label;
+    const span = document.createElement('span');
+    span.className = 'ready-text';
+    span.textContent = it.text || '需要检查';
+    main.appendChild(b); main.appendChild(span);
+    const btn = document.createElement('button');
+    btn.textContent = it.d.action;
+    btn.onclick = function () { gotoGroup(it.d.group, it.d.sec); };
+    row.appendChild(main); row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+function refreshOverview() {
+  refreshReadiness();
+  refreshGroupHints();
+}
+
+showView((location.hash || '').replace('#', '') || 'overview');
 
 bootstrap();
 </script>
