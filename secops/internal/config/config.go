@@ -150,19 +150,31 @@ type Config struct {
 
 	// AI 是 AI 规则工厂的模型接入配置。
 	//
-	// 刻意不提供 api_key 字段：key 只允许来自环境变量（KeyEnv）或仓库外文件
-	// （KeyFile，建议 0600），这样 config.json 可以安全地进版本库。
+	// 刻意不提供 api_key 字段：key 只允许来自管理台保存的 0600 运行期设置、
+	// 环境变量（KeyEnv）或仓库外文件（KeyFile，建议 0600），
+	// 这样 config.json 可以安全地进版本库。
 	AI struct {
 		// Enabled 默认 false。未显式开启时 ai 子命令直接拒绝，避免误把日志发到外部。
 		Enabled bool `json:"enabled"`
-		// Endpoint 是完整的 OpenAI Chat Completions 兼容地址。
-		// 讯飞星火 MaaS 用 https://spark-api-open.xf-yun.com/v2/chat/completions。
-		Endpoint string `json:"endpoint"`
-		Model    string `json:"model"`
+		// Protocol 是上游协议：openai（OpenAI Chat Completions）、
+		// spark（讯飞星火 MaaS，OpenAI 兼容）、custom（其他 OpenAI 兼容服务）。
+		Protocol string `json:"protocol,omitempty"`
+		// BaseURL 是服务根地址（不含 /chat/completions）；留空按 Protocol 用厂商默认。
+		BaseURL string `json:"base_url,omitempty"`
+		// Endpoint 是完整的 Chat Completions 兼容地址；留空由 BaseURL 派生。
+		// 保留该字段只为兼容旧配置：新配置建议只写 protocol + base_url。
+		Endpoint string `json:"endpoint,omitempty"`
+		// Model 是默认模型名；留空时取 Models 第一项。
+		Model string `json:"model,omitempty"`
+		// Models 是可选模型列表（管理台表单维护）。
+		Models []string `json:"models,omitempty"`
 		// KeyFile 是 key 文件路径（仓库外，建议 0600）。
 		KeyFile string `json:"key_file"`
-		// KeyEnv 是 key 环境变量名；非空且已设置时优先于 KeyFile。
-		KeyEnv         string `json:"key_env"`
+		// KeyEnv 是 key 环境变量名。
+		KeyEnv string `json:"key_env"`
+		// KeyRuntime 是管理台保存的 key（数据目录 runtime-settings.json，0600）。
+		// json:"-" 保证它永远不会被写进 config.json。
+		KeyRuntime     string `json:"-"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
 		MaxTokens      int    `json:"max_tokens"`
 	} `json:"ai"`
@@ -239,11 +251,15 @@ func Default() *Config {
 	c.F2B.Enabled = true
 	c.F2B.JailDir = "/etc/fail2ban/jail.d"
 	c.F2B.FilterDir = "/etc/fail2ban/filter.d"
-	// AI 规则工厂默认关闭；endpoint 预置讯飞星火 MaaS（OpenAI 兼容路径），
-	// 模型名需按账号实际开通的版本改。key 不在配置里，见 AIKey()。
+	// AI 规则工厂默认关闭；协议默认 OpenAI Chat Completions，Base URL 留空时
+	// 由协议补厂商默认（OpenAI 为 https://api.openai.com/v1，星火为
+	// https://maas-api.cn-huabei-1.xf-yun.com/v2）。模型名需按账号实际开通的版本填。
+	// key 不在配置里，见 AIKeySource()。
 	c.AI.Enabled = false
-	c.AI.Endpoint = "https://spark-api-open.xf-yun.com/v2/chat/completions"
-	c.AI.Model = "generalv3.5"
+	c.AI.Protocol = AIProtocolOpenAI
+	c.AI.BaseURL = ""
+	c.AI.Endpoint = ""
+	c.AI.Model = ""
 	c.AI.KeyFile = "/etc/secops/ai.key"
 	c.AI.KeyEnv = "SECOPS_AI_KEY"
 	c.AI.TimeoutSeconds = 30
@@ -251,6 +267,147 @@ func Default() *Config {
 	c.Report.Enabled = true
 	c.Report.KeepDays = 90
 	return c
+}
+
+// AI 上游协议。三者都走 OpenAI Chat Completions 协议，只是默认 Base URL 不同。
+const (
+	AIProtocolOpenAI = "openai"
+	AIProtocolSpark  = "spark"
+	AIProtocolCustom = "custom"
+)
+
+// AIProtocolBase 返回协议对应的厂商默认 Base URL（custom 没有默认，需自填）。
+func AIProtocolBase(protocol string) string {
+	switch protocol {
+	case AIProtocolOpenAI:
+		return "https://api.openai.com/v1"
+	case AIProtocolSpark:
+		return "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+	}
+	return ""
+}
+
+// NormalizeAIProtocol 归一化协议名；留空按 OpenAI Chat Completions 处理。
+func NormalizeAIProtocol(protocol string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(protocol))
+	if p == "" {
+		return AIProtocolOpenAI, nil
+	}
+	switch p {
+	case AIProtocolOpenAI, AIProtocolSpark, AIProtocolCustom:
+		return p, nil
+	}
+	return "", fmt.Errorf("ai.protocol 必须是 openai|spark|custom: %q", protocol)
+}
+
+// AIEndpointFromBase 把 Base URL 拼成完整的 Chat Completions 地址。
+func AIEndpointFromBase(base string) string {
+	b := strings.TrimRight(strings.TrimSpace(base), "/")
+	if b == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(b), "/chat/completions") {
+		return b
+	}
+	return b + "/chat/completions"
+}
+
+// AIBaseFromEndpoint 从完整地址反推 Base URL（兼容只配了 ai.endpoint 的旧配置）。
+func AIBaseFromEndpoint(endpoint string) string {
+	e := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if strings.HasSuffix(strings.ToLower(e), "/chat/completions") {
+		return e[:len(e)-len("/chat/completions")]
+	}
+	return e
+}
+
+// DetectAIProtocol 按主机名猜测协议，供旧配置与管理台回显使用。
+func DetectAIProtocol(baseURL string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" {
+		return AIProtocolCustom
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case host == "api.openai.com" || strings.HasSuffix(host, ".openai.com"):
+		return AIProtocolOpenAI
+	case strings.HasSuffix(host, ".xf-yun.com"):
+		return AIProtocolSpark
+	}
+	return AIProtocolCustom
+}
+
+// ValidateAIModel 校验单个模型名：非空、有长度上限、不含空白/控制字符。
+func ValidateAIModel(model string) error {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return fmt.Errorf("模型名不能为空")
+	}
+	if len(m) > 128 {
+		return fmt.Errorf("模型名过长（>128）")
+	}
+	if strings.ContainsAny(m, " \t\r\n\x00") {
+		return fmt.Errorf("模型名不能包含空白或换行: %q", m)
+	}
+	return nil
+}
+
+func checkAIScheme(u *url.URL, raw string) error {
+	if u.User != nil {
+		return fmt.Errorf("AI 地址不允许携带用户名/密码")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		// 仅允许回环 http（本地桩服务）；把日志发到明文公网等于泄露。
+		host := u.Hostname()
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return fmt.Errorf("AI 地址的 http 只允许回环地址（本地桩服务），当前 %q；生产必须 https", raw)
+		}
+	default:
+		return fmt.Errorf("AI 地址必须是 https（或回环 http）: %q", raw)
+	}
+	return nil
+}
+
+// ValidateAIBaseURL 校验 Base URL：http(s)、有主机名、不带凭据/查询串/片段。
+func ValidateAIBaseURL(base string) error {
+	if base == "" {
+		return nil
+	}
+	if len(base) > 2048 {
+		return fmt.Errorf("ai.base_url 过长（>2048）")
+	}
+	if strings.ContainsAny(base, "\r\n\x00") {
+		return fmt.Errorf("ai.base_url 含换行或空字节")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("ai.base_url 不是合法 URL: %q", base)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("ai.base_url 不能带查询串或片段: %q", base)
+	}
+	return checkAIScheme(u, base)
+}
+
+// ValidateAIEndpoint 校验完整 Chat Completions 地址。
+func ValidateAIEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("ai.endpoint 不是合法 URL: %q", endpoint)
+	}
+	return checkAIScheme(u, endpoint)
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 // Load 读取配置文件；不存在时返回默认配置（不落盘）。
@@ -389,28 +546,63 @@ func (c *Config) Validate() error {
 	if c.AI.KeyFile != "" && !path.IsAbs(c.AI.KeyFile) {
 		return fmt.Errorf("ai.key_file 必须是绝对路径（且放在仓库外）: %q", c.AI.KeyFile)
 	}
+	// ---- 协议 / Base URL / 模型列表归一化 ----
+	//
+	// 兼容三种历史写法：只写 protocol、只写 base_url、只写完整 endpoint。
+	// 推导方向固定为 protocol → base_url → endpoint，避免三份配置互相打架。
+	if strings.TrimSpace(c.AI.Protocol) == "" {
+		switch {
+		case c.AI.BaseURL != "":
+			c.AI.Protocol = DetectAIProtocol(c.AI.BaseURL)
+		case c.AI.Endpoint != "":
+			c.AI.Protocol = DetectAIProtocol(c.AI.Endpoint)
+		default:
+			c.AI.Protocol = AIProtocolOpenAI
+		}
+	}
+	proto, err := NormalizeAIProtocol(c.AI.Protocol)
+	if err != nil {
+		return err
+	}
+	c.AI.Protocol = proto
+	// 旧配置只有 endpoint 时反推 base_url；已有 endpoint 的不覆盖（保留自定义路径）。
+	if c.AI.BaseURL == "" && c.AI.Endpoint != "" {
+		c.AI.BaseURL = AIBaseFromEndpoint(c.AI.Endpoint)
+	}
+	if c.AI.BaseURL == "" {
+		c.AI.BaseURL = AIProtocolBase(c.AI.Protocol)
+	}
+	c.AI.BaseURL = strings.TrimRight(strings.TrimSpace(c.AI.BaseURL), "/")
+	if err := ValidateAIBaseURL(c.AI.BaseURL); err != nil {
+		return err
+	}
+	c.AI.Endpoint = strings.TrimSpace(c.AI.Endpoint)
+	if c.AI.Endpoint == "" {
+		c.AI.Endpoint = AIEndpointFromBase(c.AI.BaseURL)
+	}
+	for i := range c.AI.Models {
+		c.AI.Models[i] = strings.TrimSpace(c.AI.Models[i])
+		if err := ValidateAIModel(c.AI.Models[i]); err != nil {
+			return fmt.Errorf("ai.models[%d]: %w", i, err)
+		}
+	}
+	if c.AI.Model == "" && len(c.AI.Models) > 0 {
+		c.AI.Model = c.AI.Models[0]
+	}
+	if c.AI.Model != "" {
+		if err := ValidateAIModel(c.AI.Model); err != nil {
+			return fmt.Errorf("ai.model: %w", err)
+		}
+		if !containsString(c.AI.Models, c.AI.Model) {
+			c.AI.Models = append(c.AI.Models, c.AI.Model)
+		}
+	}
 	if c.AI.Enabled {
 		if c.AI.Model == "" {
-			return fmt.Errorf("ai.enabled=true 时必须配置 ai.model")
+			return fmt.Errorf("ai.enabled=true 时必须配置 ai.model 或 ai.models")
 		}
-		u, err := url.Parse(c.AI.Endpoint)
-		if err != nil || u.Host == "" {
-			return fmt.Errorf("ai.endpoint 不是合法 URL: %q", c.AI.Endpoint)
-		}
-		if u.User != nil {
-			return fmt.Errorf("ai.endpoint 不允许携带用户名/密码")
-		}
-		switch u.Scheme {
-		case "https":
-		case "http":
-			// 仅允许回环 http（本地桩服务）；把日志发到明文公网等于泄露。
-			host := u.Hostname()
-			ip := net.ParseIP(host)
-			if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-				return fmt.Errorf("ai.endpoint 的 http 只允许回环地址（本地桩服务），当前 %q；生产必须 https", c.AI.Endpoint)
-			}
-		default:
-			return fmt.Errorf("ai.endpoint 必须是 https（或回环 http）: %q", c.AI.Endpoint)
+		if err := ValidateAIEndpoint(c.AI.Endpoint); err != nil {
+			return err
 		}
 	}
 	if c.Web.UsersFile == "" {
@@ -439,38 +631,53 @@ func (c *Config) Validate() error {
 // GeoEnabled 返回 GeoIP 总开关（缺省为开）。
 func (c *Config) GeoEnabled() bool { return c.Geo.Enabled == nil || *c.Geo.Enabled }
 
-// AIKey 解析模型 key：环境变量优先，其次仓库外的 0600 文件。
+// AIKey 解析模型 key，只返回 key 本身（来源见 AIKeySource）。
+func (c *Config) AIKey() (string, error) {
+	k, _, err := c.AIKeySource()
+	return k, err
+}
+
+// AIKeySource 解析模型 key 并返回来源（web|env|file）。
+//
+// 优先级：管理台保存的 key（数据目录 runtime-settings.json，0600）> 环境变量 >
+// 仓库外文件。管理台保存是最新的一次显式操作，不应被更早部署的环境变量悄悄盖掉。
 //
 // 任何"把 key 写进 config.json"的路径都不存在；缺失时返回可操作的中文错误，
 // 而不是拿空 key 去请求、让上游回一个含糊的 401。
-func (c *Config) AIKey() (string, error) {
+func (c *Config) AIKeySource() (string, string, error) {
+	if strings.TrimSpace(c.AI.KeyRuntime) != "" {
+		k, err := cleanKey(c.AI.KeyRuntime, "管理台保存的 key")
+		return k, "web", err
+	}
 	if c.AI.KeyEnv != "" {
 		if v := strings.TrimSpace(os.Getenv(c.AI.KeyEnv)); v != "" {
-			return cleanKey(v, "环境变量 "+c.AI.KeyEnv)
+			k, err := cleanKey(v, "环境变量 "+c.AI.KeyEnv)
+			return k, "env", err
 		}
 	}
 	if c.AI.KeyFile == "" {
-		return "", fmt.Errorf("缺少模型 key：请设置环境变量 %s，或配置 ai.key_file（仓库外、0600）", c.AI.KeyEnv)
+		return "", "", fmt.Errorf("缺少模型 key：请在管理台填入上游 API Key，或设置环境变量 %s，或配置 ai.key_file（仓库外、0600）", c.AI.KeyEnv)
 	}
 	st, err := os.Stat(c.AI.KeyFile)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", fmt.Errorf("缺少模型 key：环境变量 %s 未设置，且 key 文件 %s 不存在", c.AI.KeyEnv, c.AI.KeyFile)
+			return "", "", fmt.Errorf("缺少模型 key：环境变量 %s 未设置，且 key 文件 %s 不存在", c.AI.KeyEnv, c.AI.KeyFile)
 		}
-		return "", fmt.Errorf("读取 key 文件 %s 失败: %w", c.AI.KeyFile, err)
+		return "", "", fmt.Errorf("读取 key 文件 %s 失败: %w", c.AI.KeyFile, err)
 	}
 	if st.IsDir() {
-		return "", fmt.Errorf("ai.key_file 指向目录: %s", c.AI.KeyFile)
+		return "", "", fmt.Errorf("ai.key_file 指向目录: %s", c.AI.KeyFile)
 	}
 	// Windows 的权限位语义不同，只在类 Unix 上做强校验。
 	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("key 文件 %s 权限过宽（%o），应为 0600（chmod 600 %s）", c.AI.KeyFile, st.Mode().Perm(), c.AI.KeyFile)
+		return "", "", fmt.Errorf("key 文件 %s 权限过宽（%o），应为 0600（chmod 600 %s）", c.AI.KeyFile, st.Mode().Perm(), c.AI.KeyFile)
 	}
 	b, err := os.ReadFile(c.AI.KeyFile)
 	if err != nil {
-		return "", fmt.Errorf("读取 key 文件 %s 失败: %w", c.AI.KeyFile, err)
+		return "", "", fmt.Errorf("读取 key 文件 %s 失败: %w", c.AI.KeyFile, err)
 	}
-	return cleanKey(string(b), "文件 "+c.AI.KeyFile)
+	k, err := cleanKey(string(b), "文件 "+c.AI.KeyFile)
+	return k, "file", err
 }
 
 func cleanKey(s, from string) (string, error) {

@@ -116,7 +116,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
 | fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex） |
-| AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条；**真实模型调用未验证**（见 6.16） |
+| AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实模型调用未验证**（见 6.16） |
 | 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
 | 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
 | 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
@@ -132,9 +132,9 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 
 1. **端口白名单的作用域边界**（FR-14 已补齐，见 6.3）：端口白名单只作用于**宿主 input**，
    容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
-2. **AI 规则工厂的验证边界**：生成、严格校验、干跑、影子期、人工确认已实现（见 6.16），
-   但**尚未用真实模型 key 做过端到端调用**，也**未在装有 fail2ban 的机器上验证真实写盘/reload**；
-   日志聚类（自动按模板抽取）与 Web 入口仍未实现，当前由人指定采样日志文件。
+2. **AI 规则工厂的验证边界**：生成、严格校验、干跑、影子期、人工确认、Web 配置与「测试连接」
+   已实现（见 6.16），但**尚未用真实模型 key 做过端到端调用**，也**未在装有 fail2ban 的机器上
+   验证真实写盘/reload**；日志聚类（自动按模板抽取）仍未实现，当前由人指定采样日志文件。
 3. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
 4. **端到端启动验证缺口**：`secopsd`/`secops web` 的 **systemd 常驻启动**、SMTP 成功发信仍未做真机验证
@@ -201,8 +201,10 @@ secops/
 | `web.bearer_enabled` | 是否启用 Bearer 令牌（脚本调用） | `false`；浏览器默认走用户名密码登录 |
 | `web.cookie_secure` | 会话 Cookie 是否带 Secure（HTTPS 反代时开启） | `false` |
 | `ai.enabled` | AI 规则工厂总开关；关闭时 `secops ai ...` 直接拒绝 | `false` |
-| `ai.endpoint` / `ai.model` | OpenAI Chat Completions 兼容地址与模型名（星火 MaaS 用 `/v2/chat/completions`） | 星火示例地址，模型需按账号改 |
-| `ai.key_file` / `ai.key_env` | 模型 key 来源：仓库外文件（建议 0600）或环境变量（优先） | `/etc/secops/ai.key` / `SECOPS_AI_KEY`；**配置里没有内联 key 字段** |
+| `ai.protocol` | 上游协议：`openai`（默认）/`spark`（讯飞星火 MaaS）/`custom`（其他 OpenAI 兼容） | `openai` |
+| `ai.base_url` / `ai.models` | 服务根地址（不含 `/chat/completions`，留空按协议用厂商默认）与模型列表 | `https://api.openai.com/v1`；星火默认 `https://maas-api.cn-huabei-1.xf-yun.com/v2` |
+| `ai.endpoint` / `ai.model` | 旧字段：完整地址与默认模型；新配置建议只写 `protocol`/`base_url`/`models` | 留空由 `base_url` 派生；`model` 留空取 `models` 第一项 |
+| `ai.key_file` / `ai.key_env` | key 来源：仓库外文件（建议 0600）或环境变量；Web 管理台保存的 key 优先级最高 | `/etc/secops/ai.key` / `SECOPS_AI_KEY`；**配置里没有内联 key 字段** |
 | `ai.timeout_seconds` / `ai.max_tokens` | 单次调用超时与输出上限 | 30 秒 / 1024 |
 
 ---
@@ -216,7 +218,7 @@ secops/
 | FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级）；命中即时告警已接 webhook/SMTP；真实 SMTP 成功路径仍未验证 |
 | FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
 | FR-13/14 | 国家省市黑白名单、冲突检查、端口级 allow | ✅ 冲突双向检查（含端口白名单被黑名单覆盖）；✅ per-port 集合 + 守卫链 |
-| FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板 + 干跑闸门已做；AI 生成/严格校验/影子期/人审已实现（见 6.16），真实模型调用与真机 fail2ban 写盘待验证 |
+| FR-16/17 | fail2ban 基础规则、AI 规则供选择 | ⚠️ 11 个模板 + 干跑闸门已做；AI 生成/严格校验/影子期/人审/Web 配置与测试连接已实现（见 6.16），真实模型调用与真机 fail2ban 写盘待验证 |
 | FR-20 | 无防火墙则安装 | ✅ `fw install`（debian/rhel/fedora/suse/arch/alpine 计划 + 幂等短路 + 只读验证）；dev-122 验证幂等与 dry-run，无 nft 机器的真实装包未验证 |
 | FR-21..24 | Web 管理面 | ⚠️ 登录认证（用户名密码/会话/CSRF/限流）+ 单页只读状态 + 策略预览/应用/确认/回滚 + 审计查看；账号与配置管理留到下一批 |
 | FR-25 | Docker 容器端口治理 | ✅ `fwd_in`/`fwd_out`（forward priority -10）+ 探测 0.0.0.0 发布端口并告警 |
@@ -1210,7 +1212,12 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 已实现（有代码 + 单测）：
 
 - **模型接入**：`internal/llm` 是 OpenAI Chat Completions 兼容的最小客户端；同一套代码
-  指向讯飞星火 MaaS 的 `/v2/chat/completions` 只需改 `ai.endpoint` / `ai.model`。
+  指向讯飞星火 MaaS 的 `/v2/chat/completions` 只需选 `ai.protocol=spark` 或改 `ai.base_url` / `ai.model`。
+- **Web 配置入口**：管理台新增「AI 模型接入」表单（协议 / Base URL / 上游 API Key / 模型列表 + 默认模型），
+  保存到数据目录的 0600 运行期文件，不回写仓库内任何文件；Key 只回尾号。
+- **测试连接**：用当前填写值发一次最小请求（单条“你好”、非流式、16 token），展示状态码、耗时与
+  上游返回的模型名；401/403、404（含星火 `/v2` 排障提示）、429、超时、连接失败分别给出可操作提示。
+  测试不写业务数据、不落库，也不把 key 写进日志与审计。
 - **受控草案**：`internal/rulefactory` 只接受方案 §5.3.3 定义的单个 JSON 对象
   （`kind/name/log_source/log_path/failregex/ignoreregex/datepattern/jail/rationale/matched_samples`）。
   `json.Decoder.DisallowUnknownFields()` + 二次解码到 EOF，Markdown 代码块、前后解释、未知字段、
@@ -1240,15 +1247,18 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 - dev-122 **未安装 fail2ban**（`fail2ban-client`/`fail2ban-regex` 不存在），因此
   `approve`/`promote` 的真实写盘与 `fail2ban-client -t/reload` 未在真机执行；
   `internal/f2b` 的自定义 filter 落盘用 shell 桩 `fail2ban-client` 做了单测。
-- 未做 Web 界面（本批只有 CLI），也未做"日志聚类"的自动模板抽取（当前由人指定日志文件）。
+- 未做"日志聚类"的自动模板抽取（当前由人指定日志文件）；浏览器点击回归仍未做，
+  Web 侧只做了内联 JS 语法检查 + API 级测试。
 
 ### 6.16.2 配置与 key 放置
 
 ```json
 "ai": {
   "enabled": false,
-  "endpoint": "https://spark-api-open.xf-yun.com/v2/chat/completions",
-  "model": "generalv3.5",
+  "protocol": "openai",
+  "base_url": "https://api.openai.com/v1",
+  "models": ["gpt-4o-mini"],
+  "model": "gpt-4o-mini",
   "key_file": "/etc/secops/ai.key",
   "key_env": "SECOPS_AI_KEY",
   "timeout_seconds": 30,
@@ -1257,10 +1267,13 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 ```
 
 - 默认 **关闭**；未开启时 `secops ai ...` 直接拒绝，避免误把日志发往外部。
-- **没有 `api_key` 字段**：key 只从环境变量（`key_env`，优先）或仓库外文件（`key_file`）读取；
-  文件建议 `chmod 600`，类 Unix 上权限含组/其他位会直接报错。key 缺失时给出可操作中文错误。
+- **没有 `api_key` 字段**：key 来源优先级为 **管理台保存（数据目录 0600）> 环境变量
+  （`key_env`）> 仓库外文件（`key_file`）**；文件建议 `chmod 600`，类 Unix 上权限含组/其他位
+  会直接报错。key 缺失时给出可操作中文错误。
+- `protocol` 决定 Base URL 默认值：`openai` → `https://api.openai.com/v1`，
+  `spark` → `https://maas-api.cn-huabei-1.xf-yun.com/v2`（程序自动拼 `/chat/completions`），
+  `custom` 必须自填。也兼容旧配置只写 `endpoint`：会反推 `base_url` 并按主机名识别协议。
 - endpoint 允许 `https`，或**仅回环地址**的 `http`（本地桩服务）；明文公网 http 拒绝。
-  指向其他 OpenAI 兼容服务只需改 endpoint/model。
 
 ### 6.16.3 命令
 
@@ -1285,20 +1298,57 @@ secops ai promote <id> --yes
 
 ### 6.16.4 已验证 / 未验证
 
-已验证（`go test ./internal/llm ./internal/rulefactory ./internal/f2b ./internal/config`）：
+已验证（`go test ./internal/llm ./internal/rulefactory ./internal/f2b ./internal/config ./internal/api`）：
 
 - `internal/llm`：成功解析 `choices[0].message.content` 与 usage、Authorization 头、
   429 限流可判别、客户端超时、非法 JSON、空 choices、缺 key、非回环明文 http 拒绝；
+  `Probe` 只发一条“你好”、非流式、16 token，并回传状态码与上游模型名；
 - `internal/rulefactory`：严格 JSON（未知字段/Markdown/多对象拒绝）、危险正则 7 类、
   jail 越界、`log_path` 越界、`datepattern` 缺 `{DATE}`、脱敏（IP/邮箱/令牌/行数上限）、
   生成成功落盘 + 审计、干跑命中 0 条拒绝、模型 429/超时落 rejected 记录；
 - `internal/f2b`：`ApplyOptions.FilterText` 把 AI filter 与 jail 一起落盘并参与回滚
-  （用 shell 桩 `fail2ban-client -t` 验证）。
+  （用 shell 桩 `fail2ban-client -t` 验证）；
+- `internal/api`：AI 配置保存/读取（0600、只回尾号、审计不含 key）、协议/Base URL/模型校验、
+  测试连接的 200/401/403/404/429/空响应/超时/连接失败分支，且测试连接不写运行期文件、
+  审计不含 key。
 
-未验证：真实模型调用、真实 fail2ban 写盘与 reload、长期影子期命中率观察、
-Web 入口与浏览器点击。另：危险正则用静态规则 + Go `regexp` 编译检查（RE2 线性时间），
+未验证：**真实模型调用**（没有、也不允许在仓库里放真实 key，测试连接只对本地 httptest 桩
+验证过；OpenAI/星火等真实厂商端到端调用仍待有 key 的环境确认）、真实 fail2ban 写盘与 reload、
+长期影子期命中率观察、浏览器点击回归（Web 侧只做内联 JS 语法检查 + API 级测试）。
+另：危险正则用静态规则 + Go `regexp` 编译检查（RE2 线性时间），
 **未做方案里"Python re 子进程 5 秒编译超时"**；对 fail2ban 所用 Python re 的 ReDoS 特性
 只能靠静态拒绝 + 干跑 + 影子期兜底。以上均不影响本批"不依赖真实调用"的交付边界。
+
+### 6.16.5 Web 配置入口与「测试连接」
+
+管理台「AI 模型接入」只放四项（默认模型是模型卡里的可选子项）：
+
+| 表单项 | 行为 |
+|------|------|
+| 上游协议 | `openai`（默认）/`spark`/`custom`；决定 Base URL 的厂商默认值 |
+| Base URL | 可留空；留空按协议取默认。星火默认 `https://maas-api.cn-huabei-1.xf-yun.com/v2`，程序自动拼 `/chat/completions` |
+| 上游 API Key | 密码框；保存后只回尾号（`****1234`），留空=不改；写入数据目录 0600 运行期文件，不写仓库、不回写 `config.json` |
+| 模型列表 | 英文逗号或每行一个；默认模型留空取第一项，必须属于列表 |
+| 测试连接 | 用当前填写值（未保存也生效）发一次最小请求，显示 HTTP 状态码、耗时、上游返回的模型名 |
+
+`POST /api/v1/ai/settings` / `POST /api/v1/ai/test` 走既有登录会话 + CSRF + unix socket
+`SO_PEERCRED` 链路；配置变更写 `ai.settings.update` 审计（协议 / base_url 主机名 / 模型 /
+默认模型 / has_key），测试写 `ai.test` 审计（同上 + 状态码 / 耗时 / 错误分类），**两者都不记 key**。
+
+测试连接的错误分类：
+
+| 上游表现 | 分类 | 界面提示 |
+|---|---|---|
+| HTTP 401/403 | `auth` | API Key 无效、过期，或没有该模型/接口权限 |
+| HTTP 404 | `base_url` | Base URL 路径可能不对；星火需要以 `/v2` 结尾，OpenAI 兼容通常是 `/v1` |
+| HTTP 429 | `rate_limit` | 额度用尽或请求过快，稍后再试 |
+| 请求超时 | `timeout` | 检查网络/代理或调大 `ai.timeout_seconds`（测试最多等 20 秒） |
+| 连接失败 | `network` | 检查网络/DNS/代理与 Base URL 主机 |
+| 200 但空内容 | `response` | 已连通但模型返回空；检查模型名与账号开通状态 |
+
+验证状态：以上分支均由 `internal/api` 的 httptest 桩覆盖（含 401/403/404/429/超时/连接失败/
+空响应/成功），**没有对真实 OpenAI 或讯飞星火做过一次带 key 的调用**；真实调用需要在目标机
+填入自己的 key 后点一次「测试连接」确认。
 
 ---
 
@@ -1318,8 +1368,9 @@ go test ./internal/audit -v                  # 哈希链篡改检测
 go test ./internal/store -v                  # 状态库往返/整体替换/并发读写/旧 JSON 迁移
 go test ./internal/api -run TestIntel -v     # 本地恶意 IP：筛选/分页/CSV/TXT 导出
 go test ./internal/api -run 'TestAV|TestF2B|TestPeers|TestGeoBuild' -v  # 手动扫描/隔离区、fail2ban、peers、本地构建
+go test ./internal/api -run 'TestAI' -v     # AI 配置保存/校验/不泄密 + 测试连接各错误分支
 go test ./internal/auth -v                   # PBKDF2 向量、账号库、会话过期、登录限流、CSRF 令牌
-go test ./internal/llm -v                    # OpenAI 兼容客户端：成功/429/超时/非法 JSON/缺 key
+go test ./internal/llm -v                    # OpenAI 兼容客户端：成功/429/超时/非法 JSON/缺 key/Probe
 go test ./internal/rulefactory -v            # 严格 JSON、危险正则、脱敏、干跑与拒绝分支
 ```
 

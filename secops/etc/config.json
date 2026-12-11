@@ -111,8 +111,10 @@
   },
   "ai": {
     "enabled": false,
-    "endpoint": "https://spark-api-open.xf-yun.com/v2/chat/completions",
-    "model": "generalv3.5",
+    "protocol": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "models": [],
+    "model": "",
     "key_file": "/etc/secops/ai.key",
     "key_env": "SECOPS_AI_KEY",
     "timeout_seconds": 30,

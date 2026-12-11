@@ -46,12 +46,25 @@ type GeoSettings struct {
 	Source  *string `json:"source,omitempty"`
 }
 
+// AISettings 是 AI 模型接入的覆盖项（协议 / Base URL / key / 模型列表）。
+//
+// key 与 SMTP 密码同级：只落数据目录的 0600 文件，绝不回写 config.json、
+// 绝不回显完整明文。删除该文件的 ai 段即回到 config.json 基线。
+type AISettings struct {
+	Protocol     *string   `json:"protocol,omitempty"`
+	BaseURL      *string   `json:"base_url,omitempty"`
+	Key          *string   `json:"key,omitempty"`
+	Models       *[]string `json:"models,omitempty"`
+	DefaultModel *string   `json:"default_model,omitempty"`
+}
+
 // RuntimeSettings 是 runtime-settings.json 的内容。
 type RuntimeSettings struct {
 	Version int           `json:"version"`
 	Scan    ScanSettings  `json:"scan"`
 	Alert   AlertSettings `json:"alert"`
 	Geo     GeoSettings   `json:"geo"`
+	AI      AISettings    `json:"ai"`
 }
 
 // RuntimeSettingsPath 返回运行期设置文件路径（放在数据目录，0600）。
@@ -184,6 +197,31 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if r.Geo.Source != nil {
 		c.Geo.Source = *r.Geo.Source
+	}
+
+	// AI：先覆盖协议/Base URL，再覆盖模型列表，最后覆盖默认模型。
+	// base_url 变化时清空 endpoint，交给 Validate 按 base_url 重新派生，
+	// 避免旧 endpoint 把新 base_url 顶掉。
+	ai := r.AI
+	if ai.Protocol != nil {
+		c.AI.Protocol = *ai.Protocol
+	}
+	if ai.BaseURL != nil {
+		c.AI.BaseURL = *ai.BaseURL
+		c.AI.Endpoint = ""
+	}
+	if ai.Models != nil {
+		c.AI.Models = append([]string(nil), (*ai.Models)...)
+		c.AI.Model = ""
+		if len(c.AI.Models) > 0 {
+			c.AI.Model = c.AI.Models[0]
+		}
+	}
+	if ai.DefaultModel != nil {
+		c.AI.Model = *ai.DefaultModel
+	}
+	if ai.Key != nil {
+		c.AI.KeyRuntime = *ai.Key
 	}
 	return nil
 }

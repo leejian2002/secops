@@ -37,8 +37,9 @@ func TestAIValidate(t *testing.T) {
 
 	c.AI.Endpoint = "https://example.com/v1/chat/completions"
 	c.AI.Model = ""
+	c.AI.Models = nil
 	if err := c.Validate(); err == nil {
-		t.Fatal("启用 AI 但 model 为空必须拒绝")
+		t.Fatal("启用 AI 但没有任何模型必须拒绝")
 	}
 }
 
@@ -101,5 +102,126 @@ func TestAIKeyFilePermission(t *testing.T) {
 	}
 	if _, err := c.AIKey(); err != nil {
 		t.Fatalf("0600 key 文件应可读: %v", err)
+	}
+}
+
+func TestAIProtocolAndEndpointNormalization(t *testing.T) {
+	c := Default()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("默认配置应通过: %v", err)
+	}
+	if c.AI.Protocol != AIProtocolOpenAI {
+		t.Fatalf("默认协议应为 openai，实际 %q", c.AI.Protocol)
+	}
+	if c.AI.BaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("openai 默认 base_url 不对: %q", c.AI.BaseURL)
+	}
+	if c.AI.Endpoint != "https://api.openai.com/v1/chat/completions" {
+		t.Fatalf("endpoint 未按 base_url 派生: %q", c.AI.Endpoint)
+	}
+
+	c = Default()
+	c.AI.Protocol = AIProtocolSpark
+	c.AI.BaseURL = ""
+	c.AI.Endpoint = ""
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.AI.BaseURL != "https://maas-api.cn-huabei-1.xf-yun.com/v2" {
+		t.Fatalf("星火默认 base_url 不对: %q", c.AI.BaseURL)
+	}
+	if c.AI.Endpoint != "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions" {
+		t.Fatalf("星火 endpoint 不对: %q", c.AI.Endpoint)
+	}
+
+	// 已是完整地址时不重复拼接。
+	c = Default()
+	c.AI.Protocol = AIProtocolCustom
+	c.AI.BaseURL = "https://llm.example.com/v1/chat/completions"
+	c.AI.Endpoint = ""
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.AI.Endpoint != "https://llm.example.com/v1/chat/completions" {
+		t.Fatalf("完整地址被重复拼接: %q", c.AI.Endpoint)
+	}
+
+	// 旧配置只有 endpoint：反推 base_url，并按主机名识别协议。
+	c = Default()
+	c.AI.Protocol = ""
+	c.AI.BaseURL = ""
+	c.AI.Endpoint = "https://spark-api-open.xf-yun.com/v2/chat/completions"
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.AI.Protocol != AIProtocolSpark {
+		t.Fatalf("旧星火 endpoint 应识别为 spark，实际 %q", c.AI.Protocol)
+	}
+	if c.AI.BaseURL != "https://spark-api-open.xf-yun.com/v2" {
+		t.Fatalf("旧 endpoint 反推 base_url 不对: %q", c.AI.BaseURL)
+	}
+
+	if _, err := NormalizeAIProtocol("anthropic"); err == nil {
+		t.Fatal("未知协议必须拒绝")
+	}
+}
+
+func TestAIKeyRuntimePrecedence(t *testing.T) {
+	c := Default()
+	c.AI.KeyEnv = "SECOPS_TEST_AI_KEY_RUNTIME"
+	t.Setenv("SECOPS_TEST_AI_KEY_RUNTIME", "from-env")
+	c.AI.KeyRuntime = "from-web"
+
+	k, src, err := c.AIKeySource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k != "from-web" || src != "web" {
+		t.Fatalf("管理台保存的 key 应最优先，实际 %q/%q", k, src)
+	}
+
+	c.AI.KeyRuntime = ""
+	k, src, err = c.AIKeySource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k != "from-env" || src != "env" {
+		t.Fatalf("没有运行期 key 时应回退环境变量，实际 %q/%q", k, src)
+	}
+}
+
+func TestRuntimeSettingsAIApply(t *testing.T) {
+	dir := t.TempDir()
+	proto := AIProtocolSpark
+	base := "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+	key := "sk-runtime"
+	models := []string{"generalv3.5", "generalv4"}
+	def := "generalv4"
+
+	rt := &RuntimeSettings{AI: AISettings{
+		Protocol: &proto, BaseURL: &base, Key: &key, Models: &models, DefaultModel: &def,
+	}}
+	if err := rt.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	c := Default()
+	if err := c.ApplyRuntimeSettings(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.AI.Protocol != AIProtocolSpark || c.AI.BaseURL != base {
+		t.Fatalf("协议/base_url 未被覆盖: %+v", c.AI)
+	}
+	if c.AI.Endpoint != base+"/chat/completions" {
+		t.Fatalf("endpoint 未重新派生: %q", c.AI.Endpoint)
+	}
+	if c.AI.Model != def || len(c.AI.Models) != 2 {
+		t.Fatalf("模型列表/默认模型未被覆盖: %+v", c.AI)
+	}
+	if c.AI.KeyRuntime != key {
+		t.Fatal("运行期 key 未被应用")
 	}
 }

@@ -135,3 +135,46 @@ func TestNewRejectsPlainHTTPNonLoopback(t *testing.T) {
 		t.Fatalf("回环 http 不应被拒绝: %v", err)
 	}
 }
+
+func TestProbeSendsMinimalRequest(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("请求路径不对: %s", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("请求体不是 JSON: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"model":"upstream-model","choices":[{"message":{"role":"assistant","content":"你好"}}]}`))
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL+"/v1/chat/completions", "requested-model", "k", 2*time.Second, 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Probe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("成功调用应带 200 状态码，实际 %d", res.StatusCode)
+	}
+	if res.Model != "upstream-model" {
+		t.Fatalf("应回显上游模型名，实际 %q", res.Model)
+	}
+	if gotBody["stream"] != false {
+		t.Fatalf("测试连接必须非流式: %#v", gotBody["stream"])
+	}
+	if gotBody["max_tokens"] != float64(16) {
+		t.Fatalf("测试连接应限制输出为 16 token，实际 %#v", gotBody["max_tokens"])
+	}
+	msgs, _ := gotBody["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("测试连接应只发一条消息，实际 %d", len(msgs))
+	}
+	first, _ := msgs[0].(map[string]any)
+	if first["content"] != "你好" {
+		t.Fatalf("测试连接内容应为“你好”，实际 %#v", first["content"])
+	}
+}

@@ -54,6 +54,10 @@ type Result struct {
 	Content  string
 	Usage    Usage
 	Duration time.Duration
+	// StatusCode 是上游 HTTP 状态码（用于管理台"测试连接"展示进度/排障）。
+	StatusCode int
+	// Model 是上游响应里回显的模型名（部分服务不返回，此时回退为请求的模型名）。
+	Model string
 }
 
 // HTTPError 表示上游返回了非 2xx。
@@ -150,6 +154,7 @@ type chatRequest struct {
 }
 
 type chatResponse struct {
+	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
@@ -165,17 +170,31 @@ type chatResponse struct {
 
 // Complete 发送一次 system+user 对话并返回首条 assistant 内容。
 func (c *Client) Complete(ctx context.Context, system, user string) (Result, error) {
+	return c.do(ctx, []Message{
+		{Role: "system", Content: system},
+		{Role: "user", Content: user},
+	}, c.maxTokens)
+}
+
+// Probe 用一次最小请求验证连通性：单条 user“你好”、非流式、限制输出长度。
+//
+// 单独提供而不是让调用方拼 Complete，是为了保证"测试连接"永远只发一句问候、
+// 不发日志、不落库、不带写操作。
+func (c *Client) Probe(ctx context.Context) (Result, error) {
+	const probeMaxTokens = 16
+	return c.do(ctx, []Message{{Role: "user", Content: "你好"}}, probeMaxTokens)
+}
+
+// do 是 Complete/Probe 共用的单次请求实现。
+func (c *Client) do(ctx context.Context, messages []Message, maxTokens int) (Result, error) {
 	start := time.Now()
 	if c == nil {
 		return Result{}, fmt.Errorf("%w: 客户端未初始化", ErrMissingKey)
 	}
 	body, err := json.Marshal(chatRequest{
-		Model: c.model,
-		Messages: []Message{
-			{Role: "system", Content: system},
-			{Role: "user", Content: user},
-		},
-		MaxTokens:   c.maxTokens,
+		Model:       c.model,
+		Messages:    messages,
+		MaxTokens:   maxTokens,
 		Temperature: c.temperature,
 		Stream:      false,
 	})
@@ -226,5 +245,15 @@ func (c *Client) Complete(ctx context.Context, system, user string) (Result, err
 	if content == "" {
 		return Result{}, ErrEmptyReply
 	}
-	return Result{Content: content, Usage: cr.Usage, Duration: time.Since(start)}, nil
+	model := strings.TrimSpace(cr.Model)
+	if model == "" {
+		model = c.model
+	}
+	return Result{
+		Content:    content,
+		Usage:      cr.Usage,
+		Duration:   time.Since(start),
+		StatusCode: resp.StatusCode,
+		Model:      model,
+	}, nil
 }

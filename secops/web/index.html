@@ -293,6 +293,46 @@
   </section>
 
   <section class="wide">
+    <h2>AI 模型接入（规则工厂）<span id="aistate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>上游</h3>
+        <label>上游协议</label>
+        <select id="ai-protocol">
+          <option value="openai">OpenAI Chat Completions（默认）</option>
+          <option value="spark">讯飞星火 MaaS（OpenAI 兼容）</option>
+          <option value="custom">其他 OpenAI 兼容服务</option>
+        </select>
+        <label>Base URL（留空 = 按协议用厂商默认）</label>
+        <input type="text" id="ai-base-url" placeholder="https://api.openai.com/v1">
+        <div style="color:var(--muted);font-size:12px;margin-top:6px">
+          实际请求地址：<code id="ai-endpoint">-</code>
+        </div>
+        <label>上游 API Key（留空 = 不改）</label>
+        <input type="password" id="ai-key" autocomplete="new-password" style="width:100%">
+      </div>
+      <div class="rptcard">
+        <h3>模型</h3>
+        <label>模型列表（英文逗号或每行一个）</label>
+        <textarea id="ai-models" rows="4" placeholder="gpt-4o-mini&#10;gpt-4.1-mini"></textarea>
+        <label>默认模型（留空 = 列表第一项）</label>
+        <input type="text" id="ai-default-model" placeholder="gpt-4o-mini">
+        <div class="row">
+          <button class="primary" id="ai-save">保存 AI 配置</button>
+          <button id="ai-test">测试连接</button>
+        </div>
+        <div class="row" style="margin-top:8px"><span id="ai-msg" class="msg"></span></div>
+        <div class="row" style="margin-top:2px"><span id="ai-test-result" class="msg"></span></div>
+      </div>
+    </div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      配置写入数据目录的 0600 运行期文件，<b>不写进仓库、不回写 config.json</b>；Key 只回显尾号。
+      保存后配置变更进审计，只记协议 / Base URL 主机名 / 模型，不记 Key。
+      「测试连接」只发一句“你好”（非流式、限制长度），不落库、不写业务数据；它只验证当前填写的上游是否可达。
+    </p>
+  </section>
+
+  <section class="wide">
     <h2>情报源（IP 黑名单）<span id="intelstate" style="color:var(--muted);font-weight:400"></span></h2>
     <div id="intelfeeds" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="intelrefresh">刷新</button></div>
@@ -1100,8 +1140,111 @@ $('alert-save').onclick = async () => {
   }
 };
 
-$('geo-save').onclick = async () => {
+// ---------- AI 模型接入 ----------
+const AI_DEFAULT_BASE = {
+  openai: 'https://api.openai.com/v1',
+  spark: 'https://maas-api.cn-huabei-1.xf-yun.com/v2'
+};
+const AI_PROTOCOL_LABEL = {
+  openai: 'OpenAI Chat Completions',
+  spark: '讯飞星火 MaaS',
+  custom: '其他 OpenAI 兼容服务'
+};
+
+function aiBaseValue() {
+  const raw = $('ai-base-url').value.trim();
+  return raw || AI_DEFAULT_BASE[$('ai-protocol').value] || '';
+}
+
+function aiEndpointValue() {
+  const b = aiBaseValue().replace(/\/+$/, '');
+  if (!b) return '';
+  return /\/chat\/completions$/i.test(b) ? b : b + '/chat/completions';
+}
+
+function updateAIHint() {
+  $('ai-endpoint').textContent = aiEndpointValue() || '（请填写 Base URL）';
+}
+
+$('ai-protocol').onchange = () => {
+  // 切换协议时清掉"上一个协议自动带出的默认地址"，让新协议的默认值生效。
+  const cur = $('ai-base-url').value.trim();
+  if (!cur || Object.keys(AI_DEFAULT_BASE).some(k => AI_DEFAULT_BASE[k] === cur)) {
+    $('ai-base-url').value = '';
+  }
+  updateAIHint();
+};
+$('ai-base-url').oninput = updateAIHint;
+
+function aiBody() {
+  const body = {
+    protocol: $('ai-protocol').value,
+    base_url: $('ai-base-url').value.trim(),
+    models: splitLines($('ai-models').value),
+    default_model: $('ai-default-model').value.trim()
+  };
+  const k = $('ai-key').value;
+  if (k) body.api_key = k;
+  return body;
+}
+
+async function loadAISettings() {
+  const r = await api('/api/v1/ai/settings');
+  $('ai-protocol').value = r.protocol || 'openai';
+  $('ai-base-url').value = r.base_url || '';
+  $('ai-base-url').placeholder = r.base_url_default || '';
+  $('ai-models').value = (r.models || []).join('\n');
+  $('ai-default-model').value = r.default_model || '';
+  $('ai-key').value = '';
+  $('ai-key').placeholder = r.has_key
+    ? ('已配置 ' + r.key_hint + '（' + (r.key_source_label || r.key_source) + '），留空=不改')
+    : '（未配置）';
+  $('aistate').textContent = '　' + (AI_PROTOCOL_LABEL[r.protocol] || r.protocol || '-')
+    + ' · ' + (r.endpoint || '未配置') + (r.has_key ? '' : ' · 缺 Key');
+  updateAIHint();
+}
+
+$('ai-save').onclick = async () => {
+  const btn = $('ai-save');
+  btn.disabled = true;
+  setMsg('ai-msg', '保存中…', '');
   try {
+    await api('/api/v1/ai/settings', { method: 'POST', json: true, body: JSON.stringify(aiBody()) });
+    $('ai-key').value = '';
+    setMsg('ai-msg', '已保存（Key 只存 0600 运行期文件）', 'ok');
+    await loadAISettings();
+  } catch (e) {
+    setMsg('ai-msg', '保存失败：' + e.message, 'bad');
+  }
+  btn.disabled = false;
+};
+
+$('ai-test').onclick = async () => {
+  const btn = $('ai-test');
+  btn.disabled = true;
+  $('ai-test-result').textContent = '测试中…';
+  $('ai-test-result').className = 'msg';
+  setMsg('ai-msg', '', '');
+  try {
+    const r = await api('/api/v1/ai/test', { method: 'POST', json: true, body: JSON.stringify(aiBody()) });
+    const ms = (r.duration_ms || 0) + ' ms';
+    if (r.ok) {
+      $('ai-test-result').textContent = '连通 · HTTP ' + r.status + ' · ' + ms
+        + ' · 返回模型 ' + (r.model || '-') + '（请求 ' + (r.model_requested || '-') + '）';
+      $('ai-test-result').className = 'msg ok';
+    } else {
+      $('ai-test-result').textContent = '未通过' + (r.status ? ' · HTTP ' + r.status : '') + ' · ' + ms
+        + ' · ' + (r.error || '未知错误');
+      $('ai-test-result').className = 'msg bad';
+    }
+  } catch (e) {
+    $('ai-test-result').textContent = '测试失败：' + e.message;
+    $('ai-test-result').className = 'msg bad';
+  }
+  btn.disabled = false;
+};
+
+$('geo-save').onclick = async () => {  try {
     await api('/api/v1/geo/settings', { method: 'POST', json: true,
       body: JSON.stringify({ enabled: $('geo-enabled').checked, source: $('geo-source').value }) });
     setMsg('geo-msg', '已保存', 'ok');
@@ -1831,6 +1974,7 @@ async function loadAll() {
     await loadAV().catch(() => { $('avstate').textContent = '　扫描状态加载失败（daemon 未启动？）'; });
     await loadQuarantine().catch(() => { $('av-qtable').textContent = '隔离区加载失败（daemon 未启动？）'; });
     await loadAlertSettings().catch(() => { setMsg('alert-msg', '告警渠道加载失败（daemon 未启动？）', 'bad'); });
+    await loadAISettings().catch(() => { setMsg('ai-msg', 'AI 配置加载失败（daemon 未启动？）', 'bad'); });
     await loadReports().catch(() => { $('rptarch').textContent = '报告计划加载失败（daemon 未启动？）'; });
     await loadIntel().catch(() => { $('intelfeeds').textContent = '情报源加载失败（daemon 未启动？）'; });
     await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });

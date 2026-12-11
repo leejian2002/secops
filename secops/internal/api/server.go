@@ -173,6 +173,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/peers", s.auth(s.handlePeers))
 	mux.HandleFunc("/api/v1/settings/scan", s.auth(s.handleScanSettings))
 	mux.HandleFunc("/api/v1/settings/alert", s.auth(s.handleAlertSettings))
+	mux.HandleFunc("/api/v1/ai/settings", s.auth(s.handleAISettings))
+	mux.HandleFunc("/api/v1/ai/test", s.auth(s.handleAITest))
 	mux.HandleFunc("/api/v1/reports", s.auth(s.handleReports))
 	mux.HandleFunc("/api/v1/reports/plan", s.auth(s.handleReportPlan))
 	mux.HandleFunc("/api/v1/reports/run", s.auth(s.handleReportRun))
