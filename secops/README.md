@@ -1409,14 +1409,18 @@ secops ai promote <id> --yes
 - 宽表统一放进 `.tablewrap`（`overflow-x: auto`），窗口窄时横向滚动而不是被裁掉；
   `main > section { min-width: 0 }` 修正 grid 子项默认 `min-width: auto` 导致的整块溢出。
 - 模板表与 jail 表加 `.f2btable`：`min-width: 1120px`、单元格 `white-space: nowrap`，
-  「操作」列右对齐、按钮不换行、不压缩。
+  按钮不换行、不压缩。
+- **「操作」列 sticky 固定在右缘**：`position: sticky; right: 0` + 不透明背景 + 左阴影。
+  表格变宽后（新增说明列，实际自然宽约 1161px）仅靠横向滚动时按钮会被推到可视区外，
+  sticky 后无论内容滚到哪里，「预览/启用」都贴在容器右缘，且不会盖住「状态」列（边界对齐、无重叠）。
 - 新增「说明」列：11 个模板各一句用途说明，必须具体到**看哪份日志、命中什么行为、封多久**，
   例如 sshd「auth.log 里同一 IP 10 分钟内 5 次认证失败 → 只封 22 端口 1 小时」、
   nginx-secops-trap「secops-trap.log 里蜜罐禁区被访问 → 命中 1 次即封 30 天」。
   说明来自 `f2b.Params.Desc`（与模板同源，CLI/API/界面一致），单测强制非空、必须包含对应日志
   文件名、且禁止「安全防护」这类空话；该列允许换行（`white-space: normal`），不撑宽表格。
-- dev-122 实测：960px 视口下「预览/启用」完整可见；容器 `scrollWidth 960 > clientWidth 837`，
-  出现底部横向滚动条。
+- dev-122 实测（960px 视口）：容器 `clientWidth 863 / scrollWidth 1161`，底部出现横向滚动条；
+  不滚动表格时操作列 right≈866 紧贴容器右缘，按钮完整可见；滚动后左侧列可看，
+  状态列 right 与操作列 left 精确对齐（730.5px），无遮挡。
 
 ### 6.17.4 dev-122 真机验证（2026-12-11）
 
@@ -1428,6 +1432,9 @@ secops ai promote <id> --yes
 - 回滚路径也验证到：`sshd-ddos` 因 Ubuntu 1.0.2 未自带该 filter，`-t` 报
   `Found no accessible config files for 'filter.d/sshd-ddos'`，文件被自动恢复，审计记 error。
 - 验证后已把三个测试 jail 停用（`enabled=false` 留在 jail.d），只保留包自带的 `sshd`。
+- 同一批次在 dev-122 页面上确认：模板表「说明」列 11 条全部有具体文案
+  （如 sshd「auth.log 里同一 IP 10 分钟内 5 次认证失败 → 只封 22 端口 1 小时」），
+  与 `/api/v1/f2b/status` 返回的 `desc` 一致；操作列 sticky 在 960px 视口下按钮完整可见。
 - 未验证：rhel/fedora/suse/arch/alpine 的装包只有单测计划覆盖，没有对应发行版实机；
   900px 以下的真实窗口截图未逐档抓取（靠 `overflow-x` 行为 + 960px 实测）。
 
