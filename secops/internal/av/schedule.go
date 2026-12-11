@@ -195,6 +195,10 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 	// 隔离区自身必须排除：否则全盘扫描会把隔离样本再扫一遍、再隔离一次。
 	excludes = append(excludes, p.QuarDir)
 
+	// 第二个引擎按配置解析一次，本轮全盘/增量共用同一份规则。
+	yr, yaraNote := ResolveYara(cfg.AV.ScanYara, cfg.AV.YaraRulesDirs)
+	engNote = joinNotes(engNote, yaraNote)
+
 	record := func(rep ScanReport, runErr error) {
 		res.Reports = append(res.Reports, rep)
 		LogScan(lg, "scheduler", rep)
@@ -219,6 +223,7 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 			ExcludeDirs:   excludes,
 			MaxFileSizeMB: cfg.AV.MaxFileSizeMB,
 			Action:        cfg.AV.Action,
+			Yara:          yr,
 		}, q, lg, "scheduler")
 		st.FullAttemptFor = plan.FullTrigger
 		st.FullAttemptAt = rep.StartedAt
@@ -237,6 +242,7 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 			ExcludeDirs:   excludes,
 			MaxFileSizeMB: cfg.AV.MaxFileSizeMB,
 			Action:        cfg.AV.Action,
+			Yara:          yr,
 		}, q, lg, "scheduler")
 		// 无论成败都推进游标：失败后 10 分钟再试，而不是每 30 秒重试一次。
 		st.LastIncremental = rep.StartedAt

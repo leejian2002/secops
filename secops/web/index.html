@@ -280,6 +280,24 @@
         <pre id="av-install-out" style="display:none;margin-top:8px;max-height:220px"></pre>
       </div>
     </div>
+    <div class="rptcard" style="margin-top:12px">
+      <h3>扫描引擎（ClamAV / YARA / LMD） <span id="av-engine-summary" class="msg" style="font-weight:400"></span></h3>
+      <div class="kv" style="grid-template-columns:96px 1fr;align-items:start">
+        <b>ClamAV</b>
+        <div id="av-eng-clamav" class="msg">检测中…</div>
+        <b>YARA</b>
+        <div id="av-eng-yara" class="msg">检测中…</div>
+        <b>LMD</b>
+        <div>
+          <div id="av-eng-lmd" class="msg">检测中…</div>
+          <div class="row" style="margin-top:6px">
+            <button id="av-lmd-btn" disabled>更新 LMD 签名</button>
+          </div>
+        </div>
+      </div>
+      <div id="av-lmd-out" class="msg" style="margin-top:6px"></div>
+      <div id="av-realtime" class="msg" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">实时监控：检测中…</div>
+    </div>
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">隔离区</h3>
     <div class="row" style="margin-top:0">
       <button id="av-q-refresh">刷新隔离区</button>
@@ -2069,6 +2087,190 @@ $('av-install-btn').onclick = async () => {
   await loadAV().catch(() => { btn.disabled = false; });
 };
 
+// ---------- 扫描引擎（ClamAV / YARA / LMD）与实时监控 ----------
+let lmdWatching = '';
+
+// esc 把后端文本当纯文本插进 innerHTML：签名名、规则路径里可能出现 < > &。
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function avEngineFill(id, cls, lines) {
+  const el = $(id);
+  el.className = cls;
+  el.innerHTML = lines.filter(Boolean).map(l => '<div>' + l + '</div>').join('');
+}
+
+// avLmdErrKind 把后端 error_kind 变成用户能行动的原因。
+const avLmdErrKind = {
+  not_installed: 'maldet 不存在', network: '网络不通',
+  verify: '签名校验失败', link: '签名链接失败', reload: '重载 clamd 失败'
+};
+
+function renderAVRealtime(rt) {
+  rt = rt || {};
+  const dirs = Array.isArray(rt.dirs) ? rt.dirs : [];
+  const lines = [];
+  let cls = 'msg';
+  if (!rt.enabled) {
+    lines.push('未启用 · ' + esc(rt.message || '要开启请设 av.realtime_enabled=true 后重启 secopsd'));
+  } else if (!rt.available) {
+    cls = 'msg bad';
+    lines.push('已启用但不可用 · ' + esc(rt.message || '缺 inotify-tools：apt install inotify-tools'));
+  } else if (rt.running) {
+    cls = 'msg ok';
+    lines.push('监控 ' + dirs.length + ' 个目录 · 队列 ' + (Number(rt.queued) || 0) +
+      ' · 已送检 ' + (Number(rt.scanned) || 0) + ' · 命中 ' + (Number(rt.hits) || 0) +
+      ' · 丢弃 ' + (Number(rt.dropped) || 0));
+    if (rt.message) lines.push(esc(rt.message));
+  } else {
+    cls = 'msg warn';
+    lines.push('已启用但进程未运行 · ' + esc(rt.message || '看最近错误'));
+  }
+  if (rt.last_error) lines.push('<span class="bad">最近错误：' + esc(rt.last_error) + '</span>');
+  if (dirs.length) {
+    lines.push('<details><summary>监控目录（' + dirs.length + '）</summary>' +
+      dirs.map(d => '<code>' + esc(d) + '</code>').join('<br>') + '</details>');
+  }
+  avEngineFill('av-realtime', cls, lines.map((l, i) => (i === 0 ? '<b>实时监控</b>：' + l : l)));
+}
+
+function renderAVEngines(r) {
+  const eng = r.engines || {};
+  const ca = eng.clamav || {}, ya = eng.yara || {}, lm = eng.lmd || {};
+  $('av-engine-summary').textContent = eng.summary ? '　' + eng.summary : '';
+
+  // ClamAV：可用 / 仅 clamscan 降级 / 未安装
+  let caCls = 'msg', caState = '状态未知';
+  if (ca.state === 'ready') { caCls = 'msg ok'; caState = '可用'; }
+  else if (ca.state === 'clamd_down') { caCls = 'msg warn'; caState = '仅 clamscan 降级（clamd 未运行）'; }
+  else if (ca.state === 'not_installed') { caCls = 'msg bad'; caState = '未安装'; }
+  const caLines = [esc(caState) + (ca.kind ? ' · ' + esc(ca.kind) : '') +
+    (ca.version ? ' · 版本 <code>' + esc(ca.version) + '</code>' : '')];
+  if (ca.bin) caLines.push('<code>' + esc(ca.bin) + '</code>');
+  if (ca.message) caLines.push(esc(ca.message));
+  avEngineFill('av-eng-clamav', caCls, caLines);
+
+  // YARA：可用 / 未安装已跳过 / 规则编译失败
+  const yaLines = [];
+  let yaCls = 'msg ok';
+  if (ya.available) {
+    yaLines.push('可用' + (ya.kind || ya.version ? ' · ' + esc(ya.kind || 'yara') + (ya.version ? ' ' + esc(ya.version) : '') : ''));
+    const rf = Array.isArray(ya.rule_files) ? ya.rule_files.length : (Number(ya.rule_files) || 0);
+    yaLines.push('内置 ' + (Number(ya.builtin_rules) || 0) + ' 条规则 / 共 ' + rf + ' 个规则文件');
+  } else if (ya.skipped) {
+    yaCls = 'msg warn';
+    yaLines.push('未安装已跳过（scan_yara=auto）');
+    yaLines.push('装 <code>yara</code> 或 <code>yara-x</code>（yr）后自动启用 webshell 规则，ClamAV 扫描不受影响');
+  } else {
+    yaCls = 'msg bad';
+    yaLines.push('不可用');
+  }
+  if (ya.compile_error) {
+    yaCls = 'msg warn';
+    yaLines.push('<span class="bad">规则编译失败：' + esc(ya.compile_error) + '</span>');
+  }
+  if (ya.message) yaLines.push(esc(ya.message));
+  avEngineFill('av-eng-yara', yaCls, yaLines);
+
+  // LMD：版本 / 签名数量 / 最近更新 / 已链接数
+  const lmLines = [];
+  let lmCls = 'msg ok';
+  if (!lm.available) {
+    lmCls = 'msg warn';
+    lmLines.push('未安装');
+  } else {
+    lmLines.push('已安装' + (lm.version ? ' · 版本 <code>' + esc(lm.version) + '</code>' : '') +
+      (lm.bin ? ' · <code>' + esc(lm.bin) + '</code>' : ''));
+    lmLines.push('签名 ' + (Number(lm.sig_files) || 0) + ' 个文件 / ' + (Number(lm.sig_entries) || 0) + ' 条');
+    lmLines.push('上次更新 ' + esc(fmtTime(String(lm.last_update || ''))));
+    lmLines.push('已链接 ' + (Number(lm.linked) || 0) + ' 个进 ClamAV' +
+      (lm.clam_dir ? '（<code>' + esc(lm.clam_dir) + '</code>）' : ''));
+    if (!Number(lm.linked)) lmCls = 'msg warn';
+  }
+  if (lm.message) lmLines.push(esc(lm.message));
+  avEngineFill('av-eng-lmd', lmCls, lmLines);
+
+  const btn = $('av-lmd-btn');
+  if (lmdWatching || r.lmd_running) {
+    btn.disabled = true;
+    btn.textContent = '更新中…';
+    btn.title = 'LMD 签名更新进行中';
+  } else if (!lm.available) {
+    btn.disabled = true;
+    btn.textContent = '更新 LMD 签名';
+    btn.title = '未安装 LMD（maldet）：先装 maldet 2.x，更新会联网下载特征库并链接进 ClamAV';
+  } else {
+    btn.disabled = false;
+    btn.textContent = '更新 LMD 签名';
+    btn.title = 'maldet --update-sigs：下载特征库 → 链接进 ClamAV 病毒库 → 重载 clamd';
+  }
+
+  renderAVRealtime(r.realtime);
+}
+
+function avLmdDoneMessage(j, secs) {
+  const res = (j && j.result) || {};
+  if (!j || j.status === 'error' || res.ok === false) {
+    const kind = res.error_kind ? (avLmdErrKind[res.error_kind] || res.error_kind) : '';
+    setMsg('av-lmd-out', '签名更新失败（' + secs + ' 秒' + (kind ? ' · ' + kind : '') + '）：' +
+      ((j && j.error) || res.error || '未知原因'), 'bad');
+    return;
+  }
+  const parts = ['签名更新完成（' + secs + ' 秒）'];
+  if (res.sig_files != null) parts.push('签名 ' + res.sig_files + ' 个文件 / ' + (res.sig_entries || 0) + ' 条');
+  parts.push('链接 ' + (res.linked || 0) + ' 个进 ClamAV');
+  if (res.reloaded) parts.push('clamd 已重载');
+  else parts.push('clamd 未重载（新签名要重载后生效）' + (res.reload_hint ? '：' + res.reload_hint : ''));
+  setMsg('av-lmd-out', parts.join(' · '), res.reloaded && res.linked ? 'ok' : 'warn');
+}
+
+function watchAVLMD(job) {
+  if (!job || lmdWatching === job.id) return;
+  lmdWatching = job.id;
+  const started = job.started_at ? new Date(job.started_at).getTime() : Date.now();
+  pollJob('/api/v1/av/lmd/status', job.id, cur => {
+    if (cur && cur.status === 'running') {
+      const secs = Math.round((Date.now() - started) / 1000);
+      setMsg('av-lmd-out', '签名更新中…已等待 ' + secs + ' 秒' +
+        (cur.progress ? ' · 当前阶段：' + cur.progress : ''), '');
+    }
+  }, 600).then(j => {
+    avLmdDoneMessage(j, Math.round((Date.now() - started) / 1000));
+  }).catch(e => {
+    setMsg('av-lmd-out', '签名更新状态查询失败：' + e.message, 'bad');
+  }).then(() => {
+    lmdWatching = '';
+    loadAV().catch(() => {});
+  });
+}
+
+$('av-lmd-btn').onclick = async () => {
+  if (!confirm('更新 LMD 签名会：\n' +
+    '· 联网下载 LMD 特征库（maldet --update-sigs）\n' +
+    '· 把签名文件写入 ClamAV 病毒库目录并建立软链\n' +
+    '· 重载 clamd，让新签名立即生效\n\n' +
+    '不改防火墙规则、不动已有隔离区。继续？')) return;
+  const btn = $('av-lmd-btn');
+  btn.disabled = true;
+  setMsg('av-lmd-out', '正在启动签名更新…', '');
+  try {
+    const r = await api('/api/v1/av/lmd/update', { method: 'POST', json: true,
+      body: JSON.stringify({ confirm: true }) });
+    if (!r.job || !r.job.id) {
+      setMsg('av-lmd-out', '签名更新没有返回任务号，稍后点「刷新状态」查看', 'bad');
+      btn.disabled = false;
+      return;
+    }
+    watchAVLMD(r.job);
+  } catch (e) {
+    setMsg('av-lmd-out', '签名更新请求失败：' + e.message, 'bad');
+    btn.disabled = false;
+  }
+};
+
 async function loadAV() {
   const r = await api('/api/v1/av/status');
   const st = r.scan_state || {};
@@ -2084,7 +2286,19 @@ async function loadAV() {
   el.textContent = '　' + parts.join(' · ');
   el.className = h.state === 'ready' ? 'ok' : (h.state === 'clamd_down' ? 'warn' : 'bad');
   renderAVHealth(r);
+  renderAVEngines(r);
   if (r.install_running) watchAVInstall(r.install_running);
+  // 刷新页面时接续 LMD 签名更新任务的轮询。
+  if (r.lmd_running) watchAVLMD(r.lmd_running);
+  else if ((r.lmd_recent || []).length && !$('av-lmd-out').textContent) {
+    const lastLMD = r.lmd_recent[0];
+    if (lastLMD.status === 'error') {
+      const kind = lastLMD.result && lastLMD.result.error_kind
+        ? (avLmdErrKind[lastLMD.result.error_kind] || lastLMD.result.error_kind) : '';
+      setMsg('av-lmd-out', '上次签名更新失败' + (kind ? '（' + kind + '）' : '') + '：' +
+        (lastLMD.error || '未知原因'), 'bad');
+    }
+  }
   if (!r.install_running && h.state === 'not_installed' && (r.install_recent || []).length) {
     const last = r.install_recent[0];
     if (last.status === 'error') {

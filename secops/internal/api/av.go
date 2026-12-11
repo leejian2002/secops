@@ -10,6 +10,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 const avScanJobKind = "av.scan"
 const avInstallJobKind = "av.install"
+const avLMDJobKind = "av.lmd.update"
 
 type avStatusView struct {
 	Enabled         bool         `json:"enabled"`
@@ -44,6 +46,12 @@ type avStatusView struct {
 	Recommendation av.InstallRecommendation `json:"install_recommendation"`
 	InstallRunning *jobState                `json:"install_running,omitempty"`
 	InstallRecent  []jobState               `json:"install_recent,omitempty"`
+
+	// Engines 是三把引擎的体检结果（ClamAV / YARA / LMD），实时监控状态一并带上。
+	Engines       av.EngineInventory `json:"engines"`
+	Realtime      av.RealtimeStatus  `json:"realtime"`
+	LMDJobRunning *jobState          `json:"lmd_running,omitempty"`
+	LMDJobRecent  []jobState         `json:"lmd_recent,omitempty"`
 }
 
 // avRecommendation 缓存 1 分钟：安装路径探测要跑 apt-cache/dnf，不必每次状态刷新都跑。
@@ -88,6 +96,12 @@ func (s *Server) avStatusView() avStatusView {
 		v.InstallRunning = &j
 	}
 	v.InstallRecent = s.jobReg().listKind(avInstallJobKind, 3)
+	v.Engines = av.Inventory(s.Cfg.AV.YaraRulesDirs)
+	v.Realtime = av.RealtimeSnapshot(s.Cfg)
+	if j, ok := s.jobReg().running(avLMDJobKind); ok {
+		v.LMDJobRunning = &j
+	}
+	v.LMDJobRecent = s.jobReg().listKind(avLMDJobKind, 3)
 	return v
 }
 
@@ -173,11 +187,13 @@ func (s *Server) handleAVScan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q := av.Quarantine{Dir: s.Paths.QuarDir}
+		// 第二个引擎：YARA（可用时）。不可用/关闭都会在 engine_note 里说明，不算失败。
+		yr, ynote := av.ResolveYara(s.Cfg.AV.ScanYara, s.Cfg.AV.YaraRulesDirs)
 		rep, runErr := av.Execute(eng, av.ScanRequest{
 			Mode: "path", Roots: []string{p}, ExcludeDirs: excludes,
-			MaxFileSizeMB: maxMB, Action: action, DryRun: dry,
+			MaxFileSizeMB: maxMB, Action: action, DryRun: dry, Yara: yr,
 		}, q, s.Log, actor)
-		rep.EngineNote = note
+		rep.EngineNote = combineNotes(note, ynote)
 		av.LogScan(s.Log, actor, rep)
 		if !dry && len(rep.Hits) > 0 {
 			// 手动扫描和定时扫描一样要即时告警；告警失败只留审计，不改变扫描结论。
@@ -190,6 +206,17 @@ func (s *Server) handleAVScan(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "job": job,
 		"hint": "扫描在后台执行；轮询 /api/v1/av/scan/status?id=" + job.ID,
 	})
+}
+
+// combineNotes 把 ClamAV 与 YARA 的降级说明拼成一条，空值跳过。
+func combineNotes(parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "；")
 }
 
 func (s *Server) handleAVScanStatus(w http.ResponseWriter, r *http.Request) {
@@ -493,6 +520,95 @@ func (s *Server) handleAVInstallStatus(w http.ResponseWriter, r *http.Request) {
 	j, ok := s.jobReg().get(id)
 	if !ok || j.Kind != avInstallJobKind {
 		writeErr(w, http.StatusNotFound, "没有这个安装任务: "+id)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": j})
+}
+
+// ---------- LMD 签名更新 ----------
+
+type avLMDReq struct {
+	Confirm bool `json:"confirm"`
+}
+
+// handleAVLMDUpdate 更新 LMD 签名 → 链接进 ClamAV 病毒库 → 重载 clamd。
+//
+// 异步任务：maldet --update-sigs 可能会下载几十 MB，HTTP 只负责启动 + 返回任务号。
+func (s *Server) handleAVLMDUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req avLMDReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	st := av.DetectLMD()
+	if !st.Available {
+		writeErr(w, http.StatusBadRequest, st.Message)
+		return
+	}
+	if !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "更新 LMD 签名会联网下载特征库、写入 clamd 病毒库目录并重载 clamd，需要 confirm=true")
+		return
+	}
+	reg := s.jobReg()
+	if j, ok := reg.running(avLMDJobKind); ok {
+		writeErr(w, http.StatusConflict, "已有 LMD 更新任务在进行（"+j.ID+"），等它结束再来")
+		return
+	}
+	job := reg.create(avLMDJobKind)
+	actor := remoteActor(r)
+	go func() {
+		reg.setProgress(job.ID, "maldet --update-sigs（下载特征库）")
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		res := av.UpdateLMD(cctx, 5*time.Minute)
+		detail := map[string]any{
+			"ok": res.OK, "error_kind": res.ErrorKind, "linked": res.Linked,
+			"reloaded": res.Reloaded, "sig_files": res.SigFiles, "sig_entries": res.SigEntries,
+			"duration_ms": res.DurationMS,
+		}
+		// 审计只留结论与原因，不写 maldet 原始输出（里面可能有镜像 URL）。
+		if res.Error != "" {
+			detail["error"] = res.Error
+		}
+		result := "ok"
+		if !res.OK {
+			result = "error"
+		}
+		s.Log.Append(audit.Entry{Actor: actor, Action: "av.lmd.update", Target: "lmd", Result: result, Detail: detail})
+		if !res.OK {
+			reg.finish(job.ID, res, fmt.Errorf("%s", res.Error))
+			return
+		}
+		reg.finish(job.ID, res, nil)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok": true, "job": job,
+		"hint": "更新在后台执行（下载 → 链接 → 重载 clamd）；轮询 /api/v1/av/lmd/status?id=" + job.ID,
+	})
+}
+
+func (s *Server) handleAVLMDStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		recent := s.jobReg().listKind(avLMDJobKind, 1)
+		if len(recent) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"job": nil})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"job": recent[0]})
+		return
+	}
+	j, ok := s.jobReg().get(id)
+	if !ok || j.Kind != avLMDJobKind {
+		writeErr(w, http.StatusNotFound, "没有这个 LMD 更新任务: "+id)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": j})

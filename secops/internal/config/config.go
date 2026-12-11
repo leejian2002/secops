@@ -119,6 +119,27 @@ type Config struct {
 		// AlertChannels 命中后的即时告警通道（mail|webhook）。
 		// 留空 = 按 notify 里已配置的通道自动选择（配了 webhook 就发 webhook，配了 SMTP 就发邮件）。
 		AlertChannels []string `json:"alert_channels,omitempty"`
+
+		// ScanYara 是第二个引擎（YARA webshell 规则）的开关：
+		//   auto（默认）本机有 yara / yr 就用，没有就跳过并在结果里说明；
+		//   on          显式要求用，缺引擎时扫描报错（但 ClamAV 结果照常返回）；
+		//   off         不用。
+		ScanYara string `json:"scan_yara,omitempty"`
+		// YaraRulesDirs 是额外的自定义规则目录（内置 webshell 规则始终生效）。
+		// 目录里的 *.yar / *.yara 会被逐个加载；编译失败会报出具体文件与行号。
+		YaraRulesDirs []string `json:"yara_rules_dirs,omitempty"`
+
+		// RealtimeEnabled 开启后由 secopsd 用 inotifywait 监控 RealtimeDirs，
+		// 新文件写入/改名立刻送检（仍走同一套隔离/告警/审计）。
+		RealtimeEnabled bool `json:"realtime_enabled,omitempty"`
+		// RealtimeDirs 留空则回退 incremental_roots / full_scan_roots / scan_roots。
+		RealtimeDirs []string `json:"realtime_dirs,omitempty"`
+		// RealtimeExclude 是额外的排除目录（绝对路径），叠加在 exclude_dirs 上。
+		RealtimeExclude []string `json:"realtime_exclude,omitempty"`
+		// RealtimeDebounceMS 是同一文件的合并窗口（默认 1500ms），避免"写入过程中"反复送检。
+		RealtimeDebounceMS int `json:"realtime_debounce_ms,omitempty"`
+		// RealtimeMaxQueue 是待检队列上限（默认 512），超出丢弃并计数，防止把扫描队列打爆。
+		RealtimeMaxQueue int `json:"realtime_max_queue,omitempty"`
 	} `json:"av"`
 
 	Intel struct {
@@ -241,6 +262,12 @@ func Default() *Config {
 	c.AV.IncrementalRoots = []string{"/home", "/root", "/tmp", "/var/www", "/opt", "/srv", "/usr/local"}
 	// 留空 = 自动选择已经配置好传输的通道，避免默认配置下每次都报"邮件/ webhook 没配"。
 	c.AV.AlertChannels = nil
+	// 第二个引擎默认 auto：有 yara/yr 就用，没有就跳过（结果里说明原因）。
+	c.AV.ScanYara = "auto"
+	// 实时监控默认关闭：会常驻一个 inotifywait 进程，由用户显式打开。
+	c.AV.RealtimeEnabled = false
+	c.AV.RealtimeDebounceMS = 1500
+	c.AV.RealtimeMaxQueue = 512
 	c.Intel.IntervalMinutes = 15
 	c.Intel.MinPrefixBits = 8
 	geoOn := true
@@ -523,6 +550,30 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("av.alert_channels 只支持 mail|webhook: %q", ch)
 		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.AV.ScanYara)) {
+	case "", "auto":
+		c.AV.ScanYara = "auto"
+	case "on", "off":
+		c.AV.ScanYara = strings.ToLower(strings.TrimSpace(c.AV.ScanYara))
+	default:
+		return fmt.Errorf("av.scan_yara 必须是 auto|on|off: %q", c.AV.ScanYara)
+	}
+	for _, d := range append(append([]string{}, c.AV.YaraRulesDirs...), c.AV.RealtimeDirs...) {
+		if d = strings.TrimSpace(d); d != "" && !path.IsAbs(d) {
+			return fmt.Errorf("av 的规则/监控目录必须是绝对路径: %q", d)
+		}
+	}
+	for _, d := range c.AV.RealtimeExclude {
+		if d = strings.TrimSpace(d); d != "" && !path.IsAbs(d) {
+			return fmt.Errorf("av.realtime_exclude 必须是绝对路径: %q", d)
+		}
+	}
+	if c.AV.RealtimeDebounceMS != 0 && (c.AV.RealtimeDebounceMS < 200 || c.AV.RealtimeDebounceMS > 60000) {
+		return fmt.Errorf("av.realtime_debounce_ms 必须在 200..60000")
+	}
+	if c.AV.RealtimeMaxQueue != 0 && (c.AV.RealtimeMaxQueue < 16 || c.AV.RealtimeMaxQueue > 65536) {
+		return fmt.Errorf("av.realtime_max_queue 必须在 16..65536")
 	}
 	if c.Guard.ConfirmSeconds < 10 {
 		return fmt.Errorf("guard.confirm_seconds 不能小于 10（太小会导致正常变更被误回滚）")

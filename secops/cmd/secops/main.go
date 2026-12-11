@@ -810,10 +810,14 @@ func geoSample(args []string) int {
 
 func cmdAV(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: secops av scan|list|restore|purge")
+		fmt.Fprintln(os.Stderr, "用法: secops av engines|scan|list|restore|purge|install|lmd-update")
 		return 2
 	}
 	switch args[0] {
+	case "engines":
+		return avEngines(args[1:])
+	case "lmd-update":
+		return avLMDUpdate(args[1:])
 	case "install":
 		return avInstall(args[1:])
 	case "scan":
@@ -866,6 +870,40 @@ func avInstall(args []string) int {
 	return 0
 }
 
+// avEngines 打印三把引擎（ClamAV / YARA / LMD）与实时监控的当前状态。
+// 与 Web「扫描引擎」状态区使用同一份数据，避免两处口径不一致。
+func avEngines(args []string) int {
+	fs, cp, root := newFS("av engines")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	b, err := loadBase(*cp, *root)
+	if err != nil {
+		return die(err)
+	}
+	printJSON(map[string]any{
+		"engines":  av.Inventory(b.cfg.AV.YaraRulesDirs),
+		"realtime": av.RealtimeSnapshot(b.cfg),
+	})
+	return 0
+}
+
+// avLMDUpdate 更新 LMD 签名并链接进 ClamAV、重载 clamd（需要 root）。
+func avLMDUpdate(args []string) int {
+	fs, _, _ := newFS("av lmd-update")
+	timeout := fs.Int("timeout-seconds", 300, "等待 maldet 更新完成的秒数")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	res := av.UpdateLMD(context.Background(), time.Duration(*timeout)*time.Second)
+	printJSON(res)
+	if !res.OK {
+		fmt.Fprintln(os.Stderr, res.Error)
+		return 1
+	}
+	return 0
+}
+
 func avScan(args []string) int {
 	fs, cp, root := newFS("av scan")
 	path := fs.String("path", "", "要扫描的路径")
@@ -903,10 +941,13 @@ func avScan(args []string) int {
 		if derr != nil {
 			return die(derr)
 		}
+		yr, ynote := av.ResolveYara(b.cfg.AV.ScanYara, b.cfg.AV.YaraRulesDirs)
 		rep, scanErr = av.Execute(eng, av.ScanRequest{
 			Mode: "path", Roots: []string{*path},
 			MaxFileSizeMB: b.cfg.AV.MaxFileSizeMB, Action: *action, DryRun: *dry,
+			Yara: yr,
 		}, q, b.lg, "cli")
+		rep.EngineNote = ynote
 		hits = rep.Hits
 	}
 
@@ -1351,6 +1392,9 @@ func cmdDaemon(args []string) int {
 	// 病毒扫描调度：全盘（默认周日 03:00）+ 增量（默认 10 分钟）。
 	// 计划可在管理台随时改，所以始终启动调度器（未启用时每轮空转一次）。
 	go av.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
+	// 实时监控与定时调度并行：inotify 负责"落地即检"，没装 inotify-tools 时
+	// 会把原因写进状态与审计，不会静默不监控。
+	go av.WatchRealtime(b.cfg, b.p, b.lg, nil)
 
 	fmt.Printf("secops daemon 监听 unix://%s\n", b.cfg.APISocket)
 	if err := srv.Serve(); err != nil {

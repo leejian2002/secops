@@ -48,6 +48,40 @@ func TestAVScanValidation(t *testing.T) {
 	if v.Recommendation.Path != "package" && v.Recommendation.Path != "source" {
 		t.Fatalf("install_recommendation.path 取值非法：%q", v.Recommendation.Path)
 	}
+	// 三把引擎的体检结果必须随状态一起返回，界面才能先展示再让用户操作。
+	if v.Engines.YARA.BuiltinRules == 0 {
+		t.Fatal("engines.yara.builtin_rules 应大于 0")
+	}
+	if v.Engines.LMD.Message == "" {
+		t.Fatal("engines.lmd.message 不能为空（没装也要说清下一步）")
+	}
+	if v.Engines.Summary == "" {
+		t.Fatal("engines.summary 不能为空")
+	}
+	if !strings.Contains(v.Engines.Summary, "ClamAV") {
+		t.Fatalf("summary 应包含各引擎结论：%q", v.Engines.Summary)
+	}
+	if v.Realtime.Message == "" {
+		t.Fatal("realtime.message 不能为空（未启用也要说明）")
+	}
+}
+
+// TestAVLMDUpdateValidation 校验 LMD 更新的闸门：未安装/缺 confirm 都必须是 400，
+// 且要说清原因，不能静默或直接开跑。
+func TestAVLMDUpdateValidation(t *testing.T) {
+	s := newSettingsTestServer(t)
+	rec := postJSON(t, s.handleAVLMDUpdate, `{}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("未确认/未安装时应 400，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "LMD") {
+		t.Fatalf("应提示与 LMD 相关的原因：%s", rec.Body.String())
+	}
+
+	st := getJSON(t, s.handleAVLMDStatus, "/api/v1/av/lmd/status")
+	if st.Code != http.StatusOK || !strings.Contains(st.Body.String(), `"job":null`) {
+		t.Fatalf("没有任务时应返回 job:null，实际 %d: %s", st.Code, st.Body.String())
+	}
 }
 
 func TestAVInstallValidation(t *testing.T) {

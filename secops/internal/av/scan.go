@@ -47,6 +47,9 @@ type ScanRequest struct {
 	Action string
 	// DryRun 只给出"会怎么做"，不搬文件、不删文件、不写审计
 	DryRun bool
+	// Yara 非空时，ClamAV 之后再用 YARA 规则扫一遍，命中合并进同一份报告。
+	// 置空（未安装/关闭）时行为与之前完全一致。
+	Yara *YaraEngine
 }
 
 // Handled 是一条命中的处置结果。
@@ -485,6 +488,21 @@ func HandleHits(hits []Hit, action string, dry bool, q Quarantine, lg *audit.Log
 	return disp
 }
 
+// mergeHits 合并两个引擎的命中，按 引擎+路径+签名 去重（同一文件被两条规则命中要都保留）。
+func mergeHits(a, b []Hit) []Hit {
+	out := make([]Hit, 0, len(a)+len(b))
+	seen := map[string]bool{}
+	for _, h := range append(append([]Hit{}, a...), b...) {
+		key := h.Engine + "\x00" + h.Path + "\x00" + h.Signature
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, h)
+	}
+	return out
+}
+
 // Execute 执行一次扫描并处置。即使部分根失败，已命中的文件也照常处置。
 func Execute(eng Engine, req ScanRequest, q Quarantine, lg *audit.Log, actor string) (ScanReport, error) {
 	rep := ScanReport{Mode: req.Mode, Roots: req.Roots, Engine: eng.Kind, StartedAt: time.Now()}
@@ -496,8 +514,11 @@ func Execute(eng Engine, req ScanRequest, q Quarantine, lg *audit.Log, actor str
 	var hits []Hit
 	var warns []string
 	var scanErr error
+	var files []string
 	if req.Mode == "incremental" {
-		files, truncated, cerrs := CollectFiles(req.Roots, req.ExcludeDirs, req.Since, req.MaxFileSizeMB)
+		var truncated bool
+		var cerrs []string
+		files, truncated, cerrs = CollectFiles(req.Roots, req.ExcludeDirs, req.Since, req.MaxFileSizeMB)
 		rep.CandidateFiles = len(files)
 		rep.Truncated = truncated
 		warns = append(warns, cerrs...)
@@ -512,6 +533,24 @@ func Execute(eng Engine, req ScanRequest, q Quarantine, lg *audit.Log, actor str
 		hits = h
 		warns = swarns
 		scanErr = serr
+	}
+
+	// 第二个引擎：YARA webshell 规则。跑在 ClamAV 之后，命中合并进同一份报告，
+	// 处置/告警/审计仍走下面同一套 HandleHits，不另建链路。
+	if req.Yara != nil {
+		targets := req.Roots
+		if len(files) > 0 {
+			targets = files
+		}
+		yhits, ywarns, yerr := ScanYara(*req.Yara, targets, req.Mode != "realtime", req.MaxFileSizeMB)
+		warns = append(warns, ywarns...)
+		if len(yhits) > 0 {
+			hits = mergeHits(hits, yhits)
+		}
+		if yerr != nil {
+			// YARA 失败不影响 ClamAV 结论：记进 Errors，扫描整体仍算成功。
+			warns = append(warns, "YARA: "+yerr.Error())
+		}
 	}
 
 	rep.Hits = hits
