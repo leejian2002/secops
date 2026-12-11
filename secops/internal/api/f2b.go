@@ -1,13 +1,18 @@
 // f2b.go：管理台的 fail2ban 入口。
 //
-// 只做两件事：读状态（jail 列表、各自封禁数）和"把内置模板落成一个 jail"。
-// 落盘时先渲染 → 写 jail.d（自建 filter 同时写 filter.d）→ fail2ban-client -t 校验，
-// 校验失败自动恢复原文件；Web 不直接调用 systemctl，也不改发行版自带的 filter。
+// 只做三件事：读状态（jail 列表、各自封禁数）、"把内置模板落成一个 jail"、
+// 以及"未安装时一键装包"。落盘时先渲染 → 写 jail.d（自建 filter 同时写 filter.d）
+// → fail2ban-client -t 校验，校验失败自动恢复原文件；Web 不直接调用 systemctl，
+// 也不改发行版自带的 filter。
+//
+// 安装是异步任务：包管理器可能跑几分钟，HTTP 只负责启动并返回任务号；
+// 它只装包 + 启动发行版服务，不写 jail、不改防火墙，审计里也不记任何 IP。
 
 package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +23,8 @@ import (
 	"secops/internal/audit"
 	"secops/internal/f2b"
 )
+
+const f2bInstallJobKind = "f2b.install"
 
 type f2bTemplateView struct {
 	f2b.Params
@@ -40,6 +47,10 @@ type f2bStatusView struct {
 	Error     string            `json:"error,omitempty"`
 	Jails     []f2b.Jail        `json:"jails"`
 	Templates []f2bTemplateView `json:"templates"`
+
+	ServiceActive  bool       `json:"service_active"`
+	InstallRunning *jobState  `json:"install_running,omitempty"`
+	InstallRecent  []jobState `json:"install_recent,omitempty"`
 }
 
 func (s *Server) f2bStatusView() f2bStatusView {
@@ -52,6 +63,7 @@ func (s *Server) f2bStatusView() f2bStatusView {
 	}
 	active := map[string]bool{}
 	if v.Available {
+		v.ServiceActive = f2b.ServiceActive()
 		if st, err := f2b.GetStatus(); err == nil {
 			v.Running = st.Running
 			v.Version = st.Version
@@ -62,9 +74,18 @@ func (s *Server) f2bStatusView() f2bStatusView {
 		} else {
 			v.Error = err.Error()
 		}
+		// 守护进程没跑时 GetStatus 会提前返回，版本号要单独取一次，
+		// 否则界面只能显示"已安装但未运行"却说不出版本。
+		if v.Version == "" {
+			v.Version = f2b.ClientVersion()
+		}
 	} else {
 		v.Error = "未找到 fail2ban-client（未安装 fail2ban）"
 	}
+	if j, ok := s.jobReg().running(f2bInstallJobKind); ok {
+		v.InstallRunning = &j
+	}
+	v.InstallRecent = s.jobReg().listKind(f2bInstallJobKind, 3)
 
 	names := make([]string, 0)
 	tmpls := f2b.Templates()
@@ -215,4 +236,123 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 			"tested": res.Tested, "reloaded": res.Reloaded,
 		}})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+// ---------- 一键安装 ----------
+
+type f2bInstallReq struct {
+	Confirm bool   `json:"confirm"`
+	DryRun  bool   `json:"dry_run"`
+	Distro  string `json:"distro"`
+}
+
+// f2bInstallPlan 生成安装计划：请求体指定发行版时按它来（便于排障/演练），否则读 os-release。
+func f2bInstallPlan(override string) (f2b.InstallPlan, error) {
+	if strings.TrimSpace(override) != "" {
+		return f2b.PlanInstallByID(override)
+	}
+	info, err := f2b.DetectDistro()
+	if err != nil {
+		return f2b.InstallPlan{}, err
+	}
+	return f2b.PlanInstall(info)
+}
+
+func (s *Server) handleF2BInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req f2bInstallReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	if req.DryRun {
+		plan, err := f2bInstallPlan(req.Distro)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res := f2b.Install(plan, f2b.InstallOptions{DryRun: true, FilterDir: s.Cfg.F2B.FilterDir})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dry_run": true, "result": res})
+		return
+	}
+	if !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "安装 fail2ban 会用系统包管理器装包并启动服务，需要 confirm=true")
+		return
+	}
+	// 已装就短路：重复跑包管理器既慢又会和 unattended-upgrades 抢锁。
+	if f2b.Available() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "already": true, "version": f2b.ClientVersion(),
+			"service_active": f2b.ServiceActive(),
+			"hint":           "fail2ban 已安装；如需修复安装，请在系统里重装或先卸载",
+		})
+		return
+	}
+	reg := s.jobReg()
+	if j, ok := reg.running(f2bInstallJobKind); ok {
+		writeErr(w, http.StatusConflict, "已有安装任务在进行（"+j.ID+"），等它结束再来")
+		return
+	}
+	job := reg.create(f2bInstallJobKind)
+
+	actor := remoteActor(r)
+	override := req.Distro
+	filterDir := s.Cfg.F2B.FilterDir
+	go func() {
+		plan, err := f2bInstallPlan(override)
+		if err != nil {
+			s.Log.Append(audit.Entry{Actor: actor, Action: "f2b.install", Target: "plan", Result: "error",
+				Detail: map[string]any{"error": err.Error()}})
+			reg.finish(job.ID, nil, err)
+			return
+		}
+		res := f2b.Install(plan, f2b.InstallOptions{FilterDir: filterDir})
+		detail := map[string]any{
+			"family": plan.Family, "distro": plan.Distro.ID, "version": res.Version,
+			"available": res.Available, "service_active": res.ServiceActive,
+			"config_tested": res.ConfigTested, "base_filter_present": res.BaseFilterPresent,
+		}
+		result := "ok"
+		if res.Error != "" {
+			result = "error"
+			detail["error"] = res.Error
+		}
+		s.Log.Append(audit.Entry{Actor: actor, Action: "f2b.install", Target: plan.Family, Result: result, Detail: detail})
+		if res.Error != "" {
+			reg.finish(job.ID, res, errors.New(res.Error))
+			return
+		}
+		reg.finish(job.ID, res, nil)
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok": true, "job": job,
+		"hint": "安装在后台执行（下载安装包可能几分钟）；轮询 /api/v1/f2b/install/status?id=" + job.ID,
+	})
+}
+
+func (s *Server) handleF2BInstallStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		recent := s.jobReg().listKind(f2bInstallJobKind, 1)
+		if len(recent) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"job": nil})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"job": recent[0]})
+		return
+	}
+	j, ok := s.jobReg().get(id)
+	if !ok || j.Kind != f2bInstallJobKind {
+		writeErr(w, http.StatusNotFound, "没有这个安装任务: "+id)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": j})
 }

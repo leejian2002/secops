@@ -53,6 +53,13 @@
   .iptable th, .iptable td { border-bottom: 1px solid var(--line); padding: 5px 8px; text-align: left; }
   .iptable th { color: var(--muted); font-weight: 500; }
   .iptable td.mono { font-family: ui-monospace, Consolas, monospace; }
+  /* 宽表格：让容器自己横向滚动，避免操作列被窗口裁掉（grid 子项默认 min-width:auto） */
+  main > section { min-width: 0; }
+  .tablewrap { width: 100%; overflow-x: auto; }
+  .f2btable { min-width: 960px; }
+  .f2btable th, .f2btable td { white-space: nowrap; }
+  .f2btable th.ops, .f2btable td.ops { text-align: right; }
+  .f2btable td.ops button { margin-left: 6px; white-space: nowrap; }
   .rptch { display: flex; gap: 12px; flex-wrap: wrap; }
   .rptch label { margin: 0; color: var(--text); }
   .iplist { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow: auto; font-size: 12.5px; }
@@ -408,6 +415,15 @@
 
   <section class="wide">
     <h2>fail2ban <span id="f2bstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptcard" style="margin-bottom:12px">
+      <h3>组件安装</h3>
+      <div id="f2b-install-info" style="color:var(--muted);font-size:12.5px">检测中…</div>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="f2b-install-btn" disabled>一键安装 fail2ban</button>
+      </div>
+      <div id="f2b-install-msg" class="msg" style="margin-top:8px">尚未安装</div>
+      <pre id="f2b-install-out" style="display:none;margin-top:8px"></pre>
+    </div>
     <div class="rptcard">
       <h3>运行状态</h3>
       <div id="f2bjails" style="color:var(--muted);font-size:12.5px">（未加载）</div>
@@ -417,6 +433,9 @@
     <div id="f2btemplates" style="color:var(--muted)">（未加载）</div>
     <pre id="f2bpreview" style="display:none;margin-top:10px"></pre>
     <p style="color:var(--muted);margin:10px 0 0">
+      安装走系统包管理器（按发行版家族选 apt / dnf / zypper / pacman / apk），装完会复查
+      <code>fail2ban-client --version</code>、服务是否 active、<code>fail2ban-client -t</code> 与自带 filter 是否就位。
+      <b>安装只装包与启动服务，不写任何 jail、不改防火墙规则</b>，审计记录在 <code>f2b.install</code>。
       写入 <code>jail.d/&lt;name&gt;.local</code>（自建 filter 同时写 <code>filter.d</code>）后执行
       <code>fail2ban-client -t</code> 校验，失败会自动恢复原文件；不会覆盖发行版自带 filter。
       预览只渲染不落盘。
@@ -1747,15 +1766,26 @@ $('av-refresh').onclick = () => { loadAV().catch(e => setMsg('av-scan-msg', '加
 $('av-q-refresh').onclick = () => loadQuarantine().catch(e => setMsg('av-q-msg', '加载失败：' + e.message, 'bad'));
 
 // ---------- fail2ban ----------
+// 宽表格统一放进 .tablewrap：窗口窄时横向滚动，操作列不会被裁掉。
+function f2bTableWrap(t) {
+  const wrap = document.createElement('div');
+  wrap.className = 'tablewrap';
+  wrap.appendChild(t);
+  return wrap;
+}
+
 function renderF2BTemplates(v) {
   const box = $('f2btemplates');
   box.innerHTML = '';
   if (!(v.templates || []).length) { box.textContent = '（没有内置模板）'; return; }
   const t = document.createElement('table');
-  t.className = 'iptable';
+  t.className = 'iptable f2btable';
   const head = document.createElement('tr');
   for (const h of ['模板', 'filter', '日志', '阈值（重试/窗口/封禁）', '文件', '状态', '操作']) {
-    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+    const th = document.createElement('th');
+    th.textContent = h;
+    if (h === '操作') th.className = 'ops';
+    head.appendChild(th);
   }
   t.appendChild(head);
   for (const p of v.templates) {
@@ -1773,6 +1803,7 @@ function renderF2BTemplates(v) {
       tr.appendChild(td);
     });
     const ops = document.createElement('td');
+    ops.className = 'ops';
     const pv = document.createElement('button');
     pv.textContent = '预览';
     pv.onclick = async () => {
@@ -1803,26 +1834,148 @@ function renderF2BTemplates(v) {
     tr.appendChild(ops);
     t.appendChild(tr);
   }
-  box.appendChild(t);
+  box.appendChild(f2bTableWrap(t));
 }
+
+// ---------- fail2ban 一键安装 ----------
+function renderF2BInstall(r) {
+  const info = $('f2b-install-info');
+  const btn = $('f2b-install-btn');
+  if (r.install_running) {
+    btn.disabled = true;
+    btn.textContent = '安装中…';
+  } else if (r.available) {
+    btn.disabled = true;
+    btn.textContent = '已安装';
+  } else {
+    btn.disabled = false;
+    btn.textContent = '一键安装 fail2ban';
+  }
+  if (r.available) {
+    info.className = r.service_active ? 'msg' : 'msg warn';
+    info.textContent = '已安装 ' + (r.version || '（版本未知）') + ' · 服务' +
+      (r.service_active ? '运行中' : '未运行');
+  } else {
+    info.className = 'msg warn';
+    info.textContent = '未检测到 fail2ban-client：安装会按发行版调用系统包管理器';
+  }
+}
+
+function renderF2BInstallSteps(res) {
+  const out = $('f2b-install-out');
+  const steps = (res && res.steps) || [];
+  if (!steps.length) { out.style.display = 'none'; return; }
+  const lines = [];
+  steps.forEach(s => {
+    lines.push('[' + s.status + '] ' + s.name);
+    if (s.cmd && s.cmd.length) lines.push('  $ ' + s.cmd.join(' '));
+    if (s.output) lines.push(s.output.split('\n').map(l => '  ' + l).join('\n'));
+    if (s.error) lines.push('  → ' + s.error);
+    lines.push('');
+  });
+  if ((res.notes || []).length) lines.push('提示：' + res.notes.join('\n'));
+  out.textContent = lines.join('\n');
+  out.style.display = 'block';
+}
+
+// f2bInstallDoneMessage 把安装任务结果翻成一句话；成功也要求"服务在跑 + -t 通过"。
+function f2bInstallDoneMessage(j, secs) {
+  const res = (j && j.result) || {};
+  renderF2BInstallSteps(res);
+  if (!j || j.status === 'error') {
+    setMsg('f2b-install-msg', '安装失败（' + secs + ' 秒）：' + (res.error || (j && j.error) || '未知原因'), 'bad');
+    return;
+  }
+  const parts = ['完成（' + secs + ' 秒）'];
+  parts.push('fail2ban ' + (res.version || '版本未知'));
+  parts.push('服务' + (res.service_active ? '运行中' : '未运行'));
+  parts.push('配置自检' + (res.config_tested ? '通过' : '未通过'));
+  if (res.base_filter_present) parts.push('自带 filter 就位');
+  if ((res.missing_filters || []).length) {
+    parts.push('自建 filter 待写入 ' + res.missing_filters.length + ' 个（启用模板时写入）');
+  }
+  const okAll = res.available && res.service_active && res.config_tested;
+  setMsg('f2b-install-msg', parts.join(' · '), okAll ? 'ok' : 'warn');
+}
+
+// 页面刷新时若安装还在跑，继续显示进度（否则只能看到按钮停在「安装中…」）。
+let f2bInstallWatching = '';
+function watchF2BInstall(job) {
+  if (!job || f2bInstallWatching === job.id) return;
+  f2bInstallWatching = job.id;
+  const started = new Date(job.started_at).getTime();
+  pollJob('/api/v1/f2b/install/status', job.id, cur => {
+    if (cur && cur.status === 'running') {
+      setMsg('f2b-install-msg', '安装中…已等待 ' + Math.round((Date.now() - started) / 1000) + ' 秒', '');
+    }
+  }).then(j => {
+    f2bInstallDoneMessage(j, Math.round((Date.now() - started) / 1000));
+  }).catch(e => {
+    setMsg('f2b-install-msg', '安装状态查询失败：' + e.message, 'bad');
+  }).then(() => {
+    f2bInstallWatching = '';
+    loadF2B().catch(() => {});
+  });
+}
+
+$('f2b-install-btn').onclick = async () => {
+  if (!confirm('用系统包管理器安装 fail2ban 并启动服务？\n\n· 会改动系统软件包（apt / dnf / zypper / pacman / apk）\n' +
+    '· 不会修改防火墙规则，也不会自动启用任何 jail\n· 装完仍需在下方模板里逐条「启用」')) return;
+  const btn = $('f2b-install-btn');
+  const started = Date.now();
+  btn.disabled = true;
+  $('f2b-install-out').style.display = 'none';
+  setMsg('f2b-install-msg', '正在安装（下载安装包可能需要几分钟，最长等 10 分钟）…', '');
+  try {
+    const r = await api('/api/v1/f2b/install', { method: 'POST', json: true,
+      body: JSON.stringify({ confirm: true }) });
+    if (r.already) {
+      setMsg('f2b-install-msg', 'fail2ban 已安装' + (r.version ? '（' + r.version + '）' : '') + '，无需重复安装', 'ok');
+      await loadF2B().catch(() => { btn.disabled = false; });
+      return;
+    }
+    const j = await pollJob('/api/v1/f2b/install/status', r.job.id, cur => {
+      if (cur && cur.status === 'running') {
+        setMsg('f2b-install-msg', '安装中…已等待 ' + Math.round((Date.now() - started) / 1000) + ' 秒', '');
+      }
+    });
+    f2bInstallDoneMessage(j, Math.round((Date.now() - started) / 1000));
+  } catch (e) {
+    setMsg('f2b-install-msg', '安装请求失败：' + e.message, 'bad');
+    btn.disabled = false;
+    return;
+  }
+  await loadF2B().catch(() => { btn.disabled = false; });
+};
 
 async function loadF2B() {
   const r = await api('/api/v1/f2b/status');
   const el = $('f2bstate');
-  el.textContent = '　' + (r.available ? (r.running ? '已运行 ' + (r.version || '') : '已安装但未运行') : '未安装')
-    + ' · ' + (r.templates || []).length + ' 个模板'
+  let st = '未安装';
+  if (r.available) {
+    st = r.running ? '已运行 ' + (r.version || '') : '已安装但未运行' + (r.version ? ' ' + r.version : '');
+  }
+  el.textContent = '　' + st + ' · ' + (r.templates || []).length + ' 个模板'
     + (r.error ? ' · ' + r.error : '');
   el.className = (r.available && r.running) ? 'ok' : 'warn';
+  renderF2BInstall(r);
+  if (r.install_running) watchF2BInstall(r.install_running);
+  if (!r.available && !r.install_running && (r.install_recent || []).length) {
+    const last = r.install_recent[0];
+    if (last.status === 'error') {
+      setMsg('f2b-install-msg', '上次安装失败：' + (last.error || '未知原因'), 'bad');
+    }
+  }
   const box = $('f2bjails');
   box.innerHTML = '';
   if (!r.available) {
-    box.textContent = '未找到 fail2ban-client：先安装 fail2ban（CLI 也有 f2b 模板与 dryrun 命令）';
+    box.textContent = '未找到 fail2ban-client：先点上面的「一键安装 fail2ban」（CLI 也有 f2b 模板与 dryrun 命令）';
     renderF2BTemplates(r);
     return;
   }
   if (!(r.jails || []).length) { box.textContent = '没有运行中的 jail'; renderF2BTemplates(r); return; }
   const t = document.createElement('table');
-  t.className = 'iptable';
+  t.className = 'iptable f2btable';
   const head = document.createElement('tr');
   for (const h of ['jail', '失败数', '当前封禁', '封禁 IP']) {
     const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
@@ -1835,7 +1988,7 @@ async function loadF2B() {
     }
     t.appendChild(tr);
   }
-  box.appendChild(t);
+  box.appendChild(f2bTableWrap(t));
   renderF2BTemplates(r);
 }
 
