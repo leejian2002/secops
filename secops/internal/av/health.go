@@ -173,7 +173,11 @@ func tryStartClamd(wait time.Duration) (unit, out string) {
 				break
 			}
 			b, err := exec.Command("systemctl", "start", u).CombinedOutput()
-			out = strings.TrimSpace(string(b))
+			// 只保留第一个有内容的报错：最后一个往往是 "clamd.service not found"，
+			// 会把真正的原因（例如 clamav-daemon 被 mask）盖掉。
+			if out == "" && strings.TrimSpace(string(b)) != "" {
+				out = strings.TrimSpace(string(b))
+			}
 			if err == nil && exec.Command("systemctl", "is-active", "--quiet", u).Run() == nil {
 				unit = u
 				break
@@ -351,7 +355,11 @@ func RepoCandidateVersion(family string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, p.bin, p.args...).Output()
+	cmd := exec.CommandContext(ctx, p.bin, p.args...)
+	// 强制英文输出：apt-cache/dnf 在中文 locale 下会把 "Candidate:" 本地化，
+	// 正则匹配不到就会误判成"探测不到源版本"。
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("%s 查询失败: %v", p.bin, err)
 	}
