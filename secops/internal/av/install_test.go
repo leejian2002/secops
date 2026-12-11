@@ -242,6 +242,16 @@ func TestUninstallSteps(t *testing.T) {
 	}
 }
 
+func TestVersionLine(t *testing.T) {
+	text := "ERROR: Could not connect to clamd on LocalSocket /run/clamav/clamd-src.ctl: No such file or directory\nClamAV 1.4.7/28207/Thu Dec 10 14:26:00 2026"
+	if got := versionLine(text); !strings.HasPrefix(got, "ClamAV 1.4.7/") {
+		t.Fatalf("应从多行输出里挑出带版本号的行，实际 %q", got)
+	}
+	if got := versionLine("ClamAV 1.4.7/28207/Thu Dec 10 14:26:00 2026"); !strings.HasPrefix(got, "ClamAV 1.4.7/") {
+		t.Fatalf("单行输出版本行解析失败: %q", got)
+	}
+}
+
 func TestInstallBlockedWhenRecommendedUnavailable(t *testing.T) {
 	oldVer, oldGLIBC := detectInstalledVersion, detectGLIBCVersion
 	defer func() { detectInstalledVersion, detectGLIBCVersion = oldVer, oldGLIBC }()

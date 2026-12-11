@@ -218,19 +218,41 @@ var (
 )
 
 // DetectInstalledVersion 通过 clamscan/clamdscan/freshclam 探测已安装的 ClamAV 版本。
+//
+// 源码安装的二进制不在默认 PATH 里，先看 /opt/clamav/bin；源码版 clamdscan
+// 在没有 clamd.conf 时 --version 会直接报错，此时会自然回退到同目录的 clamscan。
 func DetectInstalledVersion() (ClamVersion, string, error) {
-	for _, bin := range []string{"clamscan", "clamdscan", "freshclam"} {
-		p, err := exec.LookPath(bin)
-		if err != nil {
+	for _, bin := range []string{"clamdscan", "clamscan", "freshclam"} {
+		var p string
+		if q, ok := sourceBinary(bin); ok {
+			p = q
+		} else if q, err := exec.LookPath(bin); err == nil {
+			p = q
+		} else {
 			continue
 		}
 		out, _ := exec.Command(p, "--version").CombinedOutput()
 		text := strings.TrimSpace(string(out))
 		if v, ok := ParseClamVersion(text); ok {
-			return v, firstLine(text), nil
+			return v, versionLine(text), nil
 		}
 	}
 	return ClamVersion{}, "", fmt.Errorf("未探测到已安装的 ClamAV 版本（找不到可用的 clamscan/clamdscan/freshclam）")
+}
+
+// versionLine 从多行输出里挑出真正带 ClamAV 版本号的那一行。
+// 源码版 clamdscan 在 clamd 未启动时会先打印一行 socket 报错，不能把报错当成版本。
+func versionLine(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, ok := ParseClamVersion(line); ok && strings.Contains(strings.ToLower(line), "clamav") {
+			return line
+		}
+	}
+	return firstLine(text)
 }
 
 func firstLine(s string) string {
@@ -262,12 +284,12 @@ func CheckRecommendedInstallable(glibc ClamVersion) error {
 	if glibc.Compare(requiredGLIBC) >= 0 {
 		return nil
 	}
-	return fmt.Errorf("当前 glibc %s 低于 ClamAV %s 官方二进制包要求的 glibc %s；可执行建议：1) 升级到 glibc ≥ %s 的发行版（如 Ubuntu 22.04+ / Debian 12+）；2) 在隔离环境从 ClamAV 源码构建 1.4.x（另开任务）；3) 暂时保留当前版本，但病毒库更新会持续失败",
+	return fmt.Errorf("当前 glibc %s 低于 ClamAV %s 官方二进制包要求的 glibc %s；可执行建议：1) 升级到 glibc ≥ %s 的发行版（如 Ubuntu 22.04+ / Debian 12+）；2) 用 sudo secops av install --from-source 从源码构建 1.4.x（约 4 分钟编译，需要约 6 GB 磁盘）；3) 暂时保留当前版本，但病毒库更新会持续失败",
 		glibc.String(), RecommendedSeries, requiredGLIBC.String(), requiredGLIBC.String())
 }
 
 // freshclamEOLHint 是识别到 EOL 相关 403/429 后的下一步提示。
-const freshclamEOLHint = "freshclam 收到 403/429：上游通常已停止为该 ClamAV 版本提供病毒库更新（0.103 等旧版本已 EOL）。请升级到 1.4.x：sudo secops av install --upgrade；若系统 glibc < 2.34（如 Ubuntu 20.04），发行版源与官方 1.4.x 二进制包都装不上，需要升级发行版或从源码构建（另开任务）。若只是临时限流（429），可稍后重试或更换镜像。"
+const freshclamEOLHint = "freshclam 收到 403/429：上游通常已停止为该 ClamAV 版本提供病毒库更新（0.103 等旧版本已 EOL）。请升级到 1.4.x：sudo secops av install --upgrade；若系统 glibc < 2.34（如 Ubuntu 20.04），发行版源与官方 1.4.x 二进制包都装不上，改用 sudo secops av install --from-source 从源码构建。若只是临时限流（429），可稍后重试或更换镜像。"
 
 // DiagnoseFreshclamFailure 从 freshclam 输出中识别 EOL 相关的 403/429。
 func DiagnoseFreshclamFailure(output string) (bool, string) {
@@ -321,6 +343,7 @@ type InstallOptions struct {
 	WaitSeconds int
 	NoService   bool
 	Upgrade     bool // 已装版本低于推荐时，先卸载旧版再安装
+	FromSource  bool // 发行版包与官方二进制都不可用时，从源码构建到 /opt/clamav
 }
 
 // StepResult 是单步执行结果。
@@ -347,6 +370,8 @@ type InstallResult struct {
 	PostVersionState string       `json:"post_version_state,omitempty"`
 	Recommended      string       `json:"recommended_version,omitempty"`
 	UpgradeAttempted bool         `json:"upgrade_attempted,omitempty"`
+	FromSource       bool         `json:"from_source,omitempty"`
+	SourceVersion    string       `json:"source_version,omitempty"`
 	Notes            []string     `json:"notes,omitempty"`
 	Error            string       `json:"error,omitempty"`
 }
@@ -362,6 +387,9 @@ func clampOutput(s string) string {
 
 // Install 执行安装计划。
 func Install(plan InstallPlan, opt InstallOptions) InstallResult {
+	if opt.FromSource {
+		return installFromSource(plan, opt)
+	}
 	res := InstallResult{Distro: plan.Distro, Family: plan.Family, DryRun: opt.DryRun,
 		Notes: plan.Notes, Recommended: RecommendedSeries}
 	if opt.WaitSeconds <= 0 {
@@ -506,7 +534,7 @@ func Install(plan InstallPlan, opt InstallOptions) InstallResult {
 		res.PostVersionState = postVer.Judgement()
 		res.Version = postRaw
 		if !postVer.IsRecommended() && res.Error == "" {
-			res.Error = fmt.Sprintf("安装完成，但 ClamAV 版本为 %s（%s），低于上游推荐 %s；当前包管理器没有提供推荐版本，病毒库更新可能持续返回 403/429。请升级到 glibc ≥ %s 的发行版，或从 ClamAV 源码构建 1.4.x（另开任务）。",
+			res.Error = fmt.Sprintf("安装完成，但 ClamAV 版本为 %s（%s），低于上游推荐 %s；当前包管理器没有提供推荐版本，病毒库更新可能持续返回 403/429。可升级到 glibc ≥ %s 的发行版，或用 sudo secops av install --from-source 从源码构建 1.4.x。",
 				postVer.String(), postVer.Judgement(), RecommendedSeries, requiredGLIBC.String())
 		}
 	} else if res.Engine == "" && res.Error == "" {

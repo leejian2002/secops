@@ -24,14 +24,27 @@ type Engine struct {
 	Bin  string
 	Args []string
 	Kind string // clamdscan | clamscan
+	// Conf 是 clamdscan 要用的 clamd.conf。源码安装的 clamdscan 不在默认 PATH 里，
+	// 由 Detect 显式带上配置路径，避免 1.4.x 取不到 LocalSocket（--socket 已取消）。
+	Conf string
 }
 
 func (e Engine) String() string { return e.Kind + "(" + e.Bin + ")" }
 
 // Detect 探测本机扫描引擎：优先 clamdscan（复用常驻 clamd，避免每次加载 1.2 GiB 库）。
+//
+// 源码安装（av install --from-source）装在 /opt/clamav，不在默认 PATH 里；
+// 只要配置已生成，就优先用源码版，保证 secops 后续扫描走的就是刚装的那套。
 func Detect() (Engine, error) {
+	conf := sourceClamdConf()
+	if p, ok := sourceBinary("clamdscan"); ok && conf != "" {
+		return Engine{Bin: p, Kind: "clamdscan", Conf: conf}, nil
+	}
 	if p, err := exec.LookPath("clamdscan"); err == nil {
 		return Engine{Bin: p, Kind: "clamdscan"}, nil
+	}
+	if p, ok := sourceBinary("clamscan"); ok {
+		return Engine{Bin: p, Kind: "clamscan"}, nil
 	}
 	if p, err := exec.LookPath("clamscan"); err == nil {
 		return Engine{Bin: p, Kind: "clamscan"}, nil
@@ -53,6 +66,9 @@ func Scan(e Engine, path string, maxFileSizeMB int) ([]Hit, error) {
 	switch e.Kind {
 	case "clamdscan":
 		// --fdpass 解决 clamd 无权限读用户文件的问题；--multiscan 并行提交
+		if e.Conf != "" {
+			args = append(args, "--config-file="+e.Conf)
+		}
 		args = append(args, "--fdpass", "--multiscan", "--no-summary")
 	case "clamscan":
 		args = append(args, "--recursive", "--no-summary")

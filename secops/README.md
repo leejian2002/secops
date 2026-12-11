@@ -111,7 +111,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
 | 运行期状态持久化：SQLite（WAL + 事务原子替换）、进程锁；旧版 `state.json` 首次读取自动导入并保留 `state.json.migrated` 备份 | `internal/store` `internal/config` | 单测覆盖往返、整体替换、并发读写、旧 JSON 迁移与损坏保护；纯 Go 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 交叉编译通过（见 6.11） |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
-| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断 | `internal/av/install.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错与 EOL 诊断；2026-12-09 在 Ubuntu 24.04 真机实装通过（见 6.9） |
+| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证） | `internal/av/install.go` `internal/av/source.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断与源码安装步骤；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
@@ -203,7 +203,7 @@ secops/
 
 | FR | 需求 | 本骨架状态 |
 |----|------|-----------|
-| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ⚠️ `av install` 已实现（debian/rhel/fedora/suse/arch/alpine）；Ubuntu 24.04 真机实装 1.5.4 通过；其他发行版仅单测。已加版本探测/`--upgrade`/EOL 诊断；Ubuntu 20.04（glibc 2.31）无法安装 1.4.x，会明确报错 |
+| FR-01/02 | 自动装 ClamAV、追 LTS 版本 | ⚠️ `av install` 已实现（debian/rhel/fedora/suse/arch/alpine）；Ubuntu 24.04 真机实装 1.5.4 通过；Ubuntu 20.04（glibc 2.31）用 `--from-source` 源码实装 1.4.7 通过；其他发行版仅单测 |
 | FR-03/04 | 全盘周扫、目录 10 分钟增量扫 | ✅ 定时全盘（默认周日 03:00）+ 增量 mtime 游标（默认 10 分钟），daemon 内调度；单次触发真机验证，长周期未观察（见 6.9） |
 | FR-05/06 | 邮件告警、可配置删除 | ⚠️ 处置已做（含强制降级）；命中即时告警已接 webhook/SMTP；真实 SMTP 成功路径仍未验证 |
 | FR-09/10 | 情报拉取封禁、ipallow | ✅ 情报/白名单已做；端口级作用域已补齐（FR-14，见 6.3） |
@@ -645,6 +645,7 @@ sudo secops av install                   # 装包 + 启用 freshclam/clamd + 等
 sudo secops av install --no-service      # 只装包（容器/无 systemd 环境）
 sudo secops av install --distro ubuntu   # 覆盖发行版（debian|rhel|fedora|suse|arch|alpine）
 sudo secops av install --upgrade         # 已装低版本：先卸载旧版再安装推荐版本
+sudo secops av install --from-source     # 发行版包/官方二进制都不可用：从源码构建 1.4.7
 ```
 
 - 识别 `/etc/os-release` 的 `ID` / `ID_LIKE`，映射到 debian / rhel / fedora / suse / arch / alpine 六类；
@@ -654,14 +655,51 @@ sudo secops av install --upgrade         # 已装低版本：先卸载旧版再�
 - `--upgrade`：检测到已装 0.103 等低版本时，先做 glibc 可行性检查，通过后先卸载旧包再按发行版安装；
   检查失败会**在卸载前**退出，避免留下没有扫描器的系统。
 - **Ubuntu 20.04 限制**：官方 ClamAV 1.4.x 二进制包要求 glibc ≥ 2.34，而 20.04 只有 2.31，且发行版源
-  只有 0.103.x（已 EOL）。因此 `--upgrade` 会如实报错并给出建议：升级到 Ubuntu 22.04+/Debian 12+，
-  或在隔离环境从源码构建 1.4.x（另开任务）。
+  只有 0.103.x（已 EOL）。因此 `--upgrade` 会如实报错并建议改用 `--from-source` 从源码构建。
 - freshclam 返回 403/429 或 "no longer supported" 时，会识别为 EOL 相关失败并转成升级/换镜像提示，
   不再只回显原始日志。
-- 只使用发行版包管理器与官方服务，不改 ClamAV 配置、不写第三方源。
-- 安装后轮询病毒库（默认 180 秒）；库未就绪会**跳过启动 clamd**，避免留下一个每 3 秒重启的失败单元。
-  首次下载数百 MB，网络慢时先让 `clamav-freshclam` 跑完，再 `systemctl restart clamav-daemon`。
+- 只使用发行版包管理器与官方服务，不改 ClamAV 配置、不写第三方源（`--from-source` 例外，见下）。
+- 安装后轮询病毒库（包安装默认 180 秒，源码安装默认 1800 秒）；库未就绪会**跳过启动 clamd**，
+  避免留下一个每 3 秒重启的失败单元。首次下载数百 MB，网络慢时先让 `clamav-freshclam` 跑完，
+  再 `systemctl restart clamav-daemon`（源码版对应 `clamav-src-clamd`）。
 - 必须 root；非 root 运行会明确提示 `sudo secops av install`。
+
+#### 从源码安装（`--from-source`）
+
+适用场景：发行版自带 ClamAV 低于 1.4.x，且官方 1.4.x 二进制包因 glibc 太旧装不上
+（典型：Ubuntu 20.04 / glibc 2.31，官方包要求 2.34）。
+
+```bash
+sudo secops av install --from-source --dry-run   # 只列出磁盘/依赖/下载/编译/配置步骤
+sudo secops av install --from-source             # 实际构建并启用源码版 clamd
+```
+
+关键行为（都是实测过的坑）：
+
+- **路径与版本**：构建 ClamAV 1.4.7 到 `/opt/clamav`（`bin/`、`sbin/`、`etc/`、`lib/`、`share/`）。
+  不卸载发行版 ClamAV；只要 `/opt/clamav/etc/clamd.conf` 存在，`secops` 探测扫描引擎时优先使用
+  `/opt/clamav/bin/clamdscan`，并把该配置显式传给 clamdscan（1.4.7 已取消 `--socket`）。
+- **耗时/资源**：4 核机器编译约 4 分钟；ClamAV 本体安装约 **132 MiB**，另外首次会用 rustup 在
+  `/opt/clamav/{rustup,cargo}` 装 Rust 工具链（约 **620 MiB**，只在首次源码安装时下载）；
+  编译峰值内存约 2 GiB；首次病毒库约 **108 MiB**、约 18 分钟；clamd 加载约 362 万条签名后
+  RSS 约 **985 MiB**。构建前会检查 `/var/tmp` 所在分区至少 **6 GiB** 可用，不足直接报错，不会先装一半。
+- **编译依赖**：自动安装 `cmake/make/g++/pkg-config` 与
+  `zlib1g-dev libbz2-dev libxml2-dev libjson-c-dev libpcre2-dev libmspack-dev libssl-dev
+  libncurses-dev libcurl4-openssl-dev`（其他家族用对应包名）。安装后二次检查，仍缺就报出具体命令。
+- **Rust 坑**：Ubuntu 20.04 apt 的 rustc 1.75 读不了 `Cargo.lock` v4，编译会在 Rust 阶段失败。
+  `--from-source` 会检查 `rustc ≥ 1.80`，不满足时用 **rustup + rsproxy.cn 镜像**装 stable 到
+  `/opt/clamav/{rustup,cargo}`；源码包自带 vendored crates，可离线编译。
+- **下载与校验**：默认按 `ghfast.top` → `gh-proxy.com` → `github.moeyy.xyz` → GitHub 直连的顺序回退；
+  下载后做 **SHA256（1.4.7 固定值）+ `gzip -t`** 双重校验，损坏包会被丢弃并换下一个地址。
+  可用 `SECOPS_CLAMAV_SOURCE_URL`（逗号分隔）、`SECOPS_CLAMAV_SOURCE_SHA256`、
+  `SECOPS_CLAMAV_SOURCE_VERSION`、`SECOPS_CLAMAV_BUILD_DIR` 覆盖。
+- **服务与配置**：生成最小 `clamd.conf` / `freshclam.conf`（socket `/run/clamav/clamd-src.ctl`、
+  日志 `/var/log/clamav/clamd-src.log`、数据库 `/var/lib/clamav`），写入独立单元
+  `clamav-src-clamd.service`；若存在发行版 `clamav-daemon`/`clamav-freshclam` 会先停用，避免抢 socket。
+- **安装后验证**：自动写一个临时 EICAR 文件并调用源码版 `clamdscan` 扫描，必须命中
+  `Eicar-Test-Signature` 才算成功；扫描失败或未命中都会返回非 0，不会报"安装成功"。
+- **卸载**：`sudo systemctl disable --now clamav-src-clamd && sudo rm -rf /opt/clamav
+  /etc/systemd/system/clamav-src-clamd.service`；病毒库在 `/var/lib/clamav`，可保留给发行版 ClamAV。
 
 ### 6.9.2 定时全盘与增量
 
@@ -716,11 +754,44 @@ secops 本体走的仍是真实的 `Internal/av` 扫描、处置、告警代码�
 
 - **官方病毒库完整下载后的全盘扫描耗时与资源占用**：网络太慢，没有等完整库跑整盘；
 - **Ubuntu 20.04（glibc 2.31）安装 ClamAV 1.4.x**：官方二进制包要求 glibc ≥ 2.34，实测装不上；
-  代码会在卸载旧版前明确报错并给出升级/源码构建建议，未在该环境完成 1.4.x 实装；
+  已用 `av install --from-source` 在该环境源码构建 1.4.7 并通过 EICAR 验证（见 6.9.5）；
 - **RHEL/Fedora/SUSE/Arch/Alpine 的实装**：只有安装计划单测，没有对应发行版机器；
+- **源码安装在其他 glibc 2.17+ 发行版上的兼容性**：只在 Ubuntu 20.04 实测；
 - `secopsd` 常驻后的**跨周定时行为**：触发/退避/游标逻辑有单测，`RunDue` 的增量路径已实跑，
   但没有让 daemon 连续运行一周观察；全盘定时同理；
 - 真实 SMTP 告警成功路径（与 6.7.8 同一条未验证项）。
+
+### 6.9.5 源码安装真机验证（Ubuntu 20.04，2026-12-11）
+
+测试机：Ubuntu 20.04.6 LTS / glibc 2.31 / 4 核 / 5.8 GiB 内存；官方 1.4.7 二进制包因 glibc < 2.34 装不上。
+
+```bash
+sudo secops av install --from-source --dry-run
+  → 13 步计划：磁盘 / 依赖 / rustup / 镜像下载 / 解压 / cmake / 编译 / 安装 /
+    配置 / freshclam / 启动 clamd / EICAR / 清理
+sudo secops av install --from-source
+  → 磁盘检查通过（/var/tmp 可用 11 GiB）；编译依赖已齐
+  → rustup 用 rsproxy.cn 装 stable（rustc 1.100.1）到 /opt/clamav/{rustup,cargo}
+  → 源码包 43.9 MiB，SHA256 3f93bf28...c027 + gzip 校验通过
+  → cmake Release 编译约 4 分钟，安装到 /opt/clamav（ClamAV 本体 132 MiB）
+  → freshclam：main.cvd 84.9 MiB + daily.cvd 22.4 MiB
+  → clamav-src-clamd.service active，clamd RSS 986 MB
+  → EICAR 命中 Eicar-Test-Signature
+  → from_source=true、engine=clamdscan(/opt/clamav/bin/clamdscan)、
+    version="ClamAV 1.4.7/28207"、database_ready=true，exit=0
+
+sudo secops av scan --path /tmp/eicardir --action quarantine -config /tmp/secops-config.json
+  → hits=1、quarantined=1、engine=clamdscan；av list 能查到隔离记录
+```
+
+踩坑记录（实现里已处理）：
+
+- rustup 必须带 `RUSTUP_HOME=/opt/clamav/rustup` 才能让 rustc 代理找到默认工具链，
+  否则 `rustc --version` 会报 "could not choose a version of rustc"；
+- freshclam 1.4 配置里必须写 `DatabaseMirror`，否则 exit 9：
+  "No DatabaseMirror or PrivateMirror servers set"；
+- 1.4.7 的 clamdscan 用 `--config-file` 指定含 `LocalSocket` 的配置（`--socket` 已取消）；
+- clamd 常驻后 RSS 约 986 MB，2 GiB 以下内存的小机器做源码安装要谨慎。
 
 ## 6.10 防火墙安装与变更窗口真机验证（dev-122，2026-12-09）
 

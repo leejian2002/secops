@@ -112,6 +112,9 @@ func scanArgs(e Engine, recursive bool, excludes []string, maxMB int) []string {
 }
 
 func runEngine(e Engine, args []string) ([]Hit, error) {
+	if e.Kind == "clamdscan" && e.Conf != "" {
+		args = append([]string{"--config-file=" + e.Conf}, args...)
+	}
 	cmd := exec.Command(e.Bin, args...)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
