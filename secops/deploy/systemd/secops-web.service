@@ -14,10 +14,14 @@ RestartSec=3
 User=secops
 Group=secops
 SupplementaryGroups=secops
-StateDirectory=secops-web
-ReadOnlyPaths=/usr/share/secops/web
 # 账号库（只存密码哈希）放在数据目录的 web/ 子目录，仅该服务账号可写。
-ReadWritePaths=/var/lib/secops/web
+# 用 StateDirectory 让 systemd 负责创建 /var/lib/secops/web（0700，属主 secops），
+# 并在 ProtectSystem=strict 下隐式把它加进可写路径；不要改成 ReadWritePaths——
+# 目录不存在时 unit 会直接起不来（226/NAMESPACE）。
+# 注意：父目录 /var/lib/secops 由 install.sh 建为 root:secops 0750，secops 才能穿进去。
+StateDirectory=secops/web
+StateDirectoryMode=0700
+ReadOnlyPaths=/usr/share/secops/web
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

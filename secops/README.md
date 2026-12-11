@@ -930,10 +930,17 @@ Web 仍只监听 `127.0.0.1`，危险操作仍然走"apply + 60 秒确认 + 超�
 
 ### 6.12.4 首次部署与权限
 
-1. `install.sh` 创建 `<data>/web`（0700，属主 `secops`），并让 `secops` 能穿过数据根目录；
-2. `secops-web.service` 增加 `ReadWritePaths=/var/lib/secops/web`（`ProtectSystem=strict` 下唯一可写目录）；
-3. 浏览器打开 `http://127.0.0.1:8443/setup` 创建第一个账号；之后再访问 `/setup` 会跳回 `/login`；
-4. 账号管理（改密、增删账号、角色）不在本批范围，留到下一批；其中"当前登录账号改密"已在 6.13 补上。
+1. `install.sh` 创建数据根 `<data>`（0750，属主 `root:secops`）与 `<data>/web`（0700，属主 `secops`），
+   并让 `secops` 能穿过数据根目录；
+2. `secops-web.service` 用 `StateDirectory=secops/web` + `StateDirectoryMode=0700`：由 systemd 创建账号目录，
+   并在 `ProtectSystem=strict` 下隐式把它设为可写；不要改用 `ReadWritePaths`——目录缺失时 unit 会以
+   226/NAMESPACE 直接起不来；
+3. `secopsd.service` **不要**声明 `StateDirectory=secops`：systemd 会以 `root:root` 递归 chown 数据根并
+   chmod 0750，覆盖 `install.sh` 设的 `root:secops`，导致 `secops-web` 穿不进数据根、初始化/登录写
+   `users.json` 时报 `read-only file system` 或 `permission denied`；数据根的可写性由
+   `ReadWritePaths=/var/lib/secops` 显式声明；
+4. 浏览器打开 `http://127.0.0.1:8443/setup` 创建第一个账号；之后再访问 `/setup` 会跳回 `/login`；
+5. 账号管理（改密、增删账号、角色）不在本批范围，留到下一批；其中"当前登录账号改密"已在 6.13 补上。
 
 远程机器通过 SSH 隧道访问：`ssh -L 8443:127.0.0.1:8443 <你>@<服务器>`，不要在云安全组里放行 8443。
 
@@ -976,10 +983,17 @@ Bearer 默认关闭                      → 带令牌仍 401
 Bearer 打开后                        → 带令牌通过认证（无守护进程则 502）
 ```
 
+2026-12-11 真机 systemd 复核（dev-122）：
+
+- 旧 unit 缺 `ReadWritePaths`，且 `secopsd` 的 `StateDirectory=secops` 每次启动都把数据根改成
+  `root:root 0750`；`/setup` 写账号报 `open /var/lib/secops/web/.web-users-*.tmp: read-only file system`；
+- 按 6.12.4 修正两个 unit 后：`/setup` 200（`users.json` 落盘 0600 `secops:secops`）、登出/登录 200、
+  `GET /api/v1/ai/settings` 200、带会话 `GET /` 200 且包含「AI 模型接入」区块。
+
 未验证 / 已知限制：
 
-- **systemd 常驻下的权限与 `ReadWritePaths`**：本次用临时 root + 前台进程验证，没有在真实
-  `secops-web.service`（`User=secops`、`ProtectSystem=strict`）下跑一遍；
+- **systemd 常驻下的权限**：本条已于 2026-12-11 在真实 `secops-web.service`
+  （`User=secops`、`ProtectSystem=strict`）下复核，见上；改密路径仍未单独覆盖；
 - **会话/限流不跨重启**：进程重启后所有会话失效、失败计数清零；这是有意的取舍，不是持久化缺陷；
 - **反向代理后的来源 IP**：限流按 `RemoteAddr` 计数，经 nginx 时所有客户端都记为 127.0.0.1；
   用户名维度仍生效，若要按真实客户端 IP 限流需要下一批加可信代理配置；
@@ -1061,8 +1075,9 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 
 - 真实 SMTP 投递与真实 webhook 端点的线上连通（仍沿用 6.7.8 的结论：只验证了"拒绝明文"路径）；
 - 真实 MaxMind 账号整包下载（沙箱无可用凭据，沿用 6.8.7）；
-- `secops-web.service`（`User=secops`、`ProtectSystem=strict`）下改密写 `users.json`
-  与守护进程写 `runtime-settings.json` 的 systemd 权限回归；
+- `secops-web.service` 下的改密写 `users.json`；首次初始化写 `users.json`（0600）与登录已在
+  2026-12-11 dev-122 真实 unit 下验证，见 6.12.6；
+- 守护进程写 `runtime-settings.json` 的 systemd 权限回归（守护进程以 root 运行，未单独复核）；
 - 浏览器点击回归：本批做了内联 JS 语法检查与 curl API 验证，未做真实浏览器自动化点击。
 
 ## 6.14 Web 管理能力补齐：策略编辑 / 黑白名单 / 端口规则 / 审计查询（2026-12-09）

@@ -24,8 +24,10 @@ User=root
 RuntimeDirectory=secops
 # 0755：secops-web 需要"穿得进 /run/secops"才能连 api.sock；socket 本身 0660 仍只给 root+secops 用
 RuntimeDirectoryMode=0755
-StateDirectory=secops
-StateDirectoryMode=0750
+# 不要用 StateDirectory=secops：它以 root:root 递归 chown /var/lib/secops 并 chmod 0750，
+# 会覆盖 install.sh 设的 root:secops，导致 User=secops 的 secops-web 穿不进数据根目录
+# （登录/初始化写 users.json 时报 EROFS/EACCES）。数据目录由 install.sh 建为 root:secops 0750，
+# 可写性在下面 ReadWritePaths 里显式声明。
 
 # --- 硬化（若某条在你的发行版上导致 nft 调用失败，请按注释逐条放开）---
 NoNewPrivileges=false
