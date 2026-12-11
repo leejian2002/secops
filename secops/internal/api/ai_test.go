@@ -125,6 +125,7 @@ func TestAITestConnectionBranches(t *testing.T) {
 		wantOK     bool
 		wantStatus int
 		wantKind   string
+		wantEmpty  bool
 	}{
 		{
 			name: "success",
@@ -171,11 +172,12 @@ func TestAITestConnectionBranches(t *testing.T) {
 			wantStatus: http.StatusTooManyRequests, wantKind: "rate_limit",
 		},
 		{
+			// 推理模型只回 reasoning、正文为空时，连通性成立：ok=true + empty_content。
 			name: "empty-reply",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte(`{"choices":[]}`))
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","reasoning_content":"..."},"finish_reason":"length"}]}`))
 			},
-			wantStatus: 0, wantKind: "response",
+			wantOK: true, wantStatus: 200, wantKind: "", wantEmpty: true,
 		},
 	}
 
@@ -206,6 +208,9 @@ func TestAITestConnectionBranches(t *testing.T) {
 			}
 			if out.ErrorKind != tc.wantKind {
 				t.Fatalf("错误分类期望 %q，实际 %q（%+v）", tc.wantKind, out.ErrorKind, out)
+			}
+			if out.EmptyContent != tc.wantEmpty {
+				t.Fatalf("empty_content 期望 %v，实际 %v（%+v）", tc.wantEmpty, out.EmptyContent, out)
 			}
 			if out.EndpointHost == "" || out.ModelRequested != "m1" {
 				t.Fatalf("结果缺少主机名/模型: %+v", out)
@@ -363,8 +368,8 @@ func TestAITestFourProtocols(t *testing.T) {
 				if _, ok := body["messages"].([]any); !ok {
 					t.Fatalf("Anthropic 应有 messages 数组：%#v", body)
 				}
-				if body["max_tokens"] != float64(16) {
-					t.Fatalf("测试连接应限制输出 16 token，实际 %#v", body["max_tokens"])
+				if body["max_tokens"] != float64(64) {
+					t.Fatalf("测试连接应限制输出 64 token，实际 %#v", body["max_tokens"])
 				}
 			},
 		},

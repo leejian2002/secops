@@ -281,6 +281,8 @@ type aiTestResult struct {
 	EndpointPath   string `json:"endpoint_path,omitempty"`
 	ErrorKind      string `json:"error_kind,omitempty"`
 	Error          string `json:"error,omitempty"`
+	// EmptyContent 表示上游通了但正文为空（推理模型在小输出上限下只回 reasoning）。
+	EmptyContent bool `json:"empty_content,omitempty"`
 }
 
 func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
@@ -349,6 +351,7 @@ func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
 		out.Status = res.StatusCode
 		out.DurationMS = res.Duration.Milliseconds()
 		out.Model = res.Model
+		out.EmptyContent = res.EmptyContent
 	}
 
 	result := "ok"

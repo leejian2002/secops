@@ -1330,7 +1330,8 @@ $('ai-test').onclick = async () => {
     if (r.ok) {
       $('ai-test-result').textContent = '连通 · HTTP ' + r.status + ' · ' + ms
         + ' · ' + (r.endpoint_path || '') + ' · 返回模型 ' + (r.model || '-')
-        + '（请求 ' + (r.model_requested || '-') + '）';
+        + '（请求 ' + (r.model_requested || '-') + '）'
+        + (r.empty_content ? ' · 上游通了但没回正文：推理模型常把输出额度全用在 reasoning 上，不影响规则生成（生成用的是更大的上限）' : '');
       $('ai-test-result').className = 'msg ok';
     } else {
       $('ai-test-result').textContent = '未通过' + (r.status ? ' · HTTP ' + r.status : '') + ' · ' + ms

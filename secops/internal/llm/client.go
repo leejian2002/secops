@@ -91,6 +91,9 @@ type Result struct {
 	StatusCode int
 	// Model 是上游响应里回显的模型名（部分服务不返回，此时回退为请求的模型名）。
 	Model string
+	// EmptyContent 只有 Probe 会置位：上游通了、返回结构合法，但正文为空。
+	// 典型是推理模型（如 spark-x2.6）在很小的 max_tokens 下把额度全用在 reasoning_content 上。
+	EmptyContent bool
 }
 
 // HTTPError 表示上游返回了非 2xx。
@@ -279,16 +282,20 @@ func (c *Client) Model() string { return c.model }
 
 // Complete 发送一次 system+user 对话并返回首条 assistant 内容。
 func (c *Client) Complete(ctx context.Context, system, user string) (Result, error) {
-	return c.do(ctx, system, user, c.maxTokens)
+	return c.do(ctx, system, user, c.maxTokens, false)
 }
 
 // Probe 用一次最小请求验证连通性：单条 user“你好”、非流式、限制输出长度。
 //
 // 单独提供而不是让调用方拼 Complete，是为了保证"测试连接"永远只发一句问候、
 // 不发日志、不落库、不带写操作。
+//
+// 推理模型（如 spark-x2.6）在很小的输出上限下会把额度全部花在 reasoning_content 上、
+// 正文为空。这种"通了但没正文"不应算失败，所以 Probe 允许空正文，用 EmptyContent 标记；
+// 真正的规则生成（Complete）仍要求非空正文。
 func (c *Client) Probe(ctx context.Context) (Result, error) {
-	const probeMaxTokens = 16
-	return c.do(ctx, "", "你好", probeMaxTokens)
+	const probeMaxTokens = 64
+	return c.do(ctx, "", "你好", probeMaxTokens, true)
 }
 
 // requestEnvelope 是构造好的请求。
@@ -299,7 +306,7 @@ type requestEnvelope struct {
 }
 
 // do 是 Complete/Probe 共用的单次请求实现。
-func (c *Client) do(ctx context.Context, system, user string, maxTokens int) (Result, error) {
+func (c *Client) do(ctx context.Context, system, user string, maxTokens int, allowEmpty bool) (Result, error) {
 	start := time.Now()
 	if c == nil {
 		return Result{}, fmt.Errorf("%w: 客户端未初始化", ErrMissingKey)
@@ -353,22 +360,37 @@ func (c *Client) do(ctx context.Context, system, user string, maxTokens int) (Re
 
 	content, usage, model, perr := parseReply(c.protocol, raw)
 	if perr != nil {
+		if allowEmpty && errors.Is(perr, ErrEmptyReply) {
+			// 连通性已确认：上游 2xx、响应结构可解析，只是没有正文（推理模型吃掉了输出额度）。
+			if strings.TrimSpace(model) == "" {
+				model = c.model
+			}
+			return Result{
+				Usage: usage, Duration: time.Since(start), StatusCode: resp.StatusCode,
+				Model: strings.TrimSpace(model), EmptyContent: true,
+			}, nil
+		}
 		return Result{}, perr
 	}
 	content = strings.TrimSpace(content)
-	if content == "" {
-		return Result{}, ErrEmptyReply
-	}
 	if strings.TrimSpace(model) == "" {
 		model = c.model
 	}
-	return Result{
+	res := Result{
 		Content:    content,
 		Usage:      usage,
 		Duration:   time.Since(start),
 		StatusCode: resp.StatusCode,
 		Model:      strings.TrimSpace(model),
-	}, nil
+	}
+	if content == "" {
+		if allowEmpty {
+			res.EmptyContent = true
+			return res, nil
+		}
+		return Result{}, ErrEmptyReply
+	}
+	return res, nil
 }
 
 // ---------- 请求构造 ----------

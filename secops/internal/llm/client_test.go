@@ -166,8 +166,8 @@ func TestProbeSendsMinimalRequest(t *testing.T) {
 	if gotBody["stream"] != false {
 		t.Fatalf("测试连接必须非流式: %#v", gotBody["stream"])
 	}
-	if gotBody["max_tokens"] != float64(16) {
-		t.Fatalf("测试连接应限制输出为 16 token，实际 %#v", gotBody["max_tokens"])
+	if gotBody["max_tokens"] != float64(64) {
+		t.Fatalf("测试连接应限制输出为 64 token，实际 %#v", gotBody["max_tokens"])
 	}
 	msgs, _ := gotBody["messages"].([]any)
 	if len(msgs) != 1 {
@@ -393,6 +393,30 @@ func TestProtocolErrorBranches(t *testing.T) {
 				t.Fatalf("%s 空响应应为 ErrEmptyReply，实际 %v", proto, err)
 			}
 		})
+	}
+}
+
+// TestProbeAllowsEmptyContent 复现真机现象：推理模型（spark-x2.6）在小输出上限下
+// 把额度全花在 reasoning_content 上，正文为空。Probe 应判定"连通"，Complete 仍必须报空。
+func TestProbeAllowsEmptyContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"model":"spark-x2.6","choices":[{"message":{"role":"assistant","content":"","reasoning_content":"思考中"},"finish_reason":"length"}],"usage":{"completion_tokens":64,"prompt_tokens":21,"total_tokens":85}}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Options{Protocol: "spark", BaseURL: srv.URL + "/v2", Model: "spark-x2.6", Key: "k", Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("空正文不应让测试连接失败: %v", err)
+	}
+	if !res.EmptyContent || res.StatusCode != 200 || res.Model != "spark-x2.6" {
+		t.Fatalf("应标记空正文并回显模型：%+v", res)
+	}
+	if _, err := c.Complete(context.Background(), "s", "u"); !errors.Is(err, ErrEmptyReply) {
+		t.Fatalf("规则生成仍必须拒绝空正文，实际 %v", err)
 	}
 }
 
