@@ -54,9 +54,13 @@ func PlanInstall(d distro.Info) (InstallPlan, error) {
 	}
 	switch p.Family {
 	case "debian":
+		// -o APT::Sandbox::User=root：secopsd 的 CapabilityBoundingSet 刻意不含
+		// SETUID/SETGID，apt 默认把 https 方法降权到 _apt 时会 setgroups 失败
+		// （"Method gave invalid 400 URI Failure message: Failed to setgroups"）。
+		// 命令本身已是 root，关掉这层沙箱即可，不必为此给守护进程扩权。
 		p.Steps = []InstallStep{
-			{Name: "apt-get update", Cmd: []string{"apt-get", "update"}},
-			{Name: "安装 fail2ban", Cmd: []string{"apt-get", "install", "-y", "fail2ban"},
+			{Name: "apt-get update", Cmd: []string{"apt-get", "update", "-o", "APT::Sandbox::User=root"}},
+			{Name: "安装 fail2ban", Cmd: []string{"apt-get", "install", "-y", "-o", "APT::Sandbox::User=root", "fail2ban"},
 				Env: []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"}},
 			sys("fail2ban"),
 		}
@@ -306,6 +310,8 @@ func DiagnoseInstallFailure(step, output string, err error) string {
 	switch {
 	case errors.Is(err, exec.ErrNotFound) || has("executable file not found", "command not found"):
 		return step + " 失败：找不到包管理器命令，请确认系统 PATH 或手工安装 fail2ban"
+	case has("failed to setgroups", "failed to setegid", "failed to seteuid"):
+		return step + " 失败：包管理器在沙箱内降权失败（运行它的进程能力集不含 SETUID/SETGID），请改用 sudo 手工执行这一步"
 	case has("permission denied", "are you root", "you must be root", "operation not permitted"):
 		return step + " 失败：权限不足（安装需要 root；管理台由 secopsd 代为执行，手工请加 sudo）"
 	case has("could not get lock", "frontend lock", "unable to acquire", "database is locked", "another process") &&

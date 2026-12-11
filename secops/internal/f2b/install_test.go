@@ -87,6 +87,8 @@ func TestDiagnoseInstallFailure(t *testing.T) {
 		{"missing", "E: Unable to locate package fail2ban", &exec.ExitError{}, "软件源里没有"},
 		{"conflict", "dpkg: error processing archive; unmet dependencies", &exec.ExitError{}, "包冲突"},
 		{"permission", "Permission denied (you must be root)", &exec.ExitError{}, "权限不足"},
+		{"apt-sandbox", "E: Failed to setgroups - setgroups (1: Operation not permitted)",
+			&exec.ExitError{}, "沙箱内降权失败"},
 		{"unknown", "some unexpected failure", &exec.ExitError{}, "some unexpected failure"},
 	}
 	for _, c := range cases {
