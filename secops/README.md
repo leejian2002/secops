@@ -115,7 +115,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
-| fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex） |
+| fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17） |
 | AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实模型调用未验证**（见 6.16） |
 | 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
 | 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
@@ -1261,9 +1261,10 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 
 - 单测用 `httptest` 覆盖成功、格式错误、超时、429 限流、危险规则拒绝、干跑命中 0 条；
   仓库内没有、也不允许放真实 key，**没有对讯飞星火或其他真实模型做过一次端到端调用**。
-- dev-122 **未安装 fail2ban**（`fail2ban-client`/`fail2ban-regex` 不存在），因此
-  `approve`/`promote` 的真实写盘与 `fail2ban-client -t/reload` 未在真机执行；
-  `internal/f2b` 的自定义 filter 落盘用 shell 桩 `fail2ban-client` 做了单测。
+- dev-122 在本轮之前**未安装 fail2ban**（`fail2ban-client`/`fail2ban-regex` 不存在）；
+  2026-12-11 已通过管理台一键安装 Fail2Ban 1.0.2 并完成真实 `jail.d`/`filter.d` 写入、
+  `fail2ban-client -t` 与 `reload`（见 6.17.4），但 AI 草案的 `approve`/`promote` 仍未在真机跑过
+  （没有真实模型 key，草案生成不出来）。
 - 未做"日志聚类"的自动模板抽取（当前由人指定日志文件）；浏览器点击回归仍未做，
   Web 侧只做了内联 JS 语法检查 + API 级测试。
 
@@ -1369,6 +1370,64 @@ secops ai promote <id> --yes
 
 ---
 
+## 6.17 fail2ban 一键安装与模板表格布局（2026-12-11）
+
+### 6.17.1 为什么需要安装入口
+
+面板此前只在标题旁给一句「未安装 · 未找到 fail2ban-client」，用户没有任何可点的动作；
+11 个模板全部是「不可用」状态，且失败原因只有一句提示。本轮补上安装入口，并把「装完能不能用」
+拆成可复查的四个条件，而不是"命令返回 0 就算装好"。
+
+### 6.17.2 安装入口（`POST /api/v1/f2b/install`）
+
+- **异步任务**：包管理器可能跑几分钟，HTTP 只负责启动并返回 `job.id`；前端轮询
+  `GET /api/v1/f2b/install/status?id=…`，页面刷新后仍会接着显示进度（任务在内存表里，重启丢失）。
+- **确认字段**：非演练必须带 `confirm=true`；`dry_run=true` 只返回按发行版生成的命令计划，不执行。
+- **幂等短路**：`fail2ban-client` 已存在时直接返回 `already=true`（含版本/服务状态），
+  不重复跑包管理器，避免与 `unattended-upgrades` 抢锁。
+- **按家族装包**：debian → `apt-get update` + `apt-get install -y fail2ban`；
+  rhel → 先 `dnf install -y epel-release`（忽略失败）再装；fedora/suse/arch → `dnf/zypper/pacman`；
+  alpine → `apk add` + OpenRC `rc-update`/`rc-service`。装完统一 `systemctl enable --now fail2ban`。
+- **装后自检四项**：`fail2ban-client` 是否可用、`fail2ban-client --version`、服务是否真正 active、
+  `fail2ban-client -t` 配置自检；再检查发行版自带 `filter.d/sshd.conf` 是否就位，
+  并列出 3 个自建 filter 的待写入项（按设计只在启用对应模板时写入）。
+  任一项不满足都不报"完成"：提示会标黄并说明模板仍不可用。
+- **失败分类**（不再是一行原始报错）：源不可达/网络不通、权限不足、包管理器被占用、
+  软件源里没有该包（RHEL 系未启用 EPEL）、包冲突/依赖不满足、命令不存在、
+  以及「包管理器沙箱降权失败」。
+- **安全边界**：只装包 + 启动发行版服务，**不写任何 jail、不自动启用模板、不改防火墙规则**；
+  审计写 `f2b.install`（家族、发行版、版本、服务/自检结果、错误），**不记录任何 IP**。
+- **为什么不直接给 secopsd 扩权**：`secopsd.service` 的 `CapabilityBoundingSet` 刻意不含
+  `CAP_SETUID/CAP_SETGID`。apt 默认把 https 方法降权到 `_apt`，在该能力集下会
+  `setgroups 65534 failed` → `Method gave invalid 400 URI Failure message` → 安装必失败
+  （dev-122 首次点击即复现）。安装命令本身已是 root，因此 debian 家族统一加
+  `-o APT::Sandbox::User=root`；已用与 unit 相同能力集的 transient unit 验证：
+  默认沙箱 `rc=100`，加该选项后 `rc=0`。
+
+### 6.17.3 模板表格被裁切
+
+- 宽表统一放进 `.tablewrap`（`overflow-x: auto`），窗口窄时横向滚动而不是被裁掉；
+  `main > section { min-width: 0 }` 修正 grid 子项默认 `min-width: auto` 导致的整块溢出。
+- 模板表与 jail 表加 `.f2btable`：`min-width: 960px`、单元格 `white-space: nowrap`，
+  「操作」列右对齐、按钮不换行、不压缩。
+- dev-122 实测：960px 视口下「预览/启用」完整可见；容器 `scrollWidth 960 > clientWidth 837`，
+  出现底部横向滚动条。
+
+### 6.17.4 dev-122 真机验证（2026-12-11）
+
+- 17:33 从管理台点「一键安装」：29 秒完成，`Fail2Ban v1.0.2`，服务 active，
+  `fail2ban-client -t` 通过，自带 `sshd.conf` 就位，自建 filter 待写入 3 个；
+  审计 `f2b.install result:ok`（family=debian / service_active=true / config_tested=true）。
+- 模板从「待用」变为可用：点「启用」后 `nginx-secops-scan` / `nginx-limit-req` /
+  `nginx-secops-badbot` 均写入 `jail.d`+`filter.d`、`-t` 通过、`reload` 成功（审计 `f2b.jail.update`）。
+- 回滚路径也验证到：`sshd-ddos` 因 Ubuntu 1.0.2 未自带该 filter，`-t` 报
+  `Found no accessible config files for 'filter.d/sshd-ddos'`，文件被自动恢复，审计记 error。
+- 验证后已把三个测试 jail 停用（`enabled=false` 留在 jail.d），只保留包自带的 `sshd`。
+- 未验证：rhel/fedora/suse/arch/alpine 的装包只有单测计划覆盖，没有对应发行版实机；
+  900px 以下的真实窗口截图未逐档抓取（靠 `overflow-x` 行为 + 960px 实测）。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -1379,6 +1438,7 @@ go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 
 go test ./internal/distro ./internal/fw -v   # 发行版家族映射、nftables 安装计划、快照表名
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
 go test ./internal/av -v                     # 隔离-还原往返、系统路径保护、安装计划、增量游标、告警通道
+go test ./internal/f2b -v                    # 11 个 jail 模板、自建 filter、一键安装计划（六家族）、失败诊断
 go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
 go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/Next
 go test ./internal/audit -v                  # 哈希链篡改检测
