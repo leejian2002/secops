@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -901,34 +901,44 @@ func avEngines(args []string) int {
 }
 
 // readRealtimeFromDaemon 通过 unix socket 读 /api/v1/av/status 里的 realtime 段。
+//
+// 刻意手写最小 HTTP/1.1 请求，而不是用 http.Client + unix Transport：
+// 后者在这个 socket 上会等到超时（收不到响应头），而同样请求用 curl 正常。
 func readRealtimeFromDaemon(sock string) (av.RealtimeStatus, error) {
 	if sock == "" {
 		return av.RealtimeStatus{}, fmt.Errorf("未配置 api_socket")
 	}
-	if _, err := os.Stat(sock); err != nil {
-		return av.RealtimeStatus{}, fmt.Errorf("daemon socket 不存在: %v", err)
-	}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		},
-	}
-	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
-	// Host 用 localhost（与 curl --unix-socket 一致）；写死 "unix" 时某些
-	// 中间层会等不到响应头。
-	resp, err := client.Get("http://localhost/api/v1/av/status")
+	conn, err := net.DialTimeout("unix", sock, 3*time.Second)
 	if err != nil {
-		return av.RealtimeStatus{}, fmt.Errorf("连接 daemon 失败: %v", err)
+		return av.RealtimeStatus{}, fmt.Errorf("连接 daemon socket 失败: %v", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return av.RealtimeStatus{}, fmt.Errorf("daemon 返回 HTTP %d", resp.StatusCode)
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	req := "GET /api/v1/av/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		return av.RealtimeStatus{}, fmt.Errorf("发送请求失败: %v", err)
+	}
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		return av.RealtimeStatus{}, fmt.Errorf("读取响应失败: %v", err)
+	}
+	text := string(raw)
+	i := strings.Index(text, "\r\n\r\n")
+	if i < 0 {
+		return av.RealtimeStatus{}, fmt.Errorf("响应格式异常（无空行分隔）")
+	}
+	head, body := text[:i], text[i+4:]
+	if !strings.Contains(head, " 200 ") {
+		status := head
+		if i := strings.Index(head, "\r\n"); i > 0 {
+			status = head[:i]
+		}
+		return av.RealtimeStatus{}, fmt.Errorf("daemon 返回 %s", status)
 	}
 	var payload struct {
 		Realtime av.RealtimeStatus `json:"realtime"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
 		return av.RealtimeStatus{}, fmt.Errorf("解析 daemon 响应失败: %v", err)
 	}
 	return payload.Realtime, nil
