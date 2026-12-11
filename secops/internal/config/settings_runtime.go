@@ -40,10 +40,17 @@ type AlertSettings struct {
 	Webhook      *string   `json:"webhook,omitempty"`
 }
 
-// GeoSettings 是 GeoIP 的总开关与数据源覆盖项。
+// GeoSettings 是 GeoIP 的总开关、数据源与"按国家生成集合"的覆盖项。
+//
+// Mode/Granularity/Countries 是管理台 Geo 卡片里可编辑的那几项：
+// 它们只决定"按哪个口径从库生成 state.geo 集合"，不直接改防火墙规则。
 type GeoSettings struct {
-	Enabled *bool   `json:"enabled,omitempty"`
-	Source  *string `json:"source,omitempty"`
+	Enabled     *bool     `json:"enabled,omitempty"`
+	Source      *string   `json:"source,omitempty"`
+	Mode        *string   `json:"mode,omitempty"`
+	Granularity *string   `json:"granularity,omitempty"`
+	Countries   *[]string `json:"countries,omitempty"`
+	Provinces   *[]string `json:"provinces,omitempty"`
 }
 
 // AISettings 是 AI 模型接入的覆盖项（协议 / Base URL / key / 模型列表）。
@@ -197,6 +204,18 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if r.Geo.Source != nil {
 		c.Geo.Source = *r.Geo.Source
+	}
+	if r.Geo.Mode != nil {
+		c.Geo.Mode = *r.Geo.Mode
+	}
+	if r.Geo.Granularity != nil {
+		c.Geo.Granularity = *r.Geo.Granularity
+	}
+	if r.Geo.Countries != nil {
+		c.Geo.Countries = append([]string(nil), (*r.Geo.Countries)...)
+	}
+	if r.Geo.Provinces != nil {
+		c.Geo.Provinces = append([]string(nil), (*r.Geo.Provinces)...)
 	}
 
 	// AI：先覆盖协议/Base URL，再覆盖模型列表，最后覆盖默认模型。

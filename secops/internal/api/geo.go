@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -45,9 +46,19 @@ type geoStatus struct {
 	SizeBytes      int64    `json:"size_bytes"`
 	ModifiedAt     string   `json:"modified_at"`
 	Countries      []string `json:"countries"`
+	Provinces      []string `json:"provinces"`
 	Granularity    string   `json:"granularity"`
 	Mode           string   `json:"mode"`
 	BuiltKeys      []string `json:"built_keys"`
+	// Built 是已生成集合的明细（前缀条数/生成时间/来源），界面据此显示"生成了多少条"。
+	Built []geoBuiltKey `json:"built"`
+}
+
+type geoBuiltKey struct {
+	Key     string `json:"key"`
+	Entries int    `json:"entries"`
+	Source  string `json:"source"`
+	BuiltAt string `json:"built_at"`
 }
 
 func (s *Server) geoStatusView() geoStatus {
@@ -65,6 +76,7 @@ func (s *Server) geoStatusView() geoStatus {
 		ManagedFile:     managed,
 		LocalFile:       s.Cfg.Geo.DataFile,
 		Countries:       s.Cfg.Geo.Countries,
+		Provinces:       s.Cfg.Geo.Provinces,
 		Granularity:     s.Cfg.Geo.Granularity,
 		Mode:            s.Cfg.Geo.Mode,
 	}
@@ -90,6 +102,20 @@ func (s *Server) geoStatusView() geoStatus {
 		for k := range st.Geo {
 			v.BuiltKeys = append(v.BuiltKeys, k)
 		}
+		sort.Strings(v.BuiltKeys)
+		for _, k := range v.BuiltKeys {
+			g := st.Geo[k]
+			v.Built = append(v.Built, geoBuiltKey{
+				Key: k, Entries: len(g.Entries), Source: g.Source,
+				BuiltAt: g.BuiltAt.UTC().Format(time.RFC3339),
+			})
+		}
+	}
+	if v.Countries == nil {
+		v.Countries = []string{}
+	}
+	if v.Provinces == nil {
+		v.Provinces = []string{}
 	}
 	return v
 }
@@ -275,7 +301,7 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		resp.Warnings = append(resp.Warnings,
-			"策略里还没勾选国家：库已装好，在 config.json 的 geo.countries 里写上国家代码，再点一次下载即生成集合")
+			"还没选国家：库已装好，在 GeoLite2 卡片的『国家』里勾选后点『保存并生成集合』（或写 config.json 的 geo.countries 再点一次下载）")
 	}
 	resp.BuiltCount = len(resp.Built)
 	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.download", Target: "maxmind", Result: "ok",

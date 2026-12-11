@@ -16,6 +16,7 @@ import (
 
 	"secops/internal/audit"
 	"secops/internal/geo"
+	"secops/internal/policy"
 	"secops/internal/store"
 )
 
@@ -43,6 +44,11 @@ type geoBuildResult struct {
 	Countries []geoBuildCountry `json:"countries"`
 	Warnings  []string          `json:"warnings,omitempty"`
 	Note      string            `json:"note,omitempty"`
+	// PolicyRefs 是"每个集合里有多少条前缀被当前策略的 geo 列表引用"，
+	// PolicyTotal 是策略 geo 列表本身有多少条；界面据此告诉用户"生成完了但策略没引用"。
+	PolicyRefs  map[string]int `json:"policy_refs,omitempty"`
+	PolicyTotal int            `json:"policy_total"`
+	PolicyNote  string         `json:"policy_note,omitempty"`
 }
 
 func (s *Server) handleGeoBuild(w http.ResponseWriter, r *http.Request) {
@@ -97,13 +103,33 @@ func (s *Server) handleGeoBuild(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "已有 GeoIP 构建在进行（"+j.ID+"），等它结束再来")
 		return
 	}
-	job := reg.create(geoBuildJobKind)
 
 	actor := remoteActor(r)
 	province := strings.TrimSpace(req.Province)
 	skipHeader := req.SkipHeader
 	mode := s.Cfg.Geo.Mode
 
+	job, jerr := s.launchGeoBuild(actor, csvPath, countries, key, province, skipHeader, mode)
+	if jerr != nil {
+		writeErr(w, http.StatusConflict, jerr.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok": true, "job": job,
+		"hint": "构建在后台执行；轮询 /api/v1/geo/build/status?id=" + job.ID,
+	})
+}
+
+// launchGeoBuild 建任务并在后台跑一次生成；同一时刻只允许一个构建任务。
+// 管理台"保存并生成集合"与本地 CSV 构建面板共用这一条路径，避免两套并发控制。
+func (s *Server) launchGeoBuild(actor, csvPath string, countries []string, key, province string,
+	skipHeader bool, mode string) (jobState, error) {
+	reg := s.jobReg()
+	if j, ok := reg.running(geoBuildJobKind); ok {
+		return jobState{}, fmt.Errorf("已有 GeoIP 构建在进行（%s），等它结束再来", j.ID)
+	}
+	job := reg.create(geoBuildJobKind)
 	go func() {
 		s.intelMu.Lock()
 		defer s.intelMu.Unlock()
@@ -118,11 +144,7 @@ func (s *Server) handleGeoBuild(w http.ResponseWriter, r *http.Request) {
 			Detail: map[string]any{"countries": countries, "built": res.Built}})
 		reg.finish(job.ID, res, nil)
 	}()
-
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"ok": true, "job": job,
-		"hint": "构建在后台执行；轮询 /api/v1/geo/build/status?id=" + job.ID,
-	})
+	return *job, nil
 }
 
 func (s *Server) handleGeoBuildStatus(w http.ResponseWriter, r *http.Request) {
@@ -175,8 +197,14 @@ func (s *Server) runGeoBuild(csvPath string, countries []string, key, province s
 		for _, p := range pref {
 			entries = append(entries, p.String())
 		}
+		// 来源标签要跟实际库一致：在线下载的库也叫 geolite2-country.csv，
+		// 写成"本地 CSV"会让人以为用的是自己准备的库。
+		source := "本地 CSV (" + filepath.Base(csvPath) + ")"
+		if strings.Contains(strings.ToLower(filepath.Base(csvPath)), "geolite2") {
+			source = "MaxMind GeoLite2 Country（本机 CSV）"
+		}
 		st.Geo[k] = store.GeoState{
-			Key: k, Mode: mode, Source: "本地 CSV (" + filepath.Base(csvPath) + ")",
+			Key: k, Mode: mode, Source: source,
 			BuiltAt: time.Now().UTC(), Entries: entries,
 		}
 		res.Built = append(res.Built, k)
@@ -191,7 +219,54 @@ func (s *Server) runGeoBuild(csvPath string, countries []string, key, province s
 		return res, fmt.Errorf("保存地理集合失败: %w", err)
 	}
 	res.Note = "集合已写入 state，防火墙规则要重新应用一次才真正生效"
+
+	// 回显"被策略引用了几条"：集合生成成功但策略里一条没引用时，界面要明说下一步。
+	geoList, perr := s.policyGeoList()
+	if perr != nil {
+		res.Warnings = append(res.Warnings, "读取策略里的 geo 引用失败："+perr.Error())
+		return res, nil
+	}
+	res.PolicyTotal = len(geoList)
+	refs := make(map[string]bool, len(geoList))
+	for _, e := range geoList {
+		refs[strings.TrimSpace(e)] = true
+	}
+	res.PolicyRefs = map[string]int{}
+	totalRefs := 0
+	for _, k := range res.Built {
+		n := 0
+		for _, e := range st.Geo[k].Entries {
+			if refs[e] {
+				n++
+			}
+		}
+		res.PolicyRefs[k] = n
+		totalRefs += n
+	}
+	if totalRefs == 0 {
+		res.PolicyNote = fmt.Sprintf("本次生成的集合还没被策略引用（策略 geo 共 %d 条）：在下方『geo 集合』里加入这些网段，或写进 fw.json 的 geo，再应用一次才会生效", res.PolicyTotal)
+	}
 	return res, nil
+}
+
+// policyGeoList 返回当前生效策略（base + overlay）里的 geo 前缀，用于回显"被策略引用几条"。
+func (s *Server) policyGeoList() ([]string, error) {
+	raw, err := os.ReadFile(policy.BasePolicyPath(s.Paths.PolicyDir))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var spec policy.Spec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return nil, err
+	}
+	ov, err := policy.LoadOverlay(s.overlayPath())
+	if err != nil {
+		return nil, err
+	}
+	return policy.ApplyOverlay(spec, ov).Geo, nil
 }
 
 // geoCountries 合并请求与配置里的国家代码，做 ISO-3166 alpha-2 级校验。

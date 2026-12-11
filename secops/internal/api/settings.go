@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -543,8 +544,12 @@ func cleanWebhook(raw string) (string, error) {
 // ---------- GeoIP 开关与数据源 ----------
 
 type geoSettingsReq struct {
-	Enabled *bool   `json:"enabled"`
-	Source  *string `json:"source"`
+	Enabled     *bool     `json:"enabled"`
+	Source      *string   `json:"source"`
+	Mode        *string   `json:"mode"`
+	Granularity *string   `json:"granularity"`
+	Countries   *[]string `json:"countries"`
+	Provinces   *[]string `json:"provinces"`
 }
 
 func (s *Server) handleGeoSettings(w http.ResponseWriter, r *http.Request) {
@@ -574,6 +579,54 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// mode=off 是界面上的"关闭"：只关开关，不写进 config 的 mode（config 只认两种模式）。
+	mode := ""
+	if req.Mode != nil {
+		mode = strings.ToLower(strings.TrimSpace(*req.Mode))
+		switch mode {
+		case "deny-only", "allow-only", "off":
+		default:
+			writeErr(w, http.StatusBadRequest, "geo.mode 只支持 deny-only|allow-only|off："+mode)
+			return
+		}
+	}
+	// 粒度只放后端真能生成的：GeoLite2-Country CSV 没有 ASN 列，所以不提供 asn。
+	gran := ""
+	if req.Granularity != nil {
+		gran = strings.ToLower(strings.TrimSpace(*req.Granularity))
+		switch gran {
+		case "country", "province":
+		default:
+			writeErr(w, http.StatusBadRequest,
+				"geo.granularity 只支持 country|province（ASN 粒度不可用：当前库是 GeoLite2-Country CSV，没有 ASN 列）")
+			return
+		}
+	}
+	var countries, provinces []string
+	if req.Countries != nil {
+		v, err := cleanGeoCountries(*req.Countries)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		countries = v
+	}
+	if req.Provinces != nil {
+		for _, p := range *req.Provinces {
+			v, err := cleanHeaderValue(p, 64, "省/州名", false)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if v != "" {
+				provinces = append(provinces, v)
+			}
+		}
+		if len(provinces) > 20 {
+			writeErr(w, http.StatusBadRequest, "省/州名最多 20 个")
+			return
+		}
+	}
 
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
@@ -582,10 +635,45 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "读取运行期设置失败: "+err.Error())
 		return
 	}
+	enabled := s.Cfg.GeoEnabled()
 	if req.Enabled != nil {
-		v := *req.Enabled
-		s.Cfg.Geo.Enabled = &v
-		rt.Geo.Enabled = &v
+		enabled = *req.Enabled
+	}
+	if mode != "" {
+		enabled = mode != "off"
+	}
+	// 省份粒度必须有具体州名，否则生成出来的集合筛选不到任何行。
+	effGran := s.Cfg.Geo.Granularity
+	if gran != "" {
+		effGran = gran
+	}
+	effProvinces := s.Cfg.Geo.Provinces
+	if req.Provinces != nil {
+		effProvinces = provinces
+	}
+	if effGran == "province" && len(effProvinces) == 0 {
+		writeErr(w, http.StatusBadRequest,
+			"粒度选了『省份』但没填省/州名：填一个州名（如 Guangdong，按库里的写法精确匹配），或把粒度改回『国家』")
+		return
+	}
+
+	s.Cfg.Geo.Enabled = &enabled
+	rt.Geo.Enabled = &enabled
+	if mode != "" && mode != "off" {
+		s.Cfg.Geo.Mode = mode
+		rt.Geo.Mode = &mode
+	}
+	if gran != "" {
+		s.Cfg.Geo.Granularity = gran
+		rt.Geo.Granularity = &gran
+	}
+	if req.Countries != nil {
+		s.Cfg.Geo.Countries = countries
+		rt.Geo.Countries = &countries
+	}
+	if req.Provinces != nil {
+		s.Cfg.Geo.Provinces = provinces
+		rt.Geo.Provinces = &provinces
 	}
 	if req.Source != nil {
 		s.Cfg.Geo.Source = source
@@ -597,7 +685,67 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Log.Append(audit.Entry{
 		Actor: remoteActor(r), Action: "geo.settings.update", Target: "geo", Result: "ok",
-		Detail: map[string]any{"enabled": s.Cfg.GeoEnabled(), "source": s.Cfg.Geo.Source},
+		Detail: map[string]any{
+			"enabled": s.Cfg.GeoEnabled(), "source": s.Cfg.Geo.Source, "mode": s.Cfg.Geo.Mode,
+			"granularity": s.Cfg.Geo.Granularity, "countries": s.Cfg.Geo.Countries,
+			"provinces": len(s.Cfg.Geo.Provinces),
+		},
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.geoStatusView()})
+
+	resp := map[string]any{"ok": true, "status": s.geoStatusView()}
+	var warnings []string
+	// 保存后立刻按当前库生成集合：不装库/没勾国家/已关闭时都要说清下一步，不能静默。
+	switch {
+	case !s.Cfg.GeoEnabled():
+		warnings = append(warnings, "GeoIP 已关闭：设置已保存，但不会生成集合")
+	case len(s.Cfg.Geo.Countries) == 0:
+		warnings = append(warnings, "还没选国家：勾选常用国家或手填两位国家码，再保存一次就会按当前库生成集合")
+	default:
+		dataFile := s.geoFile()
+		fi, statErr := os.Stat(dataFile)
+		if statErr != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			warnings = append(warnings, "未装库：先在上面完成『③ 保存并下载』（或配置本地 CSV），再回来保存生成；当前找不到 "+dataFile)
+			break
+		}
+		province := ""
+		if s.Cfg.Geo.Granularity == "province" && len(s.Cfg.Geo.Provinces) > 0 {
+			province = s.Cfg.Geo.Provinces[0]
+		}
+		// 表头行会因为 IP 解析失败被自然跳过，所以固定 skip_header=false，
+		// 免得不带表头的本地 CSV 被吃掉第一行真实数据。
+		job, jerr := s.launchGeoBuild(remoteActor(r), dataFile, s.Cfg.Geo.Countries, "", province, false, s.Cfg.Geo.Mode)
+		if jerr != nil {
+			warnings = append(warnings, "设置已保存，但没能启动生成："+jerr.Error())
+			break
+		}
+		resp["job"] = job
+		resp["hint"] = "已按当前库启动生成；轮询 /api/v1/geo/build/status?id=" + job.ID
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// cleanGeoCountries 校验 ISO-3166 alpha-2 国家码：去空、大写、去重、限 50 个。
+func cleanGeoCountries(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, c := range in {
+		c = strings.ToUpper(strings.TrimSpace(c))
+		if c == "" {
+			continue
+		}
+		if len(c) != 2 || c[0] < 'A' || c[0] > 'Z' || c[1] < 'A' || c[1] > 'Z' {
+			return nil, fmt.Errorf("国家代码必须是两位字母（ISO-3166 alpha-2）：%q", c)
+		}
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	if len(out) > 50 {
+		return nil, fmt.Errorf("一次最多 50 个国家（当前 %d）", len(out))
+	}
+	return out, nil
 }

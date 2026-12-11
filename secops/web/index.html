@@ -1473,6 +1473,29 @@ async function loadIntel() {
 // 下载成功后要刷新状态卡；直接把消息写进旧节点会被 loadGeo() 重建覆盖，
 // 所以用一次性 flash 消息带到新卡片上。
 let geoFlash = null;
+// 生成集合的结果也走同一条路子（loadGeo() 会重建卡片）。
+let geoBuildFlash = null;
+
+// geoBuildResultText 把一次“保存并生成”的结果拼成人话：
+// 每个国家生成了多少前缀、落在哪个集合键、被策略引用了几条。
+function geoBuildResultText(j, warns) {
+  const extra = (warns && warns.length) ? '\n提示：' + warns.join('；') : '';
+  if (!j) return '已保存，但没拿到生成任务' + extra;
+  if (j.status === 'error') return '生成失败：' + (j.error || '未知原因') + extra;
+  const r = j.result || {};
+  const lines = (r.countries || []).map(function (x) {
+    return x.country + ' → ' + x.key + '：' + x.prefixes + ' 个前缀（命中 ' + x.matched_rows
+      + ' / ' + x.total_rows + ' 行）';
+  });
+  let text = '已保存并生成：\n' + (lines.join('\n') || ((r.built || []).join(', ') || '（无）'));
+  const refs = r.policy_refs || {};
+  const refText = Object.keys(refs).map(function (k) { return k + ' ' + refs[k] + ' 条'; }).join('、');
+  text += '\n策略引用：' + (refText || '无') + '（策略 geo 共 ' + (r.policy_total || 0) + ' 条，按条目精确比对）';
+  if (r.policy_note) text += '\n' + r.policy_note;
+  if ((r.warnings || []).length) text += '\n提示：' + r.warnings.join('；');
+  if (r.note) text += '\n' + r.note;
+  return text + extra;
+}
 
 function geoCard(g) {
   const card = document.createElement('div');
@@ -1502,12 +1525,174 @@ function geoCard(g) {
   paths.textContent = pt;
   card.appendChild(paths);
 
-  const meta = document.createElement('div');
-  meta.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
-  meta.textContent = '模式 ' + g.mode + ' / 粒度 ' + g.granularity
-    + ' · 已生成集合：' + ((g.built_keys || []).join(', ') || '无')
-    + ' · 策略国家：' + ((g.countries || []).join(', ') || '未配置');
-  card.appendChild(meta);
+  // 生成口径（模式 / 粒度 / 国家）原来只是一行只读文字，库装好了也生成不出集合；
+  // 这里改成可编辑：保存后立刻按当前库生成，并回显"多少前缀 / 哪些键 / 策略引用几条"。
+  const form = document.createElement('div');
+  form.style.cssText = 'margin-top:8px;font-size:12.5px';
+
+  const modeRow = document.createElement('div');
+  modeRow.className = 'row';
+  modeRow.style.marginTop = '2px';
+
+  const modeSel = document.createElement('select');
+  modeSel.style.width = '170px';
+  [['deny-only', '模式：只拦（deny-only）'], ['allow-only', '模式：只放（allow-only）'], ['off', '模式：关闭']]
+    .forEach(function (pair) {
+      const o = document.createElement('option');
+      o.value = pair[0]; o.textContent = pair[1];
+      modeSel.appendChild(o);
+    });
+  modeSel.value = g.enabled ? (g.mode || 'deny-only') : 'off';
+
+  const granSel = document.createElement('select');
+  granSel.style.width = '160px';
+  [['country', '粒度：国家'], ['province', '粒度：省份']].forEach(function (pair) {
+    const o = document.createElement('option');
+    o.value = pair[0]; o.textContent = pair[1];
+    granSel.appendChild(o);
+  });
+  granSel.value = g.granularity === 'province' ? 'province' : 'country';
+
+  modeRow.appendChild(modeSel);
+  modeRow.appendChild(granSel);
+  form.appendChild(modeRow);
+
+  const countryInp = document.createElement('input');
+  countryInp.type = 'text';
+  countryInp.placeholder = '两位国家码（ISO-3166），空格/逗号分隔，如 CN HK';
+  countryInp.value = (g.countries || []).join(' ');
+  form.appendChild(countryInp);
+
+  const curCountries = function () {
+    return splitLines(countryInp.value).map(function (c) { return c.toUpperCase(); });
+  };
+  const quick = document.createElement('div');
+  quick.className = 'row';
+  quick.style.cssText = 'margin-top:6px;gap:4px 12px';
+  [['CN', '中国'], ['US', '美国'], ['RU', '俄罗斯'], ['HK', '香港'], ['TW', '台湾'],
+   ['JP', '日本'], ['KR', '韩国'], ['SG', '新加坡'], ['VN', '越南'], ['IN', '印度'],
+   ['DE', '德国'], ['GB', '英国'], ['NL', '荷兰'], ['FR', '法国'], ['BR', '巴西'], ['UA', '乌克兰']
+  ].forEach(function (pair) {
+    const code = pair[0];
+    const l = document.createElement('label');
+    l.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--muted)';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = curCountries().indexOf(code) >= 0;
+    cb.onchange = function () {
+      const list = curCountries().filter(function (c) { return c !== code; });
+      if (cb.checked) list.push(code);
+      countryInp.value = list.join(' ');
+    };
+    countryInp.addEventListener('input', function () {
+      cb.checked = curCountries().indexOf(code) >= 0;
+    });
+    l.appendChild(cb);
+    l.appendChild(document.createTextNode(code + ' ' + pair[1]));
+    quick.appendChild(l);
+  });
+  form.appendChild(quick);
+
+  const provWrap = document.createElement('div');
+  provWrap.style.display = granSel.value === 'province' ? 'block' : 'none';
+  const provInp = document.createElement('input');
+  provInp.type = 'text';
+  provInp.placeholder = '省/州名（按库里的写法精确匹配，如 Guangdong）';
+  provInp.value = (g.provinces || []).join(' ');
+  provWrap.appendChild(provInp);
+  form.appendChild(provWrap);
+  granSel.onchange = function () {
+    provWrap.style.display = granSel.value === 'province' ? 'block' : 'none';
+  };
+
+  const builtLine = document.createElement('div');
+  builtLine.style.cssText = 'color:var(--muted);font-size:12px;margin-top:6px';
+  const built = g.built || [];
+  builtLine.textContent = built.length
+    ? '已生成集合：' + built.map(function (b) {
+        return b.key + '（' + b.entries + ' 条 · ' + fmtTime(b.built_at) + '）';
+      }).join('、')
+    : '已生成集合：无';
+  form.appendChild(builtLine);
+
+  const genRow = document.createElement('div');
+  genRow.className = 'row';
+  const genBtn = document.createElement('button');
+  genBtn.className = 'primary';
+  genBtn.textContent = '保存并生成集合';
+  genBtn.disabled = !g.present;
+  genRow.appendChild(genBtn);
+  form.appendChild(genRow);
+
+  const genMsg = document.createElement('div');
+  genMsg.className = 'msg';
+  genMsg.style.cssText = 'margin-top:8px;white-space:pre-line';
+  if (geoBuildFlash) {
+    genMsg.style.color = geoBuildFlash.color;
+    genMsg.textContent = geoBuildFlash.text;
+    geoBuildFlash = null;
+  } else if (!g.present) {
+    genMsg.style.color = 'var(--warn)';
+    genMsg.textContent = '库还没装：先完成上面『③ 保存并下载』（没有 key 就先点『① 去注册』），装好库再回来生成集合。';
+  } else if (!(g.countries || []).length) {
+    genMsg.style.color = 'var(--warn)';
+    genMsg.textContent = '还没选国家：勾选常用国家或手填两位国家码，再点『保存并生成集合』。';
+  } else if (!built.length) {
+    genMsg.style.color = 'var(--warn)';
+    genMsg.textContent = '已有库但还没生成集合：点『保存并生成集合』。';
+  } else {
+    genMsg.textContent = '改模式/粒度/国家后点『保存并生成集合』会按当前库重建；不会自动改防火墙规则。';
+  }
+  form.appendChild(genMsg);
+
+  const granHint = document.createElement('div');
+  granHint.style.cssText = 'color:var(--muted);font-size:11.5px;margin-top:4px';
+  granHint.textContent = '粒度只提供后端真的能生成的两档：国家、省份（州名精确匹配）。ASN 不可用——当前库是 GeoLite2-Country CSV，没有 ASN 列。';
+  form.appendChild(granHint);
+
+  card.appendChild(form);
+
+  genBtn.onclick = async function () {
+    const mode = modeSel.value;
+    const isProvince = granSel.value === 'province';
+    const body = {
+      enabled: mode !== 'off',
+      mode: mode,
+      granularity: granSel.value,
+      countries: curCountries(),
+      provinces: isProvince ? splitLines(provInp.value) : []
+    };
+    if (isProvince && !body.provinces.length) {
+      genMsg.style.color = 'var(--danger)';
+      genMsg.textContent = '粒度选了『省份』但没填省/州名：填一个州名，或把粒度改回『国家』。';
+      return;
+    }
+    genBtn.disabled = true;
+    genMsg.style.color = 'var(--muted)';
+    genMsg.textContent = '正在保存设置并生成集合…';
+    try {
+      const r = await api('/api/v1/geo/settings', { method: 'POST', json: true, body: JSON.stringify(body) });
+      const warns = r.warnings || [];
+      if (!r.job) {
+        geoBuildFlash = { color: warns.length ? 'var(--warn)' : 'var(--accent)', text: '已保存。' + (warns.join('；') || '') };
+        await loadGeo();
+        return;
+      }
+      genMsg.textContent = '已保存，正在按当前库生成集合（任务 ' + r.job.id + '）…';
+      const j = await pollJob('/api/v1/geo/build/status', r.job.id, function (job) {
+        if (job && job.status === 'running') genMsg.textContent = '生成中…（任务 ' + job.id + '）';
+      }, 300);
+      geoBuildFlash = {
+        color: (j && j.status === 'error') ? 'var(--danger)' : 'var(--accent)',
+        text: geoBuildResultText(j, warns)
+      };
+      await loadGeo();
+    } catch (e) {
+      genMsg.style.color = 'var(--danger)';
+      genMsg.textContent = '保存/生成失败：' + ((e && e.message) || e);
+      genBtn.disabled = false;
+    }
+  };
 
   const attr = document.createElement('div');
   attr.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';

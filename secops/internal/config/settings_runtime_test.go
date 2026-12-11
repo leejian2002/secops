@@ -96,3 +96,32 @@ func TestGeoDefaultsAndValidation(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestRuntimeSettingsGeoScopeApply 覆盖管理台改的“模式/粒度/国家/省份”四项覆盖值。
+func TestRuntimeSettingsGeoScopeApply(t *testing.T) {
+	dir := t.TempDir()
+	on := true
+	mode := "allow-only"
+	gran := "province"
+	countries := []string{"CN", "HK"}
+	provinces := []string{"Guangdong"}
+	rt := &RuntimeSettings{Geo: GeoSettings{
+		Enabled: &on, Mode: &mode, Granularity: &gran, Countries: &countries, Provinces: &provinces,
+	}}
+	if err := rt.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	if err := c.ApplyRuntimeSettings(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !c.GeoEnabled() || c.Geo.Mode != mode || c.Geo.Granularity != gran {
+		t.Fatalf("GeoIP 模式/粒度未被覆盖: %+v", c.Geo)
+	}
+	if len(c.Geo.Countries) != 2 || c.Geo.Countries[1] != "HK" {
+		t.Fatalf("国家列表未被覆盖: %v", c.Geo.Countries)
+	}
+	if len(c.Geo.Provinces) != 1 || c.Geo.Provinces[0] != "Guangdong" {
+		t.Fatalf("省/州列表未被覆盖: %v", c.Geo.Provinces)
+	}
+}

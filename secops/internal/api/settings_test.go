@@ -5,12 +5,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
 	"secops/internal/audit"
 	"secops/internal/config"
+	"secops/internal/geo"
+	"secops/internal/policy"
+	"secops/internal/store"
 )
 
 func newSettingsTestServer(t *testing.T) *Server {
@@ -187,5 +191,110 @@ func TestCleanPathList(t *testing.T) {
 	}
 	if _, err := cleanPathList([]string{"/a", "/b", "/c"}, 2, "扫描根"); err == nil {
 		t.Fatal("超过上限应被拒绝")
+	}
+}
+
+// TestGeoSettingsScopeValidation 覆盖"模式/粒度/国家"的取值校验：
+// ASN 不在后端能力内，必须 400 并说清原因，而不是静默接受。
+func TestGeoSettingsScopeValidation(t *testing.T) {
+	s := newSettingsTestServer(t)
+	for _, body := range []string{
+		`{"mode":"allow-all"}`,
+		`{"granularity":"asn"}`,
+		`{"granularity":"province","provinces":[]}`,
+		`{"countries":["CHN"]}`,
+		`{"countries":["C"]}`,
+	} {
+		if rec := postJSON(t, s.handleGeoSettings, body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s 应 400，实际 %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	rec := postJSON(t, s.handleGeoSettings, `{"granularity":"asn"}`)
+	if !strings.Contains(rec.Body.String(), "ASN") {
+		t.Fatalf("应说明 ASN 不可用的原因：%s", rec.Body.String())
+	}
+}
+
+// TestGeoSettingsSaveThenBuild 验证"保存即生成"：
+// 没库/没国家时给出下一步提示且不建任务；装库后保存会真生成集合，并回显策略引用条数。
+func TestGeoSettingsSaveThenBuild(t *testing.T) {
+	s := newSettingsTestServer(t)
+
+	rec := postJSON(t, s.handleGeoSettings, `{"mode":"deny-only","granularity":"country","countries":["CN"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("保存应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "未装库") || strings.Contains(rec.Body.String(), `"job":{`) {
+		t.Fatalf("没库时应提示先装库且不启动任务：%s", rec.Body.String())
+	}
+
+	rec = postJSON(t, s.handleGeoSettings, `{"mode":"deny-only","countries":[]}`)
+	if !strings.Contains(rec.Body.String(), "还没选国家") {
+		t.Fatalf("没选国家时应明确提示：%s", rec.Body.String())
+	}
+
+	// 装上"库"：用合成 CSV（与 GeoLite2 转换后的列序一致）。
+	dataFile := config.GeoDataFile(s.Paths.StateDir)
+	if err := os.MkdirAll(filepath.Dir(dataFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dataFile, []byte(geo.SampleCSV()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = postJSON(t, s.handleGeoSettings, `{"mode":"deny-only","granularity":"country","countries":["CN"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("保存应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	var started struct {
+		Job *jobState `json:"job"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.Job == nil {
+		t.Fatalf("有库且选了国家时应启动生成任务：%s", rec.Body.String())
+	}
+	job := waitJob(t, s.handleGeoBuildStatus, started.Job.ID)
+	if job.Status != jobDone {
+		t.Fatalf("生成应成功，实际 %s: %s", job.Status, job.Error)
+	}
+	st, err := store.Load(s.Paths.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, ok := st.Geo["cn"]
+	if !ok || len(g.Entries) == 0 {
+		t.Fatalf("state.Geo[cn] 应有条目：%+v", st.Geo)
+	}
+
+	// 策略里引用一条，再生成一次，看回显的 policy_refs。
+	policyPath := policy.BasePolicyPath(s.Paths.PolicyDir)
+	raw := `{"table":"` + s.Cfg.Firewall.Table + `","geo":["` + g.Entries[0] + `"]}`
+	if err := os.WriteFile(policyPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec = postJSON(t, s.handleGeoSettings, `{"mode":"deny-only","granularity":"country","countries":["CN"]}`)
+	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.Job == nil {
+		t.Fatalf("第二次保存也应启动生成：%s", rec.Body.String())
+	}
+	job = waitJob(t, s.handleGeoBuildStatus, started.Job.ID)
+	if job.Status != jobDone {
+		t.Fatalf("第二次生成应成功，实际 %s: %s", job.Status, job.Error)
+	}
+	b, _ := json.Marshal(job.Result)
+	var res geoBuildResult
+	if err := json.Unmarshal(b, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.PolicyTotal != 1 || res.PolicyRefs["cn"] != 1 {
+		t.Fatalf("策略引用应回显 1/1，实际 total=%d refs=%v note=%q",
+			res.PolicyTotal, res.PolicyRefs, res.PolicyNote)
+	}
+	if res.PolicyNote != "" {
+		t.Fatalf("有引用时不该出现“未被策略引用”提示：%q", res.PolicyNote)
 	}
 }
