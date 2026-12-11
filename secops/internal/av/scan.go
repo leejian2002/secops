@@ -441,8 +441,18 @@ func isExcludedDir(path string, excludes []string) bool {
 // HandleHits 执行处置并写审计。DryRun 时只计算动作，不产生副作用。
 func HandleHits(hits []Hit, action string, dry bool, q Quarantine, lg *audit.Log, actor string) Disposition {
 	var disp Disposition
+	// 同一文件可能同时被 ClamAV 签名和 YARA 规则命中：只处置一次，
+	// 否则第二条会因为"文件已被搬走"报一条假错误，把报告刷成失败。
+	done := map[string]bool{}
 	for _, h := range hits {
 		act, note := Decide(action, h.Path)
+		if done[h.Path] {
+			disp.Handled = append(disp.Handled, Handled{
+				Path: h.Path, Signature: h.Signature, Action: act,
+				Note: "同一文件已被前一条命中处置（" + h.Engine + "）",
+			})
+			continue
+		}
 		rec := Handled{Path: h.Path, Signature: h.Signature, Action: act, Note: note}
 		if dry {
 			disp.Handled = append(disp.Handled, rec)
@@ -462,6 +472,7 @@ func HandleHits(hits []Hit, action string, dry bool, q Quarantine, lg *audit.Log
 			} else {
 				rec.ID = f.ID
 				disp.Findings = append(disp.Findings, f)
+				done[h.Path] = true
 			}
 		case "delete":
 			if err := os.Remove(h.Path); err != nil {
@@ -470,6 +481,7 @@ func HandleHits(hits []Hit, action string, dry bool, q Quarantine, lg *audit.Log
 				disp.Errors = append(disp.Errors, fmt.Sprintf("删除失败 %s: %v", h.Path, err))
 			} else {
 				disp.Deleted = append(disp.Deleted, h.Path)
+				done[h.Path] = true
 			}
 		}
 		disp.Handled = append(disp.Handled, rec)

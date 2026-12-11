@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -881,11 +883,53 @@ func avEngines(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	printJSON(map[string]any{
+	out := map[string]any{
 		"engines":  av.Inventory(b.cfg.AV.YaraRulesDirs),
 		"realtime": av.RealtimeSnapshot(b.cfg),
-	})
+	}
+	// 实时监控的计数只存在 daemon 进程里，CLI 自己探测永远是 0；
+	// 能连上 daemon 的 unix socket 就用 daemon 的视角（需要 root 或同 uid）。
+	if rt, ok := readRealtimeFromDaemon(b.cfg.APISocket); ok {
+		out["realtime"] = rt
+		out["realtime_source"] = "daemon"
+	} else {
+		out["realtime_source"] = "local"
+		out["realtime_hint"] = "本地进程看不到实时监控计数；请从管理台或 daemon 的 /api/v1/av/status 查看运行态"
+	}
+	printJSON(out)
 	return 0
+}
+
+// readRealtimeFromDaemon 通过 unix socket 读 /api/v1/av/status 里的 realtime 段。
+func readRealtimeFromDaemon(sock string) (av.RealtimeStatus, bool) {
+	if sock == "" {
+		return av.RealtimeStatus{}, false
+	}
+	if _, err := os.Stat(sock); err != nil {
+		return av.RealtimeStatus{}, false
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+	}
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	resp, err := client.Get("http://unix/api/v1/av/status")
+	if err != nil {
+		return av.RealtimeStatus{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return av.RealtimeStatus{}, false
+	}
+	var payload struct {
+		Realtime av.RealtimeStatus `json:"realtime"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return av.RealtimeStatus{}, false
+	}
+	return payload.Realtime, true
 }
 
 // avLMDUpdate 更新 LMD 签名并链接进 ClamAV、重载 clamd（需要 root）。

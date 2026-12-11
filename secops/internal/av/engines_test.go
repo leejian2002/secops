@@ -190,3 +190,32 @@ func TestResolveYaraOff(t *testing.T) {
 		t.Fatalf("off 应返回 nil 并说明：%v %q", e, note)
 	}
 }
+
+// TestHandleHitsSameFileTwice 复现"同一文件被 ClamAV 与 YARA 同时命中"：
+// 只处置一次，第二条不能因为文件已被搬走而报假错误。
+func TestHandleHitsSameFileTwice(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "shell.php")
+	if err := os.WriteFile(target, []byte("<?php eval($_POST['c']); ?>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q := Quarantine{Dir: filepath.Join(dir, "quar")}
+	hits := []Hit{
+		{Path: target, Signature: "{HEX}php.generic", Engine: "clamdscan"},
+		{Path: target, Signature: "SECOPS_Webshell_PHP_Eval_Request", Engine: "yara"},
+		{Path: target, Signature: "SECOPS_Webshell_ChinaChopper", Engine: "yara"},
+	}
+	disp := HandleHits(hits, "quarantine", false, q, nil, "test")
+	if len(disp.Findings) != 1 {
+		t.Fatalf("应只隔离一次，实际 %d", len(disp.Findings))
+	}
+	if len(disp.Errors) != 0 {
+		t.Fatalf("第二条命中不应产生错误：%v", disp.Errors)
+	}
+	if len(disp.Handled) != 3 {
+		t.Fatalf("三条命中都应出现在报告里，实际 %d", len(disp.Handled))
+	}
+	if !strings.Contains(disp.Handled[1].Note, "已被前一条命中处置") {
+		t.Fatalf("重复命中应给出说明：%+v", disp.Handled[1])
+	}
+}
