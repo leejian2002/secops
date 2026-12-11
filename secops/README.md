@@ -113,6 +113,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
 | 扫描引擎体检与降级：三态（未安装 / 已装但 clamd 未运行 / 可用）、读 `clamd.conf` LocalSocket 与各家族默认 socket、扫描前自动尝试启动 clamd 并等 socket、起不来降级 `clamscan` 并在结果里写明原因；错误去重截断（clamd 连不上只留一句） | `internal/av/health.go` `internal/av/scan.go` `internal/api/av.go` `web/index.html` | 单测覆盖三态分类、报错摘要/去重、降级触发与参数替换；2026-12-11 dev-122 真机验证三态 + 降级命中 EICAR + `clamdscan` 命中（见 6.18） |
 | ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证）；**管理台一键安装**（异步任务 + 阶段进度 + 按 glibc/源版本自动选包管理器或源码构建） | `internal/av/install.go` `internal/av/source.go` `internal/api/av.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断、源码安装步骤与四类安装路径推荐；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9）；Web 端 dry-run/幂等/错误分类有单测，真机点装未跑（见 6.18） |
+| 第二引擎与实时监控：YARA webshell 规则（内置 8 条 + 自定义规则目录，编译失败报文件行号，与 ClamAV 命中合并并标注引擎）、LMD 签名更新（`maldet --update-sigs` → 链接进 ClamAV 病毒库 → 重载 clamd，失败按网络/校验/链接/重载分类）、inotify 实时监控（inotifywait、事件合并与队列上限、缺依赖明确提示） | `internal/av/yara.go` `internal/av/lmd.go` `internal/av/realtime.go` `internal/av/engines.go` `internal/api/av.go` `web/index.html` | 单测覆盖 YARA 输出解析/编译错误行号/同目录归并、LMD 统计与链接（含"已在库目录不重复建链"）、节流与丢弃、排除正则、失败分类；2026-12-11 dev-122 真机验证双引擎命中、LMD 签名加载（+51,466 条）、inotify 命中隔离（见 6.19） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错）；管理台 Geo 卡片可编辑模式/粒度/国家，保存即按当前库生成并回显前缀数与策略引用条数 | `internal/geo` `internal/api/geo_build.go` `web/index.html` | 单测覆盖；2026-12-11 dev-122 用真库（75 MB）生成 CN 19,783 个前缀，界面点验通过（见 6.8.4） |
@@ -193,6 +194,11 @@ secops/
 | `av.incremental_enabled` / `av.incremental_minutes` | 增量扫描开关与间隔（只扫 mtime 游标之后的文件） | 开启，10 分钟 |
 | `av.incremental_roots` | 增量扫描目录（建议只写常写目录；留空回退全盘根） | `/home /root /tmp /var/www /opt /srv /usr/local` |
 | `av.alert_channels` | 命中后的即时告警通道 `mail`/`webhook`；留空自动选已配置的通道 | 留空（配了 `notify.webhook` 就发 webhook，配了 SMTP+to 就发邮件） |
+| `av.scan_yara` | 第二引擎（YARA webshell 规则）：`auto`（有 yara/yr 就用）/`on`（缺引擎要报错）/`off` | `auto` |
+| `av.yara_rules_dirs` | 额外的自定义 YARA 规则目录（`*.yar`/`*.yara`）；内置 8 条 webshell 规则始终生效 | `[]`；编译失败会报出文件与行号 |
+| `av.realtime_enabled` | 实时监控开关（依赖 `inotify-tools` 的 `inotifywait`） | `false`；缺依赖时状态页明确提示，不会静默 |
+| `av.realtime_dirs` / `av.realtime_exclude` | 监控目录（留空回退 `incremental_roots`）与额外排除目录 | `[]` / `[]`（`exclude_dirs` 与隔离区始终排除） |
+| `av.realtime_debounce_ms` / `av.realtime_max_queue` | 同一文件的事件合并窗口与待检队列上限（超限丢弃并计数） | 1500 ms / 512 |
 | `intel.min_prefix_bits` | 拒绝比该长度更短的网段（防 `/0` 全网封禁） | 8 |
 | `intel.feeds[].license` | 该源的许可备注，写进审计与导出 | 样例里两条默认 **disabled**，需自备 Auth-Key 并接受 ToS |
 | `geo.mode` | `deny-only`（封这些国家）/ `allow-only`（只允许这些国家） | `deny-only` |
@@ -1566,6 +1572,94 @@ fd 跨 mount namespace 传给 clamd 后被判成非普通文件（`--stream` 与
   `clamav-daemon` 已恢复为验证前的 unmasked+inactive，手工起的 clamd 已停止并删除 `/run/clamav`。
 - 未验证：Web 端"点安装"真机跑一遍（包安装要下载病毒库、源码构建约 15 分钟）；其他发行版
   家族装包；`clamd` 跨文件系统/网络盘的 `--stream` 性能。
+
+---
+
+## 6.19 第二引擎（YARA webshell）· LMD 签名联动 · inotify 实时监控（2026-12-11）
+
+### 6.19.1 扫描链路
+
+一次扫描现在是 **ClamAV → YARA**（YARA 可用时），命中合并进同一份报告：
+
+- 每条命中带 `engine`（`clamdscan`/`clamscan`/`yara`），YARA 命中的 `signature` 就是规则名；
+  处置/隔离/告警/审计**全部复用原有链路**（`HandleHits` + `av.detect` 审计），没有第二套。
+- 同一文件被 ClamAV 与 YARA 同时命中时**只处置一次**，后续命中在报告里标注
+  「同一文件已被前一条命中处置」，不会因为文件已被搬走而报假错误。
+- YARA 失败（规则编译不过、进程异常）**不影响 ClamAV 结论**：原因写进 `errors`，扫描整体仍算成功。
+- 引擎可用性用 `engine_note` 说清：`off` / 未安装（auto 跳过）/ 已启用（版本 + 规则文件数）/
+  编译失败（文件 + 行号）。
+
+### 6.19.2 YARA
+
+- 探测 `yara`（经典 CLI）与 `yr`（yara-x），**都没有就按 `scan_yara=auto` 跳过**，不报错。
+- 内置规则 [webshell.yar](file:///d:/gitee/secops/secops-suite/secops/internal/av/yara_rules/webshell.yar)：
+  8 条，全部要求「执行入口 + 外部输入」同时出现，避免单关键词误报——
+  PHP 一句话（eval/assert + `$_POST`）、命令执行（system/shell_exec + 输入）、上传落盘
+  （move_uploaded_file + `$_FILES` + 可执行后缀）、编码马（base64_decode/gzinflate + eval + 长 base64）、
+  JSP Runtime.exec、ASPX Process.Start、中国菜刀特征、反弹 shell（socket + /bin/sh）。
+- 自定义规则目录 `av.yara_rules_dirs`：目录里的 `*.yar`/`*.yara` 逐个加载；**编译失败会报出
+  具体文件与行号**（例如 `bad.yar 第 12 行：syntax error, unexpected identifier`），
+  不会只说"yara 失败了"。
+- 性能取舍：经典 yara 一次只接受一个目标，所以对文件清单**按目录归并**——同目录多个文件
+  只起一次进程（递归扫目录后按文件集合过滤），避免增量扫描时成百上千次 fork。
+
+### 6.19.3 LMD 2.x 签名
+
+`secops av lmd-update`（CLI）与 Web「更新 LMD 签名」按钮走同一个函数：
+
+1. `maldet --update-sigs` 更新特征库；
+2. 校验签名目录里确有 `.ndb/.hdb/.ldb` 文件；
+3. 链接进 ClamAV 病毒库目录（`/var/lib/clamav`，或源码安装的 `/opt/clamav/share/clamav`）：
+   maldet 已把同名文件放进去的**视为已加载**（同名同大小），否则建 `lmd_<name>` 软链；
+4. 重载 clamd：先 `clamdscan --reload`（带 `--config-file`），失败再
+   `systemctl reload-or-restart clamav-daemon|clamd@scan|clamd`；两条路都失败时返回
+   `error_kind=reload` 并给出手动重启命令。
+
+失败按原因分类：`not_installed`（没有 maldet）、`network`（解析/连接失败）、`verify`
+（签名校验失败或更新后目录为空）、`link`（链接失败）、`reload`（重载失败）、`unknown`。
+审计只写结论与原因，**不写 maldet 原始输出**（里面可能有镜像 URL）。
+
+### 6.19.4 实时监控（inotify）
+
+- 依赖 `inotify-tools` 的 `inotifywait -m -r -e close_write,create,moved_to`；
+  缺依赖时状态与审计都写明「需要安装 inotify-tools」，不会静默不监控。
+- 节流：同一文件的事件在 `realtime_debounce_ms`（默认 1.5s）内合并；待检队列上限
+  `realtime_max_queue`（默认 512），超限**丢弃并计数**；每轮最多送检 64 个文件。
+- 进程异常退出自动重启（连续 5 次失败则停止并把原因写进状态与审计）。
+- 送检走 `Execute`（`mode=realtime`），因此隔离/告警/审计与定时扫描完全一致；
+  命中文件立即隔离，不留到下一轮全盘。
+
+### 6.19.5 状态与入口
+
+- 管理台「扫描引擎（ClamAV / YARA / LMD）」卡片：三行分别显示状态、版本、规则/签名数量、
+  最近更新时间、已链接数量与原因说明；`compile_error` 红字展示；底部一行是实时监控
+  （目录数、队列、已送检、命中、丢弃，目录列表可展开）。
+- `GET /api/v1/av/status` 新增 `engines`（`clamav`/`yara`/`lmd`/`summary`）与 `realtime`；
+  `POST /api/v1/av/lmd/update`（`confirm=true`）+ `GET /api/v1/av/lmd/status` 走既有
+  会话/CSRF/unix socket 链路，写 `av.lmd.update` 审计。
+- CLI：`secops av engines`（三引擎 + 实时配置）、`secops av lmd-update [--timeout-seconds]`。
+  实时监控的**运行计数只在 secopsd 里**，CLI 会提示去管理台看，不假装本地有数据。
+
+### 6.19.6 dev-122 真机验证（2026-12-11）
+
+环境：Ubuntu 24.04，ClamAV 1.5.4（clamd 手工启动），`yara 4.5.0`，`inotify-tools 3.22.6`，
+`maldet 1.6.6`（51,464 条签名）。
+
+| 场景 | 证据 |
+|------|------|
+| 只用 ClamAV（`scan_yara=off`/YARA 缺失） | `engine_note` 说明跳过原因；EICAR 命中 `{HEX}test.test.eicar…` |
+| ClamAV + YARA | `/tmp/avtest/eicar.txt` 命中 ClamAV；`shell.php` 同时命中 `SECOPS_Webshell_PHP_Eval_Request` 与 `SECOPS_Webshell_ChinaChopper`（两条都是 YARA） |
+| LMD 签名加载 | `av lmd-update` → `linked=2`（`rfxn.hdb`/`rfxn.ndb` 已在病毒库目录，直接计入已加载）；clamd 重启前后签名总数 **341,154 → 392,620（+51,466）**，与 maldet 的 51,464 条吻合，证明确实被 clamd 加载 |
+| 重载路径 | clamd 对 `--reload` 回 `COMMAND UNAVAILABLE`，自动回退 `systemctl reload-or-restart clamav-daemon` → `reloaded=true`；两条都失败时错误里分别列出两次尝试与手动重启命令 |
+| inotify 实时监控 | 投放 `rt2.php`（base64 编码马）→ 12s 内 `scanned=1 hits=1`、quarantine 记录引擎 `yara`、签名 `SECOPS_Webshell_PHP_Eval_Request`、`errors=0`；另一条 `rt-shell.php` 由 `clamdscan` 命中 |
+| 同文件多命中 | 旧行为会因文件已被搬走报假错误；现在只处置一次，其余命中标注「已被前一条命中处置」 |
+| 管理台 | 浏览器确认卡片渲染：ClamAV「可用 · clamdscan · 1.5.4」、YARA「yara 4.5.0 · 内置 8 条规则」、LMD「1.6.6 · 2 个签名文件 / 47,759 条 · 已链接 2 个进 ClamAV」、实时监控「监控 1 个目录 · 队列 0 · 已送检 0 · 命中 0 · 丢弃 0」 |
+
+- 验证后清理：测试 webshell 全部 `purge`（隔离区回到 0），临时管理台（18443）与隧道已停，
+  `av.realtime_enabled` 已恢复 `false`，手工 clamd 已停、`/var/run/clamav` 与测试文件已删。
+- 未验证：maldet 2.x（官方 current 包实际是 1.6.6）；`yr`（yara-x）分支只有协议适配，
+  没有真机二进制；实时监控在大规模目录（数十万文件）下的 inotify watch 上限与内存占用；
+  更新失败分类中的 `network`/`verify` 分支只有单测，没有在真机上制造对应故障。
 
 ---
 
