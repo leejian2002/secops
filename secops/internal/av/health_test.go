@@ -44,6 +44,23 @@ func TestDedupeMessages(t *testing.T) {
 	}
 }
 
+func TestNeedsStreamFallback(t *testing.T) {
+	args := []string{"--fdpass", "--multiscan", "--no-summary", "--file-list=/tmp/x"}
+	if !needsStreamFallback(args, "/tmp/x: Not a regular file ERROR") {
+		t.Fatal("fdpass 在沙箱里被判 Not a regular file 时应触发 --stream 重试")
+	}
+	if needsStreamFallback([]string{"--multiscan"}, "Not a regular file") {
+		t.Fatal("没有 --fdpass 时不应重试")
+	}
+	if needsStreamFallback(args, "Eicar-Test-Signature FOUND") {
+		t.Fatal("正常命中不应触发重试")
+	}
+	got := withStream(args)
+	if hasArg(got, "--fdpass") || !hasArg(got, "--stream") {
+		t.Fatalf("应把 --fdpass 换成 --stream：%v", got)
+	}
+}
+
 func TestParseLocalSocket(t *testing.T) {
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "clamd.conf")

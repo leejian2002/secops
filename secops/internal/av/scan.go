@@ -118,6 +118,22 @@ func runEngine(e Engine, args []string) ([]Hit, error) {
 	if e.Kind == "clamdscan" && e.Conf != "" {
 		args = append([]string{"--config-file=" + e.Conf}, args...)
 	}
+	hits, err, text := runEngineOnce(e, args)
+	if err != nil && needsStreamFallback(args, text) {
+		// --fdpass 在 secopsd 的 ProtectSystem=strict 沙箱里会被 clamd 判成
+		// "Not a regular file"（fd 跨 mount namespace 的已知现象）；改用 --stream
+		// 让客户端把内容流给 clamd，功能不受影响，只是多一次 IPC 拷贝。
+		h2, err2, _ := runEngineOnce(e, withStream(args))
+		if err2 == nil {
+			return h2, nil
+		}
+		hits = append(hits, h2...)
+	}
+	return hits, err
+}
+
+// runEngineOnce 跑一次扫描器，返回命中、错误与原始输出（供降级判断）。
+func runEngineOnce(e Engine, args []string) ([]Hit, error, string) {
 	cmd := exec.Command(e.Bin, args...)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
@@ -125,12 +141,40 @@ func runEngine(e Engine, args []string) ([]Hit, error) {
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			if code := ee.ExitCode(); code == 0 || code == 1 {
-				return hits, nil
+				return hits, nil, text
 			}
 		}
-		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, summarizeEngineOutput(text))
+		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, summarizeEngineOutput(text)), text
 	}
-	return hits, nil
+	return hits, nil, text
+}
+
+func hasArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// needsStreamFallback 判断是否需要把 --fdpass 换成 --stream 重试。
+func needsStreamFallback(args []string, out string) bool {
+	if !hasArg(args, "--fdpass") {
+		return false
+	}
+	return strings.Contains(out, "Not a regular file") || strings.Contains(out, "Permission denied")
+}
+
+func withStream(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--fdpass" {
+			a = "--stream"
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // maxEngineOutput 限制写进错误文本/审计的扫描器输出。
