@@ -167,11 +167,24 @@ func countLMDLinks(dir string) int {
 	}
 	n := 0
 	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), "lmd_") {
+		name := e.Name()
+		// 既算我们自己建的 lmd_* 软链，也算 maldet 安装时直接放进病毒库目录的
+		// rfxn.* / lmd.* 文件（LMD 1.6.6 的 install.sh 会这么做）。
+		if strings.HasPrefix(name, "lmd_") || isLMDSigName(name) {
 			n++
 		}
 	}
 	return n
+}
+
+// isLMDSigName 判断是否是 LMD 的签名文件名（rfxn.hdb / rfxn.ndb / lmd.user.ndb ...）。
+func isLMDSigName(name string) bool {
+	base := strings.ToLower(name)
+	if !strings.HasSuffix(base, ".ndb") && !strings.HasSuffix(base, ".hdb") &&
+		!strings.HasSuffix(base, ".ldb") && !strings.HasSuffix(base, ".mdb") && !strings.HasSuffix(base, ".cdb") {
+		return false
+	}
+	return strings.HasPrefix(base, "rfxn.") || strings.HasPrefix(base, "lmd.") || strings.HasPrefix(base, "lmd_")
 }
 
 // UpdateLMD 更新签名、建立 ClamAV 链接并重载 clamd。
@@ -276,6 +289,12 @@ func LinkLMDSigs(sigDir, clamDir string) (int, []string) {
 			continue
 		}
 		src := filepath.Join(sigDir, e.Name())
+		// maldet 的 install.sh 可能已经把签名直接放进病毒库目录：同名同大小视为已加载，
+		// 不再额外建软链（避免 clamd 重复加载同一份签名）。
+		if sameSigAlreadyLoaded(src, filepath.Join(clamDir, e.Name())) {
+			linked++
+			continue
+		}
 		dst := filepath.Join(clamDir, "lmd_"+e.Name())
 		_ = os.Remove(dst)
 		if err := os.Symlink(src, dst); err != nil {
@@ -288,6 +307,19 @@ func LinkLMDSigs(sigDir, clamDir string) (int, []string) {
 		errs = append(errs, "签名目录里没有 ClamAV 可加载的 .ndb/.hdb/.ldb 文件")
 	}
 	return linked, errs
+}
+
+// sameSigAlreadyLoaded 判断病毒库目录里是否已有同一份签名（同名 + 同大小）。
+func sameSigAlreadyLoaded(src, dst string) bool {
+	a, err := os.Stat(src)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(dst)
+	if err != nil {
+		return false
+	}
+	return a.Size() == b.Size()
 }
 
 // ReloadClamd 让 clamd 重新读取病毒库。返回是否成功与给用户的提示。

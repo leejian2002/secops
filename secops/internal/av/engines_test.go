@@ -166,6 +166,18 @@ func TestScanLMDSigsAndLink(t *testing.T) {
 	if countLMDLinks(clamDir) != 2 {
 		t.Fatalf("clamd 目录下应有 2 个 lmd_* 链接")
 	}
+	// maldet install.sh 可能已把同名签名放进病毒库目录：同名同大小应视为已加载，不重复建链。
+	clamDir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(clamDir2, "rfxn.ndb"), []byte("a:b:c\n# comment\n\nd:e:f\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linked2, errs2 := LinkLMDSigs(sigDir, clamDir2)
+	if len(errs2) != 0 || linked2 != 2 {
+		t.Fatalf("已存在的同名签名应计入已加载：linked=%d errs=%v", linked2, errs2)
+	}
+	if countLMDLinks(clamDir2) != 2 {
+		t.Fatalf("应识别 rfxn.ndb + lmd_rfxn.hdb 共 2 个：%d", countLMDLinks(clamDir2))
+	}
 	// 再跑一次应幂等，不报"文件已存在"。
 	if again, errs2 := LinkLMDSigs(sigDir, clamDir); again != 2 || len(errs2) != 0 {
 		t.Fatalf("重复链接应幂等：%d %v", again, errs2)
