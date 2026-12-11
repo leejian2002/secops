@@ -25,7 +25,7 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
 
 ## 本轮实测结论（开发机，非目标机）
 
-- Go：`make check` 全绿（19 个包有单测，`-race` 通过），amd64 + arm64 均编译通过。
+- Go：`make check` 全绿（22 个包有单测，`-race` 通过；`intel` 仅有 CLI 演练），amd64 + arm64 均编译通过。
 - Web 登录认证（2026-12-09）：浏览器改为用户名密码登录（PBKDF2-HMAC-SHA256 只存哈希、
   HttpOnly/SameSite=Strict 会话 Cookie + 非安全方法强制 CSRF、5 次/15 分钟失败限流、
   首次 `/setup` 初始化、登出）；Bearer 保留但默认关闭，仅作脚本调用开关。
