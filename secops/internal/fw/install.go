@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"secops/internal/distro"
+	"secops/internal/pkgmgr"
 )
 
 // InstallStep 是安装计划中的一步。
@@ -70,9 +71,11 @@ func PlanInstall(d distro.Info) (InstallPlan, error) {
 	}
 	switch p.Family {
 	case "debian":
+		// apt 命令一律走 pkgmgr：secopsd 的能力集不含 SETUID/SETGID，apt 默认把
+		// 下载方法降权到 _apt 会 setgroups 失败（详见 internal/pkgmgr 包注释）。
 		p.Steps = []InstallStep{
-			{Name: "apt-get update", Cmd: []string{"apt-get", "update"}, IgnoreFailure: true},
-			{Name: "安装 nftables", Cmd: []string{"apt-get", "install", "-y", "nftables"},
+			{Name: "apt-get update", Cmd: pkgmgr.AptUpdate(), IgnoreFailure: true},
+			{Name: "安装 nftables", Cmd: pkgmgr.AptInstall("nftables"),
 				Env: []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"}},
 		}
 	case "rhel", "fedora":

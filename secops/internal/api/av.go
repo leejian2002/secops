@@ -446,14 +446,21 @@ func (s *Server) handleAVInstall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "安装 ClamAV 会装系统包/编译源码并下载病毒库，需要 confirm=true")
 		return
 	}
-	// 已经可用且拦截结论也是"包管理器"时短路，避免重复下载几百 MB 病毒库。
-	if st := av.Status(); st.State == av.StateReady && rec.Path == "package" && !req.Upgrade {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "already": true, "engine": st.Kind, "version": st.Version,
-			"database_ready": st.DatabaseReady, "state": st.State,
-			"hint": "ClamAV 已可用；如需换成源码版或升级，请显式选择源码构建/升级",
-		})
-		return
+	// 已装好（版本达标）时不再重装：clamd 没跑属于"启动服务"而不是"装包"，
+	// 重复装包只会白下载几百 MB 病毒库，还可能打断正在运行的 freshclam。
+	if st := av.Status(); st.State != av.StateNotInstalled && rec.Path == "package" && !req.Upgrade {
+		v, _ := av.ParseClamVersion(st.Version)
+		if st.State == av.StateReady || v.IsRecommended() {
+			hint := "ClamAV 已可用；如需换成源码版或升级，请显式选择源码构建/升级"
+			if st.State == av.StateClamdDown {
+				hint = "ClamAV 已安装且版本达标，只是 clamd 未运行：请调用 POST /api/v1/av/clamd/start（管理台「启动 clamd」）"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "already": true, "engine": st.Kind, "version": st.Version,
+				"database_ready": st.DatabaseReady, "state": st.State, "hint": hint,
+			})
+			return
+		}
 	}
 	reg := s.jobReg()
 	if j, ok := reg.running(avInstallJobKind); ok {
@@ -499,6 +506,65 @@ func (s *Server) handleAVInstall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok": true, "job": job, "recommendation": rec,
 		"hint": "安装在后台执行（源码构建约 4 分钟编译 + 病毒库下载；包安装视网速）；轮询 /api/v1/av/install/status?id=" + job.ID,
+	})
+}
+
+// ---------- 「启动 clamd」 ----------
+
+// avClamdReq 是「启动 clamd」请求体；启动会改系统服务状态，因此同样要求显式确认。
+type avClamdReq struct {
+	Confirm bool `json:"confirm"`
+}
+
+// handleAVClamdStart 起 clamd 并等 socket 就绪（起服务 + 等 socket + 复查）。
+//
+// 这是"已安装但 clamd 未运行"的主操作：重装几百 MB 的系统包既慢又可能打断
+// 正在运行的 freshclam，正确做法是把服务拉起来再复查三态。
+func (s *Server) handleAVClamdStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req avClamdReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	if !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "启动 clamd 会拉起系统服务，需要 confirm=true")
+		return
+	}
+	if st := av.Status(); st.State == av.StateNotInstalled {
+		writeErr(w, http.StatusBadRequest, "未安装 ClamAV，请先安装")
+		return
+	}
+	st, note, err := av.StartClamd(25 * time.Second)
+	actor := remoteActor(r)
+	target := st.ClamdSocket
+	if target == "" {
+		target = "clamd"
+	}
+	detail := map[string]any{"state": st.State, "version": st.Version, "socket": st.ClamdSocket, "note": note}
+	result := "ok"
+	if err != nil || st.State != av.StateReady {
+		result = "error"
+		if err != nil {
+			detail["error"] = err.Error()
+		} else {
+			detail["error"] = st.Message
+		}
+	}
+	s.Log.Append(audit.Entry{Actor: actor, Action: "av.clamd.start", Target: target, Result: result, Detail: detail})
+	if result != "ok" {
+		msg := st.Message
+		if err != nil {
+			msg = err.Error()
+		}
+		writeErr(w, http.StatusBadGateway, "启动 clamd 失败："+msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "state": st.State, "health": st, "note": note,
 	})
 }
 

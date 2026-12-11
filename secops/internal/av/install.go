@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"secops/internal/distro"
+	"secops/internal/pkgmgr"
 )
 
 // Distro 是从 /etc/os-release 解析出的发行版信息（与 fw install 共用 distro 包）。
@@ -59,9 +60,11 @@ func PlanInstall(d Distro) (InstallPlan, error) {
 	wait := InstallStep{Name: "等待 ClamAV 病毒库就绪（freshclam）", WaitDB: true}
 	switch p.Family {
 	case "debian":
+		// apt 命令一律走 pkgmgr：secopsd 的能力集不含 SETUID/SETGID，apt 默认把
+		// 下载方法降权到 _apt 会 setgroups 失败（详见 internal/pkgmgr 包注释）。
 		p.Steps = []InstallStep{
-			{Name: "apt-get update", Cmd: []string{"apt-get", "update"}},
-			{Name: "安装 clamav / clamav-daemon", Cmd: []string{"apt-get", "install", "-y", "clamav", "clamav-daemon"},
+			{Name: "apt-get update", Cmd: pkgmgr.AptUpdate()},
+			{Name: "安装 clamav / clamav-daemon", Cmd: pkgmgr.AptInstall("clamav", "clamav-daemon"),
 				Env: []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"}},
 			sys("clamav-freshclam", true),
 			wait,
@@ -320,7 +323,7 @@ func uninstallSteps(family string) []InstallStep {
 	switch family {
 	case "debian":
 		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
-			Cmd: []string{"apt-get", "remove", "--purge", "-y", "clamav", "clamav-daemon", "clamav-freshclam"}}}
+			Cmd: pkgmgr.AptRemove("clamav", "clamav-daemon", "clamav-freshclam")}}
 	case "rhel", "fedora":
 		return []InstallStep{{Name: "卸载旧版 ClamAV（升级前清理）", IgnoreFailure: true,
 			Cmd: []string{"dnf", "remove", "-y", "clamav", "clamd", "clamav-update"}}}

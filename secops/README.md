@@ -111,8 +111,8 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | JSONL 哈希链审计 + 篡改检测 + 尾部 1MiB 增量恢复 | `internal/audit` | 单测覆盖篡改断链 |
 | 运行期状态持久化：SQLite（WAL + 事务原子替换）、进程锁；旧版 `state.json` 首次读取自动导入并保留 `state.json.migrated` 备份 | `internal/store` `internal/config` | 单测覆盖往返、整体替换、并发读写、旧 JSON 迁移与损坏保护；纯 Go 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 交叉编译通过（见 6.11） |
 | 隔离区：完整元数据、payload 0000、精确还原（chown/权限/mtime）、系统路径强制降级 | `internal/av` | 单测覆盖往返与覆盖保护 |
-| 扫描引擎体检与降级：三态（未安装 / 已装但 clamd 未运行 / 可用）、读 `clamd.conf` LocalSocket 与各家族默认 socket、扫描前自动尝试启动 clamd 并等 socket、起不来降级 `clamscan` 并在结果里写明原因；错误去重截断（clamd 连不上只留一句） | `internal/av/health.go` `internal/av/scan.go` `internal/api/av.go` `web/index.html` | 单测覆盖三态分类、报错摘要/去重、降级触发与参数替换；2026-12-11 dev-122 真机验证三态 + 降级命中 EICAR + `clamdscan` 命中（见 6.18） |
-| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证）；**管理台一键安装**（异步任务 + 阶段进度 + 按 glibc/源版本自动选包管理器或源码构建） | `internal/av/install.go` `internal/av/source.go` `internal/api/av.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断、源码安装步骤与四类安装路径推荐；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9）；Web 端 dry-run/幂等/错误分类有单测，真机点装未跑（见 6.18） |
+| 扫描引擎体检与降级：三态（未安装 / 已装但 clamd 未运行 / 可用）、读 `clamd.conf` LocalSocket 与各家族默认 socket、扫描前自动尝试启动 clamd 并等 socket、起不来降级 `clamscan` 并在结果里写明原因；错误去重截断（clamd 连不上只留一句）；**已装但 clamd 停时主操作改为「启动 clamd」**（`POST /api/v1/av/clamd/start`：起服务 + 等 socket + 复查，被 systemd 条件跳过的单元用 clamd 二进制兜底，见 6.18.8） | `internal/av/health.go` `internal/av/scan.go` `internal/api/av.go` `web/index.html` | 单测覆盖三态分类、报错摘要/去重、降级触发与参数替换；2026-12-11 dev-122 真机验证三态 + 降级命中 EICAR + `clamdscan` 命中 + 界面点「启动 clamd」变为 ready（见 6.18 / 6.18.8） |
+| ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装（apt 统一走 `internal/pkgmgr`，带 `-o APT::Sandbox::User=root`，见 6.18.8）+ freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证）；**管理台一键安装**（异步任务 + 阶段进度 + 按 glibc/源版本自动选包管理器或源码构建） | `internal/av/install.go` `internal/av/source.go` `internal/api/av.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断、源码安装步骤与四类安装路径推荐；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9）；Web 端 dry-run/幂等/错误分类有单测；2026-12-11 用与 secopsd 相同能力集验证 apt 路径（修复前 `exit 100 / Failed to setgroups`，修复后 `update` 成功），见 6.18.8 |
 | 第二引擎与实时监控：YARA webshell 规则（内置 8 条 + 自定义规则目录，编译失败报文件行号，与 ClamAV 命中合并并标注引擎）、LMD 签名更新（`maldet --update-sigs` → 链接进 ClamAV 病毒库 → 重载 clamd，失败按网络/校验/链接/重载分类）、inotify 实时监控（inotifywait、事件合并与队列上限、缺依赖明确提示） | `internal/av/yara.go` `internal/av/lmd.go` `internal/av/realtime.go` `internal/av/engines.go` `internal/api/av.go` `web/index.html` | 单测覆盖 YARA 输出解析/编译错误行号/同目录归并、LMD 统计与链接（含"已在库目录不重复建链"）、节流与丢弃、排除正则、失败分类；2026-12-11 dev-122 真机验证双引擎命中、LMD 签名加载（+51,466 条）、inotify 命中隔离（见 6.19） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
@@ -1446,7 +1446,8 @@ API 级测试）。另：危险正则用静态规则 + Go `regexp` 编译检查�
   `setgroups 65534 failed` → `Method gave invalid 400 URI Failure message` → 安装必失败
   （dev-122 首次点击即复现）。安装命令本身已是 root，因此 debian 家族统一加
   `-o APT::Sandbox::User=root`；已用与 unit 相同能力集的 transient unit 验证：
-  默认沙箱 `rc=100`，加该选项后 `rc=0`。
+  默认沙箱 `rc=100`，加该选项后 `rc=0`。该参数现已抽到 `internal/pkgmgr`
+  （`AptUpdate`/`AptInstall`/`AptRemove`），AV / nftables 装包同样复用，见 6.18.8。
 
 ### 6.17.3 模板表格被裁切
 
@@ -1572,6 +1573,60 @@ fd 跨 mount namespace 传给 clamd 后被判成非普通文件（`--stream` 与
   `clamav-daemon` 已恢复为验证前的 unmasked+inactive，手工起的 clamd 已停止并删除 `/run/clamav`。
 - 未验证：Web 端"点安装"真机跑一遍（包安装要下载病毒库、源码构建约 15 分钟）；其他发行版
   家族装包；`clamd` 跨文件系统/网络盘的 `--stream` 性能。
+
+### 6.18.8 两个线上问题：apt 沙箱降权失败、已装却仍让重装（2026-12-11）
+
+**问题 1：一键安装 3 秒失败 `apt-get update 失败: exit status 100`**
+
+stderr 反复出现 `E: Method gave invalid 400 URI Failure message: Failed to setgroups`、
+`E: Method http has died unexpectedly!`、`E: 子进程 http 返回了一个错误号 (112)`。
+根因与 6.17 fail2ban 那次相同：`secopsd.service` 的 `CapabilityBoundingSet` 刻意不含
+`CAP_SETUID/CAP_SETGID`，apt 把下载方法降权到 `_apt` 时必然 `setgroups` 失败；
+fail2ban 当时在命令里补了 `-o APT::Sandbox::User=root`，AV 的装包路径漏了。
+
+这次不再逐处补参数，而是抽成共用安装器 `internal/pkgmgr`：
+`AptUpdate()` / `AptInstall(pkgs...)` / `AptRemove(pkgs...)` 统一带
+`-o APT::Sandbox::User=root`；AV 包安装、AV 源码构建的编译依赖、fail2ban、nftables
+四处装包全部改走它，单测对三处安装计划强制断言「每条 apt-get 必带该参数」，
+以后再漏会直接挂。其它家族（dnf/zypper/pacman/apk）没有这种降权沙箱，不需要额外参数。
+
+dev-122 实测（用与 `secopsd` 完全相同的 `CapabilityBoundingSet`/`AmbientCapabilities`
+跑 transient unit）：不带参数 `apt-get update` 复现 `Failed to setgroups` + `http has died`；
+带参数 `rc=0`，实际下载 5,251 kB 软件包索引。
+
+**问题 2：已安装却仍显示「一键安装 ClamAV」**
+
+卡片显示「已安装 ClamAV（ClamAV 1.5.4），但 clamd 未运行」，主按钮却是「一键安装」，
+点下去会重新装包（几百 MB 病毒库白下载，还可能打断 freshclam）。现在按状态分派主操作：
+
+| 引擎状态 | 版本 | 主按钮 |
+|----------|------|--------|
+| `not_installed` | - | 「一键安装 ClamAV」/「源码构建 ClamAV 1.4.x」（按推荐路径） |
+| `clamd_down` | ≥ 1.4.x | **「启动 clamd」**（起服务 + 等 socket + 复查） |
+| `clamd_down` | < 1.4.x | 安装/升级（版本不达标才需要装） |
+| `ready` | ≥ 1.4.x | 「已安装可用」禁用；`ready` 但版本不达标且推荐源码构建时给「源码构建 1.4.x（替换当前版本）」 |
+
+- `EngineStatus` 新增 `recommended`（版本是否达到上游推荐 1.4.x），前端据此判断
+  「该启动还是该安装」，不再靠版本字符串自己猜。
+- 新端点 `POST /api/v1/av/clamd/start`（`confirm=true`）：先按发行版服务单元启动
+  （`clamav-src-clamd` / `clamav-daemon` / `clamd@scan` / `clamd`），单元被 systemd 启动
+  条件跳过时再用 `clamd` 二进制兜底：补建 socket 目录并 chown `clamav:clamav`
+  （`/run` 是 tmpfs，重启后目录不存在），用 transient unit `secops-clamd` 驻留；
+  配置没写 `Foreground yes` 时用 `Type=forking`，避免主进程退出时 systemd 把子进程一起收掉。
+  审计 `av.clamd.start`（state / version / socket / 过程说明）。
+- `POST /api/v1/av/install` 的幂等短路扩展：已装且版本达标时，即使 `clamd_down` 也直接返回
+  `already=true` 并提示改用「启动 clamd」，不再重装。
+
+dev-122 实测（2026-12-11）：
+- 停掉 clamd、删掉 `/run/clamav` 后界面显示「已安装 ClamAV（ClamAV 1.5.4），但 clamd 未运行」，
+  提示「已安装 ClamAV（版本达标），无需重复安装」，主按钮为「启动 clamd」；
+- 浏览器点「启动 clamd」→「启动中…」→ 约 5 秒后变为「可用：clamdscan · ClamAV 1.5.4」，
+  「开始扫描」恢复可点；服务单元被条件跳过（缺 `main.cvd`）时走兜底，界面如实回显原因；
+- 随后扫描 EICAR：`engine=clamdscan`、`hits=1`、无错误；审计 `av.clamd.start result:ok`；
+- 停 clamd 时再调 `/av/install`：返回 `already=true` +「请调用 POST /api/v1/av/clamd/start」，
+  不再触发装包。
+- 验证后已停掉兜底 clamd、删除 `/run/clamav` 与临时 Web 实例/脚本，隔离区 0 条；
+  `make check`（dev-122）`CHECK_EXIT=0`。
 
 ---
 

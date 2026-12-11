@@ -42,6 +42,28 @@ func TestPlanInstallFamilies(t *testing.T) {
 	}
 }
 
+// TestDebianAptSandboxDisabled 与 av/fw 同一条纪律：secopsd 的能力集不含
+// SETUID/SETGID，debian 家族的每条 apt-get 都必须关掉 apt 的降权沙箱。
+func TestDebianAptSandboxDisabled(t *testing.T) {
+	p, err := PlanInstallByID("debian")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, s := range p.Steps {
+		if len(s.Cmd) == 0 || s.Cmd[0] != "apt-get" {
+			continue
+		}
+		checked++
+		if !strings.Contains(strings.Join(s.Cmd, " "), "-o APT::Sandbox::User=root") {
+			t.Fatalf("apt 步骤缺少沙箱参数 %q：%v", s.Name, s.Cmd)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("debian 计划里应有 apt-get 步骤")
+	}
+}
+
 func TestPlanInstallUnsupported(t *testing.T) {
 	if _, err := PlanInstallByID("plan9"); err == nil {
 		t.Fatal("未知发行版应报错，而不是猜一个包管理器")

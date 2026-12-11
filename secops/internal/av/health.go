@@ -16,7 +16,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,7 +43,9 @@ type EngineStatus struct {
 	SocketExists  bool   `json:"socket_exists"`
 	DatabaseReady bool   `json:"database_ready"`
 	DatabaseDir   string `json:"database_dir,omitempty"`
-	Message       string `json:"message"`
+	// Recommended 表示已装版本是否达到上游推荐（1.4.x）；false 时界面应给"安装/升级"而不是"启动 clamd"。
+	Recommended bool   `json:"recommended"`
+	Message     string `json:"message"`
 }
 
 // DatabaseReady 对外暴露病毒库是否就绪（install 自检与管理台都用它）。
@@ -127,7 +132,7 @@ func Status() EngineStatus {
 	}
 	if v, raw, err := DetectInstalledVersion(); err == nil {
 		st.Version = raw
-		_ = v
+		st.Recommended = v.IsRecommended()
 	}
 	switch {
 	case clamdscan == "" && clamscan == "":
@@ -211,6 +216,153 @@ func tryStartClamd(wait time.Duration) (unit, out string) {
 		time.Sleep(500 * time.Millisecond)
 	}
 	return unit, out
+}
+
+// directClamdUnit 是"发行版服务单元起不来时用 clamd 二进制兜底"的 transient unit 名。
+const directClamdUnit = "secops-clamd"
+
+// StartClamd 把 clamd 拉起来并等到 socket 出现，供管理台「启动 clamd」按钮使用。
+//
+// 先走发行版服务单元（与扫描前自动启动同一套）；单元被 systemd 启动条件跳过时
+// （Ubuntu 的 clamav-daemon 要求 /var/lib/clamav/main.cvd，而 ClamAV 1.4+ 已不再
+// 分发 main 库），再直接用 clamd 二进制拉起：补建 socket 目录，用 transient unit
+// 驻留（secopsd 重启不会带走它）。返回新的体检结果与人能看懂的过程说明。
+func StartClamd(wait time.Duration) (EngineStatus, string, error) {
+	if wait <= 0 {
+		wait = 30 * time.Second
+	}
+	var notes []string
+	unit, out := tryStartClamd(wait)
+	if existingSocket() != "" {
+		if unit != "" {
+			notes = append(notes, "已启动服务 "+unit)
+		}
+		return Status(), strings.Join(notes, "；"), nil
+	}
+	switch {
+	case unit != "":
+		notes = append(notes, "已尝试启动服务 "+unit+"，但未等到 socket")
+	case out != "":
+		notes = append(notes, "服务启动未成功："+firstLine(out))
+	default:
+		notes = append(notes, "没有可启动的 clamd 服务单元")
+	}
+
+	out2, derr := startClamdDirect(wait)
+	if derr != nil {
+		if s := strings.TrimSpace(out2); s != "" {
+			notes = append(notes, firstLine(s))
+		}
+		notes = append(notes, derr.Error())
+		return Status(), strings.Join(notes, "；"), fmt.Errorf("%s", strings.Join(notes, "；"))
+	}
+	st := Status()
+	if st.State != StateReady {
+		notes = append(notes, "clamd 已拉起，但引擎仍不可用："+st.Message)
+		return st, strings.Join(notes, "；"), fmt.Errorf("%s", strings.Join(notes, "；"))
+	}
+	notes = append(notes, "已直接拉起 clamd（transient unit "+directClamdUnit+"）并等到了 socket")
+	return st, strings.Join(notes, "；"), nil
+}
+
+// startClamdDirect 绕过被条件跳过的发行版单元，直接用 clamd 二进制启动。
+func startClamdDirect(wait time.Duration) (string, error) {
+	bin := clamdBinary()
+	if bin == "" {
+		return "", fmt.Errorf("找不到 clamd 可执行文件")
+	}
+	conf := clamdConfPath()
+	if conf == "" {
+		return "", fmt.Errorf("找不到 clamd.conf，无法直接启动 clamd")
+	}
+	var log strings.Builder
+	// clamd 会先降权到 clamav 再创建 socket 目录；/run 是 tmpfs，重启后目录不在了。
+	if sock := parseLocalSocket(conf); sock != "" {
+		dir := filepath.Dir(sock)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return log.String(), fmt.Errorf("创建 socket 目录 %s 失败: %v", dir, err)
+		}
+		if u, err := user.Lookup("clamav"); err == nil {
+			uid, _ := strconv.Atoi(u.Uid)
+			gid, _ := strconv.Atoi(u.Gid)
+			_ = os.Chown(dir, uid, gid)
+		}
+	}
+	args := append([]string{bin}, "--config-file="+conf)
+	if _, err := exec.LookPath("systemd-run"); err == nil {
+		cmdArgs := []string{"systemd-run", "--unit", directClamdUnit, "--collect",
+			"--description", "secops: clamd (fallback)"}
+		if !clamdForeground(conf) {
+			// 发行版默认让 clamd 自己 fork；transient unit 用 Type=forking 才不会
+			// 在主进程退出时把子进程一起收掉（KillMode=control-group）。
+			cmdArgs = append(cmdArgs, "--property=Type=forking", "--property=GuessMainPID=yes")
+		}
+		cmdArgs = append(cmdArgs, args...)
+		// 上一次残留的失败单元会让同名 run 直接报错，先清掉。
+		_ = exec.Command("systemctl", "reset-failed", directClamdUnit).Run()
+		out, err := exec.Command(cmdArgs[0], cmdArgs[1:]...).CombinedOutput()
+		log.WriteString(strings.TrimSpace(string(out)))
+		if err != nil {
+			return log.String(), fmt.Errorf("systemd-run 启动 clamd 失败: %v", err)
+		}
+	} else {
+		cmd := exec.Command(args[0], args[1:]...)
+		if err := cmd.Start(); err != nil {
+			return log.String(), fmt.Errorf("直接启动 clamd 失败: %v", err)
+		}
+		fmt.Fprintf(&log, "非 systemd 环境：已在后台启动 clamd（pid %d）", cmd.Process.Pid)
+	}
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		if existingSocket() != "" {
+			return log.String(), nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return log.String(), fmt.Errorf("clamd 已拉起，但 %s 内没等到 socket", wait)
+}
+
+// clamdBinary 返回可用于直接启动的 clamd：源码版在 sbin 下（不在 PATH 里）。
+func clamdBinary() string {
+	for _, p := range []string{
+		filepath.Join(sourcePrefix, "sbin", "clamd"),
+		"/usr/sbin/clamd",
+		"/usr/local/sbin/clamd",
+	} {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("clamd"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// clamdConfPath 返回第一个存在的 clamd.conf（顺序与 socketCandidates 一致）。
+func clamdConfPath() string {
+	for _, conf := range []string{
+		sourceClamdConf(), "/etc/clamav/clamd.conf", "/etc/clamd.conf", "/etc/clamd.d/scan.conf",
+	} {
+		if conf == "" {
+			continue
+		}
+		if st, err := os.Stat(conf); err == nil && !st.IsDir() {
+			return conf
+		}
+	}
+	return ""
+}
+
+var reClamdForeground = regexp.MustCompile(`(?mi)^\s*Foreground\s+(yes|true|1)\s*$`)
+
+// clamdForeground 判断 clamd.conf 是否要求前台运行（决定 transient unit 的类型）。
+func clamdForeground(conf string) bool {
+	b, err := os.ReadFile(conf)
+	if err != nil {
+		return false
+	}
+	return reClamdForeground.Match(b)
 }
 
 // SelectEngine 决定本次扫描用哪个引擎：

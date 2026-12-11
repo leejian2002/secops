@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"secops/internal/pkgmgr"
 )
 
 const (
@@ -346,7 +348,7 @@ func (j *sourceJob) depInstallCmd() []string {
 	pkgs := sourceBuildPackages[j.family]
 	switch j.family {
 	case "debian":
-		return append([]string{"apt-get", "install", "-y"}, pkgs...)
+		return pkgmgr.AptInstall(pkgs...)
 	case "rhel", "fedora":
 		return append([]string{"dnf", "install", "-y"}, pkgs...)
 	case "suse":
@@ -389,7 +391,8 @@ func (j *sourceJob) ensureDeps() (string, error) {
 	}
 	var log strings.Builder
 	if j.family == "debian" {
-		out, _ := j.run(10*time.Minute, []string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "update")
+		update := pkgmgr.AptUpdate()
+		out, _ := j.run(10*time.Minute, []string{"DEBIAN_FRONTEND=noninteractive"}, update[0], update[1:]...)
 		log.WriteString(out)
 	}
 	out, err := j.run(20*time.Minute, []string{"DEBIAN_FRONTEND=noninteractive"}, cmd[0], cmd[1:]...)

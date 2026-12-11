@@ -21,13 +21,38 @@ func hasCmd(p InstallPlan, bin string, args ...string) bool {
 	return false
 }
 
+// TestDebianAptSandboxDisabled 防回归：secopsd 的能力集不含 SETUID/SETGID，
+// debian 家族每条 apt-get（含卸载）都必须带 -o APT::Sandbox::User=root，
+// 否则一键安装会在 "Failed to setgroups" 上以 exit 100 失败。
+func TestDebianAptSandboxDisabled(t *testing.T) {
+	p, err := PlanInstall(Distro{ID: "ubuntu", Family: "debian"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := append([]InstallStep{}, p.Steps...)
+	steps = append(steps, uninstallSteps("debian")...)
+	checked := 0
+	for _, s := range steps {
+		if len(s.Cmd) == 0 || s.Cmd[0] != "apt-get" {
+			continue
+		}
+		checked++
+		if !strings.Contains(strings.Join(s.Cmd, " "), "-o APT::Sandbox::User=root") {
+			t.Fatalf("apt 步骤缺少沙箱参数 %q：%v", s.Name, s.Cmd)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("debian 计划里应有 apt-get 步骤")
+	}
+}
+
 func TestPlanInstallFamilies(t *testing.T) {
 	cases := []struct {
 		family string
 		bin    string
 		args   []string
 	}{
-		{"debian", "apt-get", []string{"install", "-y", "clamav", "clamav-daemon"}},
+		{"debian", "apt-get", []string{"install", "-y", "-o", "APT::Sandbox::User=root", "clamav", "clamav-daemon"}},
 		{"rhel", "dnf", []string{"install", "-y", "clamav", "clamd", "clamav-update"}},
 		{"fedora", "dnf", []string{"install", "-y", "clamav", "clamd", "clamav-update"}},
 		{"suse", "zypper", []string{"--non-interactive", "install", "clamav"}},

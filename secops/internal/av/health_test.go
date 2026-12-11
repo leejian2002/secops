@@ -10,6 +10,34 @@ import (
 	"secops/internal/distro"
 )
 
+// TestClamdForegroundParsing 决定兜底启动用什么 systemd 类型：clamd 自己 fork
+// 时必须 Type=forking，否则主进程退出时 systemd 会连同子进程一起收掉。
+func TestClamdForegroundParsing(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"source", "Foreground yes\nLocalSocket /run/clamav/clamd-src.ctl\n", true},
+		{"distro", "Foreground false\nLocalSocket /var/run/clamav/clamd.ctl\n", false},
+		{"commented", "#Foreground yes\n", false},
+		{"absent", "LogFile /var/log/clamav/clamd.log\n", false},
+	}
+	for _, c := range cases {
+		p := filepath.Join(dir, c.name+".conf")
+		if err := os.WriteFile(p, []byte(c.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := clamdForeground(p); got != c.want {
+			t.Fatalf("%s: clamdForeground=%v，期望 %v", c.name, got, c.want)
+		}
+	}
+	if clamdForeground(filepath.Join(dir, "missing.conf")) {
+		t.Fatal("配置文件读不到时应按后台 fork 处理")
+	}
+}
+
 // TestSummarizeEngineOutputCollapsesClamdError 复现用户看到的那一屏重复报错：
 // clamd 不在时，clamdscan 对每个文件都打一遍 "Could not connect to clamd ..."。
 func TestSummarizeEngineOutputCollapsesClamdError(t *testing.T) {

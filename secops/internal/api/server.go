@@ -173,6 +173,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/av/scan/status", s.auth(s.handleAVScanStatus))
 	mux.HandleFunc("/api/v1/av/install", s.auth(s.handleAVInstall))
 	mux.HandleFunc("/api/v1/av/install/status", s.auth(s.handleAVInstallStatus))
+	mux.HandleFunc("/api/v1/av/clamd/start", s.auth(s.handleAVClamdStart))
 	mux.HandleFunc("/api/v1/av/lmd/update", s.auth(s.handleAVLMDUpdate))
 	mux.HandleFunc("/api/v1/av/lmd/status", s.auth(s.handleAVLMDStatus))
 	mux.HandleFunc("/api/v1/av/quarantine", s.auth(s.handleQuarantine))

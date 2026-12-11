@@ -112,6 +112,23 @@ func TestAVInstallDryRun(t *testing.T) {
 	}
 }
 
+// TestAVClamdStartConfirmGate 「启动 clamd」会拉起系统服务，缺 confirm 必须在
+// 碰系统之前就 400；GET 也不允许。
+func TestAVClamdStartConfirmGate(t *testing.T) {
+	s := newSettingsTestServer(t)
+	rec := postJSON(t, s.handleAVClamdStart, `{}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺少 confirm 应 400，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "confirm") {
+		t.Fatalf("应提示需要 confirm=true：%s", rec.Body.String())
+	}
+	get := getJSON(t, s.handleAVClamdStart, "/api/v1/av/clamd/start")
+	if get.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET 应 405，实际 %d", get.Code)
+	}
+}
+
 func TestAVInstallStatusEmpty(t *testing.T) {
 	s := newSettingsTestServer(t)
 	rec := getJSON(t, s.handleAVInstallStatus, "/api/v1/av/install/status")
