@@ -1,0 +1,21 @@
+{
+  "name": "get_console_message",
+  "description": "Gets a console message by its ID. You can get all messages by calling list_console_messages.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "msgid": {
+        "type": "number",
+        "description": "The msgid of a console message on the page from the listed console messages"
+      }
+    },
+    "required": [
+      "pageId",
+      "msgid"
+    ]
+  }
+}

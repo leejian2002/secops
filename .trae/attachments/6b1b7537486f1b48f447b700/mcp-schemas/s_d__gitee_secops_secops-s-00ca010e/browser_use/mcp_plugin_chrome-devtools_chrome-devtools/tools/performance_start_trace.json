@@ -1,0 +1,34 @@
+{
+  "name": "performance_start_trace",
+  "description": "Start a performance trace on the target webpage. Use to find frontend performance issues, Core Web Vitals (LCP, INP, CLS), and improve page load speed.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "reload": {
+        "default": true,
+        "description": "Determines if, once tracing has started, the target page should be automatically reloaded. Navigate the page to the right URL using the navigate_page tool BEFORE starting the trace if reload or autoStop is set to true.",
+        "type": "boolean"
+      },
+      "autoStop": {
+        "default": true,
+        "description": "Determines if the trace recording should be automatically stopped.",
+        "type": "boolean"
+      },
+      "ignoreCache": {
+        "description": "Whether to bypass the HTTP cache when reloading the page, to measure a cold page load. Only applies if reload is true. Active network mocks always disable the page HTTP cache.",
+        "type": "boolean"
+      },
+      "filePath": {
+        "description": "The absolute file path, or a file path relative to the current working directory, to save the raw trace data. For example, trace.json.gz (compressed) or trace.json (uncompressed).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "name": "Schedule",
+  "description": "Manage scheduled tasks (create/update/pause/resume/delete/list/get/trigger).\n\nIMPORTANT CONSTRAINTS:\n- Recurring tasks use trigger_type=\"cron\" and cron_expression. One-time tasks use trigger_type=\"once\" and a future RFC3339 run_at with UTC offset; convert relative delays from the original request time. Never send both time fields or approximate once with annual cron.\n- reuse_session is create-only: numeric 1 (default) creates and reuses a dedicated task session; 0 creates a new session per execution. This does not reuse the current conversation. Execution location follows the session environment, not run_target or schedule_target.\n- notify_trae_bot is create-only: numeric 1 (default, including when omitted) sends scheduled task results to the user's personal assistant for follow-up and user notification; 0 disables this delivery. Omit both create-only options on all other actions.\n- For content-only updates omit trigger_type, run_at, cron_expression and timezone. To reschedule, send the new trigger_type and matching time field. Resume does not revive completed or expired one-time tasks; reschedule them with a future run_at. `trigger` runs an existing recurring task now: reuse its task session when `reuse_session=1`, or start a new session when `reuse_session=0`. It does not create a new scheduled task.\n- Clear create/update requests need no repeated confirmation; only delete follows tool confirmation. Saving does not run the workload now. Query state before retrying an unknown write; never create or copy tasks during an unattended scheduled run.\n- The cron_expression field follows standard 5-field Unix Cron format (minute hour day month weekday). Second-level granularity is NOT supported. Schedules that cannot be expressed in standard 5-field cron (e.g., \"every two weeks\", \"biweekly\", \"the third Friday of each month\", \"every other Wednesday\") are NOT supported — inform the user instead of generating an incorrect expression.\n- The scheduled_task_id and timezone fields are internal technical parameters. NEVER expose or mention them to the user. When referring to time, you may omit timezone information.\n\nWHEN CREATING A TASK:\n1. Required fields: message and exactly one of cron_expression or run_at, matching trigger_type.\n2. The message field must be clear, specific, and actionable. If any part is ambiguous — such as unclear input sources, unspecified output file formats (e.g. md vs doc), or vague instructions — you MUST ask the user to clarify before creating the task.\n3. If the user's task references a specific skill or MCP tool, you MUST verify that the dependency is available and functional before creating the task.\n4. The user's local timezone is Asia/Shanghai.\n\nWHEN QUERYING TASKS:\n- If the scheduled_task_id is NOT available in the context, first call 'list' action to locate the target task, then call 'get' action with the scheduled_task_id to retrieve detailed execution history if needed.\n",
+  "arguments": {
+    "properties": {
+      "action": {
+        "description": "operation, one of 'create'(default), 'update', 'pause', 'resume', 'delete', 'list', 'get', 'trigger'",
+        "enum": [
+          "create",
+          "update",
+          "pause",
+          "resume",
+          "delete",
+          "list",
+          "get",
+          "trigger"
+        ],
+        "type": "string"
+      },
+      "cron_expression": {
+        "description": "cron expression, e.g. '0 0 * * *' for daily at midnight. Must respect the frequency limit defined above.",
+        "type": "string"
+      },
+      "message": {
+        "description": "the task content that will be executed upon scheduled time. Write this from the user's perspective — describe clearly and specifically what the user wants to accomplish, as if the user is giving instructions directly. Include all necessary context, targets, and expected outcomes.",
+        "type": "string"
+      },
+      "name": {
+        "description": "name of the scheduled task",
+        "type": "string"
+      },
+      "notify_trae_bot": {
+        "description": "Create-only: 1 (default, including when omitted) sends scheduled task results to the user's personal assistant for follow-up and user notification; 0 disables this delivery.",
+        "enum": [
+          0,
+          1
+        ],
+        "type": "integer"
+      },
+      "reuse_session": {
+        "description": "Create only. 1 (default) creates and reuses a dedicated task session, not the current conversation; 0 creates a new session per run.",
+        "enum": [
+          0,
+          1
+        ],
+        "type": "integer"
+      },
+      "run_at": {
+        "description": "Future RFC3339 time with UTC offset for once; mutually exclusive with cron_expression.",
+        "type": "string"
+      },
+      "scheduled_task_id": {
+        "description": "id of the scheduled task (required for update/pause/resume/delete/get/trigger)",
+        "type": "string"
+      },
+      "timezone": {
+        "description": "timezone for the schedule, e.g. 'Asia/Shanghai'. Defaults to empty.",
+        "type": "string"
+      },
+      "trigger_type": {
+        "description": "Set on create or explicit rescheduling; omit for content-only updates.",
+        "enum": [
+          "cron",
+          "once"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  }
+}

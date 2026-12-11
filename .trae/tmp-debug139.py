@@ -1,0 +1,10 @@
+import socket, paramiko
+print("resolve:", socket.gethostbyname("192.168.2.139"))
+c = paramiko.SSHClient()
+c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+c.connect("192.168.2.139", username="xunmu", password="1", timeout=15, banner_timeout=15, auth_timeout=15)
+print("peername:", c.get_transport().getpeername())
+i, o, e = c.exec_command("hostname; cat /etc/machine-id; grep PRETTY /etc/os-release; df -h / | tail -1")
+print(o.read().decode())
+print("ERR:", e.read().decode())
+c.close()

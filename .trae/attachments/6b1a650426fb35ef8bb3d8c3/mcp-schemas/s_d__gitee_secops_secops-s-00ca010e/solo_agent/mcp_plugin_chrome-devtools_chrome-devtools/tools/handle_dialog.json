@@ -1,0 +1,29 @@
+{
+  "name": "handle_dialog",
+  "description": "If a browser dialog was opened, use this command to handle it",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "accept",
+          "dismiss"
+        ],
+        "description": "Whether to dismiss or accept the dialog"
+      },
+      "promptText": {
+        "description": "Optional prompt text to enter into the dialog.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pageId",
+      "action"
+    ]
+  }
+}

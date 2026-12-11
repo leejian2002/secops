@@ -1,0 +1,28 @@
+{
+  "name": "list_apps",
+  "description": "List Windows apps by reported running status. Start with scope='running'; if the target is absent and needs launching, query scope='not_running'. The default 'all' combines both groups. Includes native windowId lines when available; if window enumeration is unavailable, returns the app directory with a status message. Use includeWindowIds=false only for directory-only queries. Use pid/windowId with get_app_state to inspect a running app, or app_id with launch_app to start one.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "scope": {
+        "description": "Windows CUA only. running: apps reported as running; not_running: installed entries not reported as running; all: both groups (default). not_running skips windows and may include apps with background or tray processes.",
+        "type": "string",
+        "enum": [
+          "running",
+          "not_running",
+          "all"
+        ]
+      },
+      "includeWindowIds": {
+        "description": "Include native windowId lines for running apps when available. Useful before calling get_app_state with a specific windowId. Defaults to true; keep enabled before observing even a single window. Use false for directory-only queries.",
+        "type": "boolean"
+      },
+      "windowLimit": {
+        "description": "Maximum windowId lines to list per app when includeWindowIds=true. Defaults to 5. Set a larger value to show more windows.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100
+      }
+    }
+  }
+}

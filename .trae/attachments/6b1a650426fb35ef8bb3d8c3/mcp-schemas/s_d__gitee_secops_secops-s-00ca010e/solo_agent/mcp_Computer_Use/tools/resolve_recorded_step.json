@@ -1,0 +1,44 @@
+{
+  "name": "resolve_recorded_step",
+  "description": "Windows-only, read-only Record & Replay bridge. Validates a finalized replay plan, observes the explicitly targeted app, and resolves one recorded selector to standard Computer Use arguments. It never performs the action. Call the returned existing Computer Use tool next, then call verify_recorded_step with the one-time token.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "replay_plan_path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 32768,
+        "description": "Absolute canonical path to finalized-session/generated-skill/replay-plan.json."
+      },
+      "step": {
+        "type": "integer",
+        "maximum": 9007199254740991,
+        "description": "1-based replay action step."
+      },
+      "input_values": {
+        "description": "Runtime values for required replay inputs. Values are hashed in memory and are not added to the replay plan.",
+        "type": "object"
+      },
+      "app": {
+        "description": "Explicit running Windows app name or app_id. Must identify the same app during resolve and verify.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      },
+      "pid": {
+        "description": "Explicit PID of the running Windows app. Preferred when available.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "windowId": {
+        "description": "Explicit live Windows windowId from get_app_state. This is not a recorded window id.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "replay_plan_path",
+      "step"
+    ]
+  }
+}

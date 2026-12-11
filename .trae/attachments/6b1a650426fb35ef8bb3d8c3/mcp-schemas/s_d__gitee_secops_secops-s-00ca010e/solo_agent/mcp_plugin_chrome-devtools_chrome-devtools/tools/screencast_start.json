@@ -1,0 +1,20 @@
+{
+  "name": "screencast_start",
+  "description": "Starts recording a screencast (video) of the target page.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "filePath": {
+        "description": "Output file path (.mp4). Uses mkdtemp to generate a unique path if not provided.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}

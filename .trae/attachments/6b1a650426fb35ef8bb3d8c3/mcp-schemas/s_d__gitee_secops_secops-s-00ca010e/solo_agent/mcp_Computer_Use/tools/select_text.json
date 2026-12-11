@@ -1,0 +1,47 @@
+{
+  "name": "select_text",
+  "description": "Select text within an element, or position the cursor before/after the target text.\nUse prefix/suffix to disambiguate when the target text appears multiple times. Each input tries background first. With host permission, a confirmed no-input refusal permits one internal temporary foreground attempt, followed by restoration of prior focus. Delivery mode is not a tool parameter; do not retry partial or unconfirmed input.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state). Required on Windows.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "element_id": {
+        "description": "Element id from get_app_state (element_index, e.g. '42')",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      },
+      "text": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 65536,
+        "description": "The exact text to locate and select"
+      },
+      "selection": {
+        "description": "Selection mode: 'text' (default) selects the text, 'cursor_before'/'cursor_after' places cursor",
+        "type": "string",
+        "enum": [
+          "text",
+          "cursor_before",
+          "cursor_after"
+        ]
+      },
+      "prefix": {
+        "description": "Text before the target for disambiguation",
+        "type": "string"
+      },
+      "suffix": {
+        "description": "Text after the target for disambiguation",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pid",
+      "element_id",
+      "text"
+    ]
+  }
+}

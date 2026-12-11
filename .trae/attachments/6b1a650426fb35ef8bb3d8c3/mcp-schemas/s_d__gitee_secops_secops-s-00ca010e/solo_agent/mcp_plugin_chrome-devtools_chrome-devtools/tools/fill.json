@@ -1,0 +1,30 @@
+{
+  "name": "fill",
+  "description": "Type text into an input, text area or select an option from a <select> element.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "uid": {
+        "type": "string",
+        "description": "The uid of an element on the page from the page content snapshot"
+      },
+      "value": {
+        "type": "string",
+        "description": "The value to fill in. \"true\" or \"false\" for checkboxes and toggles, \"true\" for radio buttons."
+      },
+      "includeSnapshot": {
+        "description": "Whether to include a snapshot in the response. Default is false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pageId",
+      "uid",
+      "value"
+    ]
+  }
+}

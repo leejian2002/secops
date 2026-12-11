@@ -1,0 +1,25 @@
+{
+  "name": "press_key",
+  "description": "Press a key or key combination. Use this when other input methods like fill() cannot be used (e.g., keyboard shortcuts, navigation keys, or special key combinations). Note: On macOS, native <select> elements cannot be operated with ArrowDown/Enter via press_key; use fill() on the combobox or click() on the option instead.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "key": {
+        "description": "A key or a combination (e.g., \"Enter\", \"Control+A\", \"Control++\", \"Control+Shift+R\"). Modifiers: Control, Shift, Alt, Meta",
+        "type": "string"
+      },
+      "includeSnapshot": {
+        "description": "Whether to include a snapshot in the response. Default is false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pageId",
+      "key"
+    ]
+  }
+}

@@ -914,8 +914,10 @@ func readRealtimeFromDaemon(sock string) (av.RealtimeStatus, error) {
 			return d.DialContext(ctx, "unix", sock)
 		},
 	}
-	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
-	resp, err := client.Get("http://unix/api/v1/av/status")
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	// Host 用 localhost（与 curl --unix-socket 一致）；写死 "unix" 时某些
+	// 中间层会等不到响应头。
+	resp, err := client.Get("http://localhost/api/v1/av/status")
 	if err != nil {
 		return av.RealtimeStatus{}, fmt.Errorf("连接 daemon 失败: %v", err)
 	}

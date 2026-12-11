@@ -1,0 +1,43 @@
+{
+  "name": "perform_action",
+  "description": "Perform one of invoke, toggle, select, expand, collapse or set_value for the requested effect on an observed control. Use its exposed capabilities, or the action-label notice when display settings hide a label. The tool checks live Pattern support; do not perform unrelated actions to discover capabilities. set_value requires a string value (including an empty string).\n\nUse element_id from the latest get_app_state for the selected window. IDs are snapshot-bound; refresh get_app_state after window identity or UI changes, or a stale-observation error. Window move, resize or DPI changes alone do not require another observation for these semantic actions while the same target remains valid; coordinate actions still require current screenshot geometry.\n\nA dispatched invoke does not confirm its UI effect. Stable controls whose next action is already determined may be batched, then verified. If the call fails or the next target depends on its effect, inspect current state with get_app_state before deciding whether to retry or use another action. A parameter rejection that explicitly says the current observation remains valid permits correcting that argument without re-observing. Do not automatically repeat an uncertain action. Each input tries background first. With host permission, a confirmed no-input refusal permits one internal temporary foreground attempt, followed by restoration of prior focus. Delivery mode is not a tool parameter; do not retry partial or unconfirmed input.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state). Preferred on Windows.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "description": "Target app name. Optional on Windows when pid or previous get_app_state context is available.",
+        "type": "string"
+      },
+      "element_id": {
+        "description": "Element id from UI tree (e.g. '42')",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      },
+      "action": {
+        "description": "One of invoke, toggle, select, expand, collapse, set_value for the observed control. Follow the action-label notice if display settings hide a capability; native support is checked before dispatch. set_value requires value.",
+        "type": "string",
+        "enum": [
+          "invoke",
+          "toggle",
+          "select",
+          "expand",
+          "collapse",
+          "set_value"
+        ]
+      },
+      "value": {
+        "description": "Required for set_value only; empty string is accepted.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "element_id",
+      "action"
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "clipboard",
+  "description": "Write literal text to the system clipboard, replacing its contents and leaving the text there. To insert it into an editor, focus the intended control, then use press_key with its exact pid/windowId and Ctrl+V. Verify the editor value and required application state afterwards. This tool does not paste or restore the previous clipboard.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "action",
+      "text"
+    ]
+  }
+}

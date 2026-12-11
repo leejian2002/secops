@@ -1,0 +1,84 @@
+{
+  "name": "GenerateVideo",
+  "description": "Generate a video from a text prompt and optional local image or video references, then save the generated MP4 to a local path.\n\nWrite the prompt as a precise directing instruction. A strong prompt normally specifies: subject, detailed actions, scene and environment, lighting and color tone, camera movement, visual style and quality, and explicit constraints. For a multi-shot video, describe shots in chronological order as \"Shot 1\", \"Shot 2\", and so on. Prefer concrete, continuous actions and use at most one camera movement per shot. Avoid forcing exact per-shot timestamps unless the user explicitly requires them.\n\nLanguage handling: Follow any output language explicitly requested by the user. Otherwise, use the primary language of the user's current request in the directing prompt, and require any generated speech, narration, lyrics, subtitles, captions, or intentionally generated visible text to use that language. Do not add speech or text solely to satisfy this rule.\n\nReference files are positional: the first item in image_paths is <image 1> (or <图片1> in a Chinese prompt), the first item in video_paths is <video 1> (or <视频1>), and so on. Make those references explicit in the prompt:\n- To reuse a subject, scene, style, action, camera movement, or sound, say what to reference from the corresponding <image N>/<video N>.\n- To edit an input video, say \"strictly edit <video N>\" and describe only the intended changes; do not phrase the source video as a general reference.\n- To extend an input video, say whether to extend <video N> forward or backward and describe the continuation while preserving subject, narrative, visual style, and audio continuity.\n\nDo not invent local reference paths. Use only paths supplied by the user or obtained from prior tool results. Use file_path for the destination; the client appends .mp4 when it has no extension. The returned result contains the actual saved local path.\n\nIf GenerateVideo reports that the per-request call limit has been reached, do not retry GenerateVideo in the same user turn. Explain that the video-generation allowance for this turn has been used, and ask the user to send a new request to reset the allowance before another GenerateVideo call can be submitted.\n\nDo not call GenerateVideo in parallel with another GenerateVideo call. GenerateVideo calls must be executed one at a time.\n",
+  "arguments": {
+    "properties": {
+      "duration": {
+        "default": 5,
+        "description": "Output duration in seconds. When set to -1, the default duration is used; otherwise, use an integer from 4 through 15.",
+        "enum": [
+          -1,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "type": "integer"
+      },
+      "file_path": {
+        "description": "Destination local path. The client appends .mp4 only when the path has no extension.",
+        "minLength": 1,
+        "type": "string"
+      },
+      "image_paths": {
+        "default": [],
+        "description": "Local image reference paths. They are processed in array order before video references.",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 9,
+        "type": "array"
+      },
+      "prompt": {
+        "description": "The directing prompt for video generation. Apply the language-handling rule in the tool description. Explicitly map referenced materials to their positions in image_paths and video_paths.",
+        "minLength": 1,
+        "type": "string"
+      },
+      "ratio": {
+        "default": "adaptive",
+        "description": "Output video aspect ratio.",
+        "enum": [
+          "16:9",
+          "4:3",
+          "1:1",
+          "3:4",
+          "9:16",
+          "21:9",
+          "adaptive"
+        ],
+        "type": "string"
+      },
+      "resolution": {
+        "default": "720p",
+        "description": "Output video resolution.",
+        "enum": [
+          "480p",
+          "720p"
+        ],
+        "type": "string"
+      },
+      "video_paths": {
+        "default": [],
+        "description": "Local MP4 or MOV reference paths. They are processed in array order after image references.",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 3,
+        "type": "array"
+      }
+    },
+    "required": [
+      "prompt",
+      "file_path"
+    ],
+    "type": "object"
+  }
+}

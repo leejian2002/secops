@@ -1,0 +1,25 @@
+{
+  "name": "resolve_devtools_comment",
+  "description": "Append an agent reply to a DevTools comment thread and mark it as resolved.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "threadId": {
+        "type": "string",
+        "description": "The unique identifier of the comment thread to resolve (e.g. \"comment-1\")."
+      },
+      "replyText": {
+        "description": "Optional reply explanation from the AI agent to append to the resolved comment thread.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pageId",
+      "threadId"
+    ]
+  }
+}

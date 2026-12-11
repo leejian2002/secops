@@ -1,0 +1,16 @@
+{
+  "name": "launch_app",
+  "description": "Launch an app by app_id (from list_apps) and return its pid. Use this when list_apps shows an app is not running (no pid). After launching, use the returned pid with get_app_state to interact.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "app": {
+        "type": "string",
+        "description": "Exact app_id returned by list_apps, verified absolute executable path, or packaged app AUMID."
+      }
+    },
+    "required": [
+      "app"
+    ]
+  }
+}

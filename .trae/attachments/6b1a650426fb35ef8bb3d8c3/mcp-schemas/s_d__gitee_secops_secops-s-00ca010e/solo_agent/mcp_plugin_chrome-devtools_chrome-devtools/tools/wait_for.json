@@ -1,0 +1,36 @@
+{
+  "name": "wait_for",
+  "description": "Wait for the specified text to appear on the selected page. By default, hidden text is also matched. Set visible to true to wait until the matched text is visible.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "text": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Non-empty list of texts. Resolves when any value matches an accessible name exactly or is a substring of DOM text. Matching is case-sensitive. DOM text preserves spaces and newlines, unlike snapshot text which may normalize whitespace. Use the original whitespace or a shorter distinctive substring."
+      },
+      "timeout": {
+        "description": "Maximum wait time in milliseconds. If set to 0, the default timeout will be used.",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      },
+      "visible": {
+        "description": "If true, wait until the matching text is visible. By default, hidden text also counts.",
+        "default": false,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pageId",
+      "text"
+    ]
+  }
+}

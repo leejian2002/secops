@@ -1,0 +1,26 @@
+{
+  "name": "search_users",
+  "description": "Search users on Gitee",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "page": {
+        "default": 1,
+        "description": "Page number",
+        "type": "number"
+      },
+      "per_page": {
+        "default": 20,
+        "description": "Number of results per page",
+        "type": "number"
+      },
+      "q": {
+        "description": "Search keywords",
+        "type": "string"
+      }
+    },
+    "required": [
+      "q"
+    ]
+  }
+}

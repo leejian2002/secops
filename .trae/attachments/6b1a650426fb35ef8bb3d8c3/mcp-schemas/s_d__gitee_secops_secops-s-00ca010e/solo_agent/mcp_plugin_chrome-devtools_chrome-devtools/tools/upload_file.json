@@ -1,0 +1,34 @@
+{
+  "name": "upload_file",
+  "description": "Upload a file through a provided element.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "uid": {
+        "type": "string",
+        "description": "The uid of the file input element or an element that will open file chooser on the page from the page content snapshot"
+      },
+      "filePaths": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "One or more files paths to upload. File paths have to be local to the browser instance (not the MCP)."
+      },
+      "includeSnapshot": {
+        "description": "Whether to include a snapshot in the response. Default is false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pageId",
+      "uid",
+      "filePaths"
+    ]
+  }
+}

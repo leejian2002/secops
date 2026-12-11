@@ -1,0 +1,25 @@
+{
+  "name": "type_text",
+  "description": "Type text using keyboard into a previously focused input",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "text": {
+        "type": "string",
+        "description": "The text to type"
+      },
+      "submitKey": {
+        "description": "Optional key to press after typing. E.g., \"Enter\", \"Tab\", \"Escape\"",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pageId",
+      "text"
+    ]
+  }
+}

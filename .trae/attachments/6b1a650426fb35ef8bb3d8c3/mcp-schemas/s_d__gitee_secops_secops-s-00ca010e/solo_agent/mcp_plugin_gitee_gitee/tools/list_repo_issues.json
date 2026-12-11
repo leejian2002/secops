@@ -1,0 +1,95 @@
+{
+  "name": "list_repo_issues",
+  "description": "List all issues in a repository",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "created_at": {
+        "description": "Issue creation time in format: 2006-01-02T15:04:05Z",
+        "type": "string"
+      },
+      "deadline": {
+        "description": "Planned completion date in format: 2006-01-02T15:04:05Z",
+        "type": "string"
+      },
+      "direction": {
+        "description": "Sort direction: ascending (asc) or descending (desc)",
+        "enum": [
+          "asc",
+          "desc"
+        ],
+        "type": "string"
+      },
+      "filter": {
+        "description": "Filter parameter: assigned to authorized user (assigned), created by authorized user (created), all issues involving authorized user (all). Default: assigned",
+        "enum": [
+          "assigned",
+          "created",
+          "all"
+        ],
+        "type": "string"
+      },
+      "finished_at": {
+        "description": "Issue completion time in format: 2006-01-02T15:04:05Z",
+        "type": "string"
+      },
+      "labels": {
+        "description": "Comma-separated labels. Example: bug,performance",
+        "type": "string"
+      },
+      "owner": {
+        "description": "Repository owner's namespace (enterprise, organization or personal path)",
+        "type": "string"
+      },
+      "page": {
+        "default": 1,
+        "description": "Current page number",
+        "type": "number"
+      },
+      "per_page": {
+        "default": 20,
+        "description": "Number of items per page, maximum 100",
+        "type": "number"
+      },
+      "q": {
+        "description": "Search keywords",
+        "type": "string"
+      },
+      "repo": {
+        "description": "Repository path",
+        "type": "string"
+      },
+      "schedule": {
+        "description": "Planned start date in format: 2006-01-02T15:04:05Z",
+        "type": "string"
+      },
+      "since": {
+        "description": "Start update time in ISO 8601 format",
+        "type": "string"
+      },
+      "sort": {
+        "description": "Sort field: creation time (created), update time (updated). Default: created",
+        "enum": [
+          "created",
+          "updated"
+        ],
+        "type": "string"
+      },
+      "state": {
+        "description": "Issue state: open, progressing, closed, rejected",
+        "enum": [
+          "open",
+          "progressing",
+          "closed",
+          "rejected",
+          "all"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo"
+    ]
+  }
+}

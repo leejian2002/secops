@@ -1,0 +1,26 @@
+{
+  "name": "GenerateImage",
+  "description": "Generates images from text descriptions using AI image generation.\nThis tool calls the backend text-to-image API to create images based on your prompt.\n\nUsage:\n\n- Use this tool when you need to generate images for web applications, UI components, or any visual content\n- The prompt should be detailed and descriptive, following SDXL best practices for optimal results\n- The generated image will be saved to the specified path\n\nWhen to Use This Tool:\n- ONLY use this tool when you need to generate NEW visual assets that cannot be created through other means\n- DO NOT use this tool for simple geometric shapes, solid colors, gradients, or basic patterns - these can be created directly via code (CSS, SVG, Canvas, etc.)\n- DO NOT use this tool if the required visual can be composed by cropping, resizing, or combining existing assets\n- USE this tool for: realistic photos, artistic illustrations, complex textures, human/animal figures, landscapes, product mockups, abstract art, and other visuals that require AI generation capabilities\n\nPrompt Best Practices:\n- Be specific and descriptive about the subject, style, lighting, and composition\n- Include artistic style references (e.g., \"photorealistic\", \"watercolor\", \"minimalist\", \"3D render\")\n- Specify the mood and atmosphere (e.g., \"warm and cozy\", \"professional and clean\")\n",
+  "arguments": {
+    "properties": {
+      "image_size": {
+        "description": "\nThe size of the generated image. Supports two formats:\n\n1. Preset aspect ratios (recommended):\n   - square: Standard square image (1920x1920)\n   - portrait_4_3: Portrait orientation (1680x2240)\n   - portrait_16_9: Tall portrait orientation (1440x2560)\n   - landscape_4_3: Landscape orientation (2240x1680)\n   - landscape_16_9: Wide landscape orientation (2560x1440)\n\n2. Custom pixel dimensions:\n   - Format image_size as \"{width}x{height}\" using positive integers and a lowercase \"x\", for example: \"1920x1920\".\n   - The total pixel count (width multiplied by height) MUST be between 3,686,400 and 16,777,216, inclusive.\n   - The aspect ratio (width divided by height) MUST be between 1:16 and 16:1, inclusive.\n   - Both requirements MUST be satisfied.\n   - The minimum applies to the total pixel count, not to either the width or height individually.\n\nValid examples:\n   - \"1920x1920\"\n   - \"2560x1440\"\n   - \"1440x2560\"\n   - \"3750x1250\"\n\nInvalid examples:\n   - \"1500x1500\": total pixel count is below 3,686,400.\n   - \"5000x4000\": total pixel count is above 16,777,216.\n   - \"10000x500\": aspect ratio is greater than 16:1.\n",
+        "type": "string"
+      },
+      "path": {
+        "description": "The absolute path where the generated image will be saved.\nFormat: {workspace_folder}/path/to/image\nExample: /Users/username/project/assets/images/hero\nNote: Do NOT include file extension (e.g., .png, .jpg). The image format will be determined automatically by the generation tool.\n",
+        "type": "string"
+      },
+      "prompt": {
+        "description": "The text description of the image to generate. Should be detailed and descriptive.\n\n\nIMPORTANT - Include Generation Purpose:\nYour prompt MUST clearly state the intended use case and purpose of the image.\nThis helps the image generation model understand the context and produce higher quality, more appropriate results.\n\nFormat your prompt as: \"[PURPOSE]: [DETAILED DESCRIPTION]\"\n\nExamples:\n- \"Website hero banner: A modern tech startup office with natural lighting, minimalist design, featuring diverse team members collaborating around a large screen displaying data visualizations\"\n- \"Mobile app onboarding illustration: Friendly cartoon character holding a smartphone, flat design style, pastel color palette, conveying ease of use and accessibility\"\n- \"E-commerce product thumbnail: Professional product photography of wireless earbuds on white background, soft shadows, high-end luxury feel\"\n- \"Blog post featured image: Abstract representation of artificial intelligence, neural network visualization with glowing blue nodes and connections, dark background, futuristic aesthetic\"\n",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt",
+      "path",
+      "image_size"
+    ],
+    "type": "object"
+  }
+}

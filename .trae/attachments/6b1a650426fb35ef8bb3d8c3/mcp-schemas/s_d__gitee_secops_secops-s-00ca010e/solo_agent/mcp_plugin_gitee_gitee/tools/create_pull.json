@@ -1,0 +1,72 @@
+{
+  "name": "create_pull",
+  "description": "Create a pull request",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "assignees": {
+        "description": "The assignees of the pull request, example: (username1,username2)",
+        "type": "string"
+      },
+      "assignees_number": {
+        "description": "The min number of assignees need accept of the pull request",
+        "type": "number"
+      },
+      "base": {
+        "description": "The target branch of the pull request",
+        "type": "string"
+      },
+      "body": {
+        "description": "The body of the pull request",
+        "type": "string"
+      },
+      "draft": {
+        "description": "Whether to set the pull request as draft",
+        "type": "boolean"
+      },
+      "head": {
+        "description": "The source branch of the pull request, Format: branch (master) or: path_with_namespace:branch (oschina/gitee:master)",
+        "type": "string"
+      },
+      "issue": {
+        "description": "The issue of the pull request",
+        "type": "string"
+      },
+      "labels": {
+        "description": "The labels of the pull request. example: bug,performance",
+        "type": "string"
+      },
+      "milestone_number": {
+        "description": "The milestone number of the pull request",
+        "type": "string"
+      },
+      "owner": {
+        "description": "The space address to which the repository belongs (the address path of the enterprise, organization or individual)",
+        "type": "string"
+      },
+      "repo": {
+        "description": "The path of the repository",
+        "type": "string"
+      },
+      "testers": {
+        "description": "The testers of the pull request, example: (username1,username2)",
+        "type": "string"
+      },
+      "testers_number": {
+        "description": "The min number of testers need accept of the pull request",
+        "type": "number"
+      },
+      "title": {
+        "description": "The title of the pull request",
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo",
+      "title",
+      "head",
+      "base"
+    ]
+  }
+}

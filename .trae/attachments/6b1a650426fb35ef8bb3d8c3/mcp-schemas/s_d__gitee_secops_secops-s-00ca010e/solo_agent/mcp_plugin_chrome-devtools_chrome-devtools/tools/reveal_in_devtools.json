@@ -1,0 +1,28 @@
+{
+  "name": "reveal_in_devtools",
+  "description": "Navigate DevTools to a specified panel and highlight a target DOM node or network request. The parameters uid and reqid are mutually exclusive.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "panelName": {
+        "description": "The target DevTools panel (e.g. \"elements\", \"network\", \"sources\", \"console\").",
+        "type": "string"
+      },
+      "uid": {
+        "description": "Optional snapshot element UID to reveal in the Elements panel.",
+        "type": "string"
+      },
+      "reqid": {
+        "description": "Optional network request ID to reveal in the Network panel.",
+        "type": "number"
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}

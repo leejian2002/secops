@@ -1,0 +1,33 @@
+{
+  "name": "fork_repository",
+  "description": "Fork a repository",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "description": "The name of the forked repository, default is the same as the original repository",
+        "type": "string"
+      },
+      "organization": {
+        "description": "The full address of the organization space to which the repository belongs, default for current user",
+        "type": "string"
+      },
+      "owner": {
+        "description": "The space address to which the repository belongs (the address path of the enterprise, organization or individual)",
+        "type": "string"
+      },
+      "path": {
+        "description": "The path of the forked repository, default is the same as the original repository",
+        "type": "string"
+      },
+      "repo": {
+        "description": "The path of the repository",
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo"
+    ]
+  }
+}

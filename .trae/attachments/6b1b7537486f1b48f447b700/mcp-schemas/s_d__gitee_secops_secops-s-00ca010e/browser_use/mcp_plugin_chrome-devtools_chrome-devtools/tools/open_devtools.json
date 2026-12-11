@@ -1,0 +1,16 @@
+{
+  "name": "open_devtools",
+  "description": "Open a DevTools window for the selected page.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}
