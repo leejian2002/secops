@@ -269,23 +269,44 @@ func Default() *Config {
 	return c
 }
 
-// AI 上游协议。三者都走 OpenAI Chat Completions 协议，只是默认 Base URL 不同。
+// AI 上游协议。前四个是管理台可选的"真实协议"，后两个是历史值：
+// spark / custom 仍然按 OpenAI Chat Completions 兼容格式发送，保证旧配置不改也能用。
 const (
-	AIProtocolOpenAI = "openai"
-	AIProtocolSpark  = "spark"
-	AIProtocolCustom = "custom"
+	AIProtocolOpenAI    = "openai"           // OpenAI Chat Completions
+	AIProtocolResponses = "openai-responses" // OpenAI Responses（/responses + input/output）
+	AIProtocolAnthropic = "anthropic"        // Anthropic Messages（x-api-key + anthropic-version）
+	AIProtocolGemini    = "gemini"           // Gemini 原生 generateContent（contents + systemInstruction）
+	AIProtocolSpark     = "spark"            // 历史值：讯飞星火 MaaS，OpenAI 兼容
+	AIProtocolCustom    = "custom"           // 历史值：其他 OpenAI 兼容服务
 )
 
 // AIProtocolBase 返回协议对应的厂商默认 Base URL（custom 没有默认，需自填）。
 func AIProtocolBase(protocol string) string {
 	switch protocol {
-	case AIProtocolOpenAI:
+	case AIProtocolOpenAI, AIProtocolResponses:
 		return "https://api.openai.com/v1"
+	case AIProtocolAnthropic:
+		return "https://api.anthropic.com/v1"
+	case AIProtocolGemini:
+		return "https://generativelanguage.googleapis.com/v1beta"
 	case AIProtocolSpark:
 		return "https://maas-api.cn-huabei-1.xf-yun.com/v2"
 	}
 	return ""
 }
+
+// AIProtocolChatFamily 判断协议是否走 OpenAI Chat Completions 兼容格式。
+// 历史协议 spark / custom 都属于这一族，请求路径与分析方式完全一致。
+func AIProtocolChatFamily(protocol string) bool {
+	switch protocol {
+	case AIProtocolOpenAI, AIProtocolSpark, AIProtocolCustom, "":
+		return true
+	}
+	return false
+}
+
+// AIProtocolVersion 返回 Anthropic 需要的 anthropic-version 头。
+const AIProtocolAnthropicVersion = "2023-06-01"
 
 // NormalizeAIProtocol 归一化协议名；留空按 OpenAI Chat Completions 处理。
 func NormalizeAIProtocol(protocol string) (string, error) {
@@ -294,22 +315,59 @@ func NormalizeAIProtocol(protocol string) (string, error) {
 		return AIProtocolOpenAI, nil
 	}
 	switch p {
-	case AIProtocolOpenAI, AIProtocolSpark, AIProtocolCustom:
+	case AIProtocolOpenAI, AIProtocolResponses, AIProtocolAnthropic, AIProtocolGemini,
+		AIProtocolSpark, AIProtocolCustom:
 		return p, nil
 	}
-	return "", fmt.Errorf("ai.protocol 必须是 openai|spark|custom: %q", protocol)
+	return "", fmt.Errorf("ai.protocol 必须是 openai|openai-responses|anthropic|gemini（兼容 spark|custom）: %q", protocol)
 }
 
-// AIEndpointFromBase 把 Base URL 拼成完整的 Chat Completions 地址。
-func AIEndpointFromBase(base string) string {
+// AIProtocolEndpoint 按协议把 Base URL 拼成真实调用地址。
+//
+// 各协议的"Base URL 填到哪一层"不一样，这里就是唯一口径：
+//   - openai / spark / custom：Base + /chat/completions（已是完整地址则原样保留）
+//   - openai-responses：Base + /responses
+//   - anthropic：Base + /messages
+//   - gemini：Base + /models/{model}:generateContent（model 为空时只回 Base）
+func AIProtocolEndpoint(protocol, base, model string) string {
 	b := strings.TrimRight(strings.TrimSpace(base), "/")
 	if b == "" {
 		return ""
 	}
-	if strings.HasSuffix(strings.ToLower(b), "/chat/completions") {
-		return b
+	lower := strings.ToLower(b)
+	switch {
+	case AIProtocolChatFamily(protocol):
+		if strings.HasSuffix(lower, "/chat/completions") {
+			return b
+		}
+		return b + "/chat/completions"
+	case protocol == AIProtocolResponses:
+		if strings.HasSuffix(lower, "/responses") {
+			return b
+		}
+		return b + "/responses"
+	case protocol == AIProtocolAnthropic:
+		if strings.HasSuffix(lower, "/messages") {
+			return b
+		}
+		return b + "/messages"
+	case protocol == AIProtocolGemini:
+		if strings.Contains(lower, ":generatecontent") {
+			return b
+		}
+		m := strings.TrimSpace(model)
+		m = strings.TrimPrefix(m, "models/")
+		if m == "" {
+			return b
+		}
+		return b + "/models/" + m + ":generateContent"
 	}
-	return b + "/chat/completions"
+	return b
+}
+
+// AIEndpointFromBase 是 Chat Completions 的历史简写，保留给旧调用点。
+func AIEndpointFromBase(base string) string {
+	return AIProtocolEndpoint(AIProtocolOpenAI, base, "")
 }
 
 // AIBaseFromEndpoint 从完整地址反推 Base URL（兼容只配了 ai.endpoint 的旧配置）。
@@ -565,8 +623,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 	c.AI.Protocol = proto
-	// 旧配置只有 endpoint 时反推 base_url；已有 endpoint 的不覆盖（保留自定义路径）。
-	if c.AI.BaseURL == "" && c.AI.Endpoint != "" {
+	// 旧配置只有 endpoint 时反推 base_url；但只对 Chat 兼容族成立——
+	// Responses/Anthropic/Gemini 的 endpoint 是推导结果，拿它反推 base_url 会把
+	// 切换协议前遗留的旧地址当成用户配置。非 Chat 族一律直接用协议默认/显式 base_url。
+	if c.AI.BaseURL == "" && c.AI.Endpoint != "" && AIProtocolChatFamily(c.AI.Protocol) {
 		c.AI.BaseURL = AIBaseFromEndpoint(c.AI.Endpoint)
 	}
 	if c.AI.BaseURL == "" {
@@ -577,9 +637,6 @@ func (c *Config) Validate() error {
 		return err
 	}
 	c.AI.Endpoint = strings.TrimSpace(c.AI.Endpoint)
-	if c.AI.Endpoint == "" {
-		c.AI.Endpoint = AIEndpointFromBase(c.AI.BaseURL)
-	}
 	for i := range c.AI.Models {
 		c.AI.Models[i] = strings.TrimSpace(c.AI.Models[i])
 		if err := ValidateAIModel(c.AI.Models[i]); err != nil {
@@ -596,6 +653,12 @@ func (c *Config) Validate() error {
 		if !containsString(c.AI.Models, c.AI.Model) {
 			c.AI.Models = append(c.AI.Models, c.AI.Model)
 		}
+	}
+	// endpoint 必须在模型确定之后再推导：Gemini 的路径里带模型名。
+	// Chat 兼容族允许显式 endpoint（保留自定义路径）；其余协议一律按 base_url + 模型重算，
+	// 避免切换协议后还沿用上一种协议的旧路径。
+	if !AIProtocolChatFamily(c.AI.Protocol) || c.AI.Endpoint == "" {
+		c.AI.Endpoint = AIProtocolEndpoint(c.AI.Protocol, c.AI.BaseURL, c.AI.Model)
 	}
 	if c.AI.Enabled {
 		if c.AI.Model == "" {

@@ -77,7 +77,7 @@ func (s *Server) aiSettingsView() aiSettingsView {
 	}
 	v.Endpoint = s.Cfg.AI.Endpoint
 	if v.Endpoint == "" {
-		v.Endpoint = config.AIEndpointFromBase(v.BaseURLEffective)
+		v.Endpoint = config.AIProtocolEndpoint(v.Protocol, v.BaseURLEffective, v.DefaultModel)
 	}
 	if v.Models == nil {
 		v.Models = []string{}
@@ -150,7 +150,7 @@ func parseAIForm(req aiSettingsReq) (aiFormValues, error) {
 	return aiFormValues{
 		Protocol:     protocol,
 		BaseURL:      base,
-		Endpoint:     config.AIEndpointFromBase(base),
+		Endpoint:     config.AIProtocolEndpoint(protocol, base, def),
 		Models:       models,
 		DefaultModel: def,
 		APIKey:       key,
@@ -274,9 +274,11 @@ type aiTestResult struct {
 	OK             bool   `json:"ok"`
 	Status         int    `json:"status"`
 	DurationMS     int64  `json:"duration_ms"`
+	Protocol       string `json:"protocol,omitempty"`
 	Model          string `json:"model,omitempty"`
 	ModelRequested string `json:"model_requested"`
 	EndpointHost   string `json:"endpoint_host"`
+	EndpointPath   string `json:"endpoint_path,omitempty"`
 	ErrorKind      string `json:"error_kind,omitempty"`
 	Error          string `json:"error,omitempty"`
 }
@@ -318,7 +320,10 @@ func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
 	if timeout > 20*time.Second {
 		timeout = 20 * time.Second
 	}
-	client, err := llm.New(f.Endpoint, f.DefaultModel, key, timeout, 16)
+	client, err := llm.NewClient(llm.Options{
+		Protocol: f.Protocol, BaseURL: f.BaseURL, Endpoint: f.Endpoint,
+		Model: f.DefaultModel, Key: key, Timeout: timeout, MaxTokens: 16,
+	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -331,12 +336,14 @@ func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
 	elapsed := time.Since(start)
 
 	out := aiTestResult{
+		Protocol:       f.Protocol,
 		ModelRequested: f.DefaultModel,
 		EndpointHost:   aiURLHost(f.Endpoint),
+		EndpointPath:   client.EndpointPath(),
 		DurationMS:     elapsed.Milliseconds(),
 	}
 	if probeErr != nil {
-		out.ErrorKind, out.Error, out.Status = classifyAIError(probeErr, timeout)
+		out.ErrorKind, out.Error, out.Status = classifyAIError(probeErr, timeout, f.Protocol)
 	} else {
 		out.OK = true
 		out.Status = res.StatusCode
@@ -351,7 +358,8 @@ func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
 	s.Log.Append(audit.Entry{
 		Actor: remoteActor(r), Action: "ai.test", Target: f.Protocol, Result: result,
 		Detail: map[string]any{
-			"protocol": f.Protocol, "host": out.EndpointHost, "model": f.DefaultModel,
+			"protocol": f.Protocol, "host": out.EndpointHost, "path": out.EndpointPath,
+			"model":  f.DefaultModel,
 			"status": out.Status, "duration_ms": out.DurationMS, "error_kind": out.ErrorKind,
 		},
 	})
@@ -360,7 +368,7 @@ func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
 
 // classifyAIError 把上游/网络错误翻译成可操作的中文提示。
 // 返回值：错误分类、给浏览器看的说明、HTTP 状态码（无响应时为 0）。
-func classifyAIError(err error, timeout time.Duration) (kind, msg string, status int) {
+func classifyAIError(err error, timeout time.Duration, protocol string) (kind, msg string, status int) {
 	var he *llm.HTTPError
 	if errors.As(err, &he) {
 		status = he.StatusCode
@@ -368,8 +376,7 @@ func classifyAIError(err error, timeout time.Duration) (kind, msg string, status
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "auth", fmt.Sprintf("上游拒绝访问（HTTP %d）：API Key 无效、已过期，或没有该模型/接口的权限", he.StatusCode), status
 		case http.StatusNotFound:
-			return "base_url", "上游返回 404：Base URL 路径可能不对。星火需要以 /v2 结尾（程序会自动拼 /chat/completions），" +
-				"例如 https://maas-api.cn-huabei-1.xf-yun.com/v2；OpenAI 兼容服务通常是 /v1", status
+			return "base_url", "上游返回 404：" + ai404Hint(protocol), status
 		case http.StatusTooManyRequests:
 			return "rate_limit", "上游限流（HTTP 429）：额度用尽或请求过快，稍后再试", status
 		default:
@@ -393,4 +400,19 @@ func classifyAIError(err error, timeout time.Duration) (kind, msg string, status
 		return "response", "已连通，但上游返回空内容：检查模型名是否正确、账号是否已开通该模型", 0
 	}
 	return "network", "连接失败：" + truncateStr(err.Error(), 200) + "（检查网络/DNS/代理与 Base URL 主机）", 0
+}
+
+// ai404Hint 按协议说明"Base URL 该填到哪一层"，404 最常见的原因就是填错层。
+func ai404Hint(protocol string) string {
+	switch protocol {
+	case config.AIProtocolResponses:
+		return "Base URL 应填到 /v1（程序自动拼 /responses）；也可能是该账号或兼容服务没开放 Responses 接口"
+	case config.AIProtocolAnthropic:
+		return "Base URL 应填到 /v1（程序自动拼 /messages），例如 https://api.anthropic.com/v1"
+	case config.AIProtocolGemini:
+		return "Base URL 应填到 /v1beta（程序自动拼 /models/<模型>:generateContent），并确认模型名在该账号下存在"
+	default:
+		return "Base URL 路径可能不对。星火需要以 /v2 结尾、OpenAI 兼容服务通常是 /v1，" +
+			"程序会自动拼 /chat/completions；不要直接填完整的 /chat/completions 之外的其它路径"
+	}
 }

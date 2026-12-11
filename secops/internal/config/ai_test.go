@@ -161,8 +161,64 @@ func TestAIProtocolAndEndpointNormalization(t *testing.T) {
 		t.Fatalf("旧 endpoint 反推 base_url 不对: %q", c.AI.BaseURL)
 	}
 
-	if _, err := NormalizeAIProtocol("anthropic"); err == nil {
+	if _, err := NormalizeAIProtocol("bogus"); err == nil {
 		t.Fatal("未知协议必须拒绝")
+	}
+	for _, p := range []string{AIProtocolResponses, AIProtocolAnthropic, AIProtocolGemini} {
+		if got, err := NormalizeAIProtocol(p); err != nil || got != p {
+			t.Fatalf("%q 应被接受，得到 %q err=%v", p, got, err)
+		}
+	}
+}
+
+// TestAIProtocolEndpointDerivation 校验四种协议的默认 Base URL 与真实路径推导，
+// 切换协议后不能再沿用上一种协议的旧 endpoint。
+func TestAIProtocolEndpointDerivation(t *testing.T) {
+	cases := []struct {
+		protocol string
+		model    string
+		wantBase string
+		wantEP   string
+	}{
+		{AIProtocolOpenAI, "gpt-4o-mini", "https://api.openai.com/v1", "https://api.openai.com/v1/chat/completions"},
+		{AIProtocolResponses, "gpt-4.1", "https://api.openai.com/v1", "https://api.openai.com/v1/responses"},
+		{AIProtocolAnthropic, "claude-3-5-sonnet", "https://api.anthropic.com/v1", "https://api.anthropic.com/v1/messages"},
+		{AIProtocolGemini, "gemini-2.0-flash", "https://generativelanguage.googleapis.com/v1beta",
+			"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"},
+	}
+	for _, tc := range cases {
+		c := Default()
+		c.AI.Enabled = true
+		c.AI.Protocol = tc.protocol
+		c.AI.BaseURL = ""
+		if !AIProtocolChatFamily(tc.protocol) {
+			// 模拟切换协议前遗留的 Chat 路径：不能被拿来反推 base_url。
+			c.AI.Endpoint = "https://stale.example.com/v1/chat/completions"
+		}
+		c.AI.Models = []string{tc.model}
+		c.AI.KeyRuntime = "k"
+		if err := c.Validate(); err != nil {
+			t.Fatalf("%s: %v", tc.protocol, err)
+		}
+		if c.AI.BaseURL != tc.wantBase {
+			t.Fatalf("%s 默认 Base URL 期望 %q，实际 %q", tc.protocol, tc.wantBase, c.AI.BaseURL)
+		}
+		if c.AI.Endpoint != tc.wantEP {
+			t.Fatalf("%s endpoint 期望 %q，实际 %q", tc.protocol, tc.wantEP, c.AI.Endpoint)
+		}
+	}
+	// Chat 兼容族允许显式自定义 endpoint（历史配置不改也能用）。
+	c := Default()
+	c.AI.Enabled = true
+	c.AI.Protocol = AIProtocolSpark
+	c.AI.Endpoint = "https://spark-api-open.xf-yun.com/v2/chat/completions"
+	c.AI.Models = []string{"spark-x2.6"}
+	c.AI.KeyRuntime = "k"
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.AI.Endpoint != "https://spark-api-open.xf-yun.com/v2/chat/completions" {
+		t.Fatalf("chat 家族的显式 endpoint 应保留，实际 %q", c.AI.Endpoint)
 	}
 }
 

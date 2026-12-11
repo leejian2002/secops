@@ -117,7 +117,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错）；管理台 Geo 卡片可编辑模式/粒度/国家，保存即按当前库生成并回显前缀数与策略引用条数 | `internal/geo` `internal/api/geo_build.go` `web/index.html` | 单测覆盖；2026-12-11 dev-122 用真库（75 MB）生成 CN 19,783 个前缀，界面点验通过（见 6.8.4） |
 | fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17） |
-| AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4） |
+| AI 规则工厂：**四种协议**（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Gemini Generate Content，各自真实路径/鉴权/请求体/响应解析）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/请求路径/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖四种协议的请求构造与响应解析、成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4） |
 | 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
 | 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
 | 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
@@ -203,8 +203,8 @@ secops/
 | `web.bearer_enabled` | 是否启用 Bearer 令牌（脚本调用） | `false`；浏览器默认走用户名密码登录 |
 | `web.cookie_secure` | 会话 Cookie 是否带 Secure（HTTPS 反代时开启） | `false` |
 | `ai.enabled` | AI 规则工厂总开关；关闭时 `secops ai ...` 直接拒绝 | `false` |
-| `ai.protocol` | 上游协议：`openai`（默认）/`spark`（讯飞星火 MaaS）/`custom`（其他 OpenAI 兼容） | `openai` |
-| `ai.base_url` / `ai.models` | 服务根地址（不含 `/chat/completions`，留空按协议用厂商默认）与模型列表 | `https://api.openai.com/v1`；星火默认 `https://maas-api.cn-huabei-1.xf-yun.com/v2` |
+| `ai.protocol` | 上游协议：`openai`（Chat Completions，默认）/`openai-responses`（Responses）/`anthropic`（Messages）/`gemini`（原生 generateContent）；历史值 `spark`/`custom` 继续按 OpenAI 兼容格式发送 | `openai` |
+| `ai.base_url` / `ai.models` | 服务根地址（各协议都填到"版本层"：`/v1`、`/v1beta`、星火 `/v2`，不含 `/chat/completions`、`/responses`、`/messages`、`/models/...`；留空按协议取厂商默认）与模型列表 | `https://api.openai.com/v1`；Anthropic `https://api.anthropic.com/v1`；Gemini `https://generativelanguage.googleapis.com/v1beta`；星火 `https://maas-api.cn-huabei-1.xf-yun.com/v2` |
 | `ai.endpoint` / `ai.model` | 旧字段：完整地址与默认模型；新配置建议只写 `protocol`/`base_url`/`models` | 留空由 `base_url` 派生；`model` 留空取 `models` 第一项 |
 | `ai.key_file` / `ai.key_env` | key 来源：仓库外文件（建议 0600）或环境变量；Web 管理台保存的 key 优先级最高 | `/etc/secops/ai.key` / `SECOPS_AI_KEY`；**配置里没有内联 key 字段** |
 | `ai.timeout_seconds` / `ai.max_tokens` | 单次调用超时与输出上限 | 30 秒 / 1024 |
@@ -1231,7 +1231,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 
 ---
 
-## 6.16 AI 规则工厂（OpenAI 兼容接入 + 严格 JSON + 干跑 + 人审，2026-12-11）
+## 6.16 AI 规则工厂（四种协议接入 + 严格 JSON + 干跑 + 人审，2026-12-11）
 
 ### 6.16.1 本批范围：已实现 / 仅在桩服务上验证
 
@@ -1239,6 +1239,8 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 
 - **模型接入**：`internal/llm` 是 OpenAI Chat Completions 兼容的最小客户端；同一套代码
   指向讯飞星火 MaaS 的 `/v2/chat/completions` 只需选 `ai.protocol=spark` 或改 `ai.base_url` / `ai.model`。
+  除 Chat Completions 外，还实现了 OpenAI Responses、Anthropic Messages、Gemini 原生
+  Generate Content 三种真实协议（请求路径、鉴权头、请求体与响应解析各不相同，见 6.16.6）。
 - **Web 配置入口**：管理台新增「AI 模型接入」表单（协议 / Base URL / 上游 API Key / 模型列表 + 默认模型），
   保存到数据目录的 0600 运行期文件，不回写仓库内任何文件；Key 只回尾号。
 - **测试连接**：用当前填写值发一次最小请求（单条“你好”、非流式、16 token），展示状态码、耗时与
@@ -1331,6 +1333,7 @@ secops ai promote <id> --yes
 - `internal/llm`：成功解析 `choices[0].message.content` 与 usage、Authorization 头、
   429 限流可判别、客户端超时、非法 JSON、空 choices、缺 key、非回环明文 http 拒绝；
   `Probe` 只发一条“你好”、非流式、16 token，并回传状态码与上游模型名；
+  另外四种协议的路径/鉴权/请求体/响应解析各有单测（见 6.16.6）；
 - `internal/rulefactory`：严格 JSON（未知字段/Markdown/多对象拒绝）、危险正则 7 类、
   jail 越界、`log_path` 越界、`datepattern` 缺 `{DATE}`、脱敏（IP/邮箱/令牌/行数上限）、
   生成成功落盘 + 审计、干跑命中 0 条拒绝、模型 429/超时落 rejected 记录；
@@ -1353,15 +1356,37 @@ API 级测试）。另：危险正则用静态规则 + Go `regexp` 编译检查�
 
 | 表单项 | 行为 |
 |------|------|
-| 上游协议 | `openai`（默认）/`spark`/`custom`；决定 Base URL 的厂商默认值 |
-| Base URL | 可留空；留空按协议取默认。星火默认 `https://maas-api.cn-huabei-1.xf-yun.com/v2`，程序自动拼 `/chat/completions` |
+| 上游协议 | `openai`（默认）/`openai-responses`/`anthropic`/`gemini`；历史值 `spark`/`custom` 会以"历史值"选项保留，不会被静默改掉。切换协议自动带出该协议默认 Base URL，仍可改 |
+| Base URL | 可留空；留空按协议取默认。都填到"版本层"（OpenAI/Anthropic `/v1`、Gemini `/v1beta`、星火 `/v2`），程序按协议自动拼 `/chat/completions`、`/responses`、`/messages`、`/models/<默认模型>:generateContent` |
 | 上游 API Key | 密码框；保存后只回尾号（`****1234`），留空=不改；写入数据目录 0600 运行期文件，不写仓库、不回写 `config.json` |
-| 模型列表 | 英文逗号或每行一个；默认模型留空取第一项，必须属于列表 |
-| 测试连接 | 用当前填写值（未保存也生效）发一次最小请求，显示 HTTP 状态码、耗时、上游返回的模型名 |
+| 模型列表 | 英文逗号或每行一个；默认模型留空取第一项，必须属于列表；Gemini 的模型名会进请求路径，必须是账号下真实存在的模型 |
+| 测试连接 | 用当前填写值（未保存也生效）按所选协议发一次最小请求，显示 HTTP 状态码、耗时、实际请求路径与上游返回的模型名 |
 
 `POST /api/v1/ai/settings` / `POST /api/v1/ai/test` 走既有登录会话 + CSRF + unix socket
 `SO_PEERCRED` 链路；配置变更写 `ai.settings.update` 审计（协议 / base_url 主机名 / 模型 /
-默认模型 / has_key），测试写 `ai.test` 审计（同上 + 状态码 / 耗时 / 错误分类），**两者都不记 key**。
+默认模型 / has_key），测试写 `ai.test` 审计（同上 + 请求路径 / 状态码 / 耗时 / 错误分类），**两者都不记 key**。
+
+### 6.16.6 四种协议的请求格式与适配
+
+`ai.protocol` 决定"打哪个路径、带哪个鉴权头、请求体长什么样、响应从哪取正文"，不是换名字：
+
+| 协议 | 默认 Base URL | 请求路径 | 鉴权 | 请求体要点 | 响应取正文 |
+|------|---------------|----------|------|------------|------------|
+| `openai`（Chat Completions） | `https://api.openai.com/v1` | `POST /chat/completions` | `Authorization: Bearer` | `messages[]`（system 是其中一条） | `choices[0].message.content` |
+| `openai-responses` | `https://api.openai.com/v1` | `POST /responses` | `Authorization: Bearer` | `input[]`，内容用 `{type:"input_text"}`；输出上限走 `max_output_tokens` | 拼 `output[].content[].output_text` |
+| `anthropic` | `https://api.anthropic.com/v1` | `POST /messages` | `x-api-key` + `anthropic-version: 2023-06-01` | `system` 是顶层字段，`messages` 里只有 user；`max_tokens` 必填 | `content[].text` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `POST /models/<model>:generateContent` | `?key=`（不发 Bearer） | `contents[]` + `systemInstruction` + `generationConfig.maxOutputTokens` | `candidates[].content.parts[].text` |
+
+实现要点：
+
+- 归一化：`spark`/`custom`/空值都归到 Chat 兼容族，旧配置不改也能继续用；`ai.endpoint` 只在
+  Chat 族里被尊重（保留自定义路径），其余协议一律由 `base_url` + 模型推导，切换协议不会沿用旧路径。
+- 安全：Gemini 的 `?key=` 只在真正发请求时拼上，错误信息与审计只出现 host/path；响应体上限 4 MiB；
+  http 只允许回环（本地桩服务/单测），其余必须 https。
+- 闸门不变：四种协议拿到的正文都走同一套严格 JSON 解析 → 危险正则/越界字段拒绝 →
+  `fail2ban-regex` 干跑 → 落 `pending` 草案，仍由人 `approve`/`promote`，**绝不自动 apply**。
+- 缺字段/多余字段、上游 200 但 body 里带 `error`、空候选、HTTP 401/403/404/429、超时、连接失败
+  都有对应分类；404 的提示按协议说清"Base URL 该填到哪一层"。
 
 测试连接的错误分类：
 

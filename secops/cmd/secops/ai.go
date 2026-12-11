@@ -61,8 +61,11 @@ func aiDraft(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	client, err := llm.New(b.cfg.AI.Endpoint, b.cfg.AI.Model, key,
-		time.Duration(b.cfg.AI.TimeoutSeconds)*time.Second, b.cfg.AI.MaxTokens)
+	client, err := llm.NewClient(llm.Options{
+		Protocol: b.cfg.AI.Protocol, BaseURL: b.cfg.AI.BaseURL, Endpoint: b.cfg.AI.Endpoint,
+		Model: b.cfg.AI.Model, Key: key,
+		Timeout: time.Duration(b.cfg.AI.TimeoutSeconds) * time.Second, MaxTokens: b.cfg.AI.MaxTokens,
+	})
 	if err != nil {
 		return die(err)
 	}

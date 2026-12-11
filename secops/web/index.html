@@ -336,12 +336,14 @@
         <h3>上游</h3>
         <label>上游协议</label>
         <select id="ai-protocol">
-          <option value="openai">OpenAI Chat Completions（默认）</option>
-          <option value="spark">讯飞星火 MaaS（OpenAI 兼容）</option>
-          <option value="custom">其他 OpenAI 兼容服务</option>
+          <option value="openai">OpenAI Chat Completions</option>
+          <option value="openai-responses">OpenAI Responses</option>
+          <option value="anthropic">Anthropic Messages</option>
+          <option value="gemini">Gemini 原生 Generate Content</option>
         </select>
         <label>Base URL（留空 = 按协议用厂商默认）</label>
         <input type="text" id="ai-base-url" placeholder="https://api.openai.com/v1">
+        <div id="ai-base-hint" style="color:var(--muted);font-size:12px;margin-top:4px"></div>
         <div style="color:var(--muted);font-size:12px;margin-top:6px">
           实际请求地址：<code id="ai-endpoint">-</code>
         </div>
@@ -363,8 +365,11 @@
       </div>
     </div>
     <p style="color:var(--muted);margin:10px 0 0">
+      四种协议各自按官方格式构造请求与解析响应：Chat Completions（<code>messages</code>）、Responses（<code>input</code>/<code>output</code>）、
+      Anthropic Messages（<code>system</code> 独立字段 + <code>x-api-key</code>）、Gemini（<code>contents</code> + <code>systemInstruction</code> + <code>?key=</code>）。
+      切换协议会自动带出该协议的默认 Base URL，仍可改成自建网关；历史值 spark/custom 继续按 OpenAI 兼容格式发送。
       配置写入数据目录的 0600 运行期文件，<b>不写进仓库、不回写 config.json</b>；Key 只回显尾号。
-      保存后配置变更进审计，只记协议 / Base URL 主机名 / 模型，不记 Key。
+      保存后配置变更进审计，只记协议 / Base URL 主机名 / 请求路径 / 模型，不记 Key。
       「测试连接」只发一句“你好”（非流式、限制长度），不落库、不写业务数据；它只验证当前填写的上游是否可达。
     </p>
   </section>
@@ -1200,12 +1205,27 @@ $('alert-save').onclick = async () => {
 // ---------- AI 模型接入 ----------
 const AI_DEFAULT_BASE = {
   openai: 'https://api.openai.com/v1',
+  'openai-responses': 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
   spark: 'https://maas-api.cn-huabei-1.xf-yun.com/v2'
 };
 const AI_PROTOCOL_LABEL = {
   openai: 'OpenAI Chat Completions',
+  'openai-responses': 'OpenAI Responses',
+  anthropic: 'Anthropic Messages',
+  gemini: 'Gemini Generate Content',
   spark: '讯飞星火 MaaS',
   custom: '其他 OpenAI 兼容服务'
+};
+// 各家 Base URL 该填到哪一层，避免把完整路径也塞进来。
+const AI_BASE_HINT = {
+  openai: 'Base URL 填到 /v1 这一层（星火填 /v2），程序自动拼 /chat/completions；直接粘完整 /chat/completions 也可以。',
+  'openai-responses': 'Base URL 填到 /v1，程序自动拼 /responses；请求体用 input、响应读 output。',
+  anthropic: 'Base URL 填到 /v1（官方 https://api.anthropic.com/v1），程序自动拼 /messages；鉴权是 x-api-key + anthropic-version。',
+  gemini: 'Base URL 填到 /v1beta，程序自动拼 /models/<默认模型>:generateContent；鉴权用 ?key=，模型名必须真实存在。',
+  spark: '星火 Base URL 填到 /v2，程序自动拼 /chat/completions。',
+  custom: '填兼容服务的根地址（通常到 /v1），程序自动拼 /chat/completions。'
 };
 
 function aiBaseValue() {
@@ -1214,24 +1234,37 @@ function aiBaseValue() {
 }
 
 function aiEndpointValue() {
+  const p = $('ai-protocol').value;
   const b = aiBaseValue().replace(/\/+$/, '');
   if (!b) return '';
+  if (p === 'openai-responses') return /\/responses$/i.test(b) ? b : b + '/responses';
+  if (p === 'anthropic') return /\/messages$/i.test(b) ? b : b + '/messages';
+  if (p === 'gemini') {
+    if (/:generatecontent/i.test(b)) return b;
+    const m = ($('ai-default-model').value.trim() || splitLines($('ai-models').value)[0] || '').replace(/^models\//, '');
+    return m ? (b + '/models/' + m + ':generateContent') : b;
+  }
   return /\/chat\/completions$/i.test(b) ? b : b + '/chat/completions';
 }
 
 function updateAIHint() {
+  const p = $('ai-protocol').value;
   $('ai-endpoint').textContent = aiEndpointValue() || '（请填写 Base URL）';
+  $('ai-base-hint').textContent = AI_BASE_HINT[p] || '';
+  $('ai-base-url').placeholder = AI_DEFAULT_BASE[p] || 'https://api.example.com/v1';
 }
 
 $('ai-protocol').onchange = () => {
-  // 切换协议时清掉"上一个协议自动带出的默认地址"，让新协议的默认值生效。
+  // 切换协议时把"上一个协议自动带出的默认地址"换成新协议的默认值；
+  // 用户自己填过的地址保持不动（避免覆盖自建网关）。
   const cur = $('ai-base-url').value.trim();
-  if (!cur || Object.keys(AI_DEFAULT_BASE).some(k => AI_DEFAULT_BASE[k] === cur)) {
-    $('ai-base-url').value = '';
-  }
+  const isKnownDefault = !cur || Object.keys(AI_DEFAULT_BASE).some(k => AI_DEFAULT_BASE[k] === cur.replace(/\/+$/, ''));
+  if (isKnownDefault) $('ai-base-url').value = AI_DEFAULT_BASE[$('ai-protocol').value] || '';
   updateAIHint();
 };
 $('ai-base-url').oninput = updateAIHint;
+$('ai-models').oninput = updateAIHint;
+$('ai-default-model').oninput = updateAIHint;
 
 function aiBody() {
   const body = {
@@ -1247,7 +1280,16 @@ function aiBody() {
 
 async function loadAISettings() {
   const r = await api('/api/v1/ai/settings');
-  $('ai-protocol').value = r.protocol || 'openai';
+  const sel = $('ai-protocol');
+  const p = r.protocol || 'openai';
+  // 旧配置可能是 spark/custom：动态补一个历史选项，避免一保存就把已存的协议改掉。
+  if (!Array.prototype.some.call(sel.options, o => o.value === p)) {
+    const o = document.createElement('option');
+    o.value = p;
+    o.textContent = (AI_PROTOCOL_LABEL[p] || p) + '（历史值，按 OpenAI 兼容发送）';
+    sel.appendChild(o);
+  }
+  sel.value = p;
   $('ai-base-url').value = r.base_url || '';
   $('ai-base-url').placeholder = r.base_url_default || '';
   $('ai-models').value = (r.models || []).join('\n');
@@ -1287,7 +1329,8 @@ $('ai-test').onclick = async () => {
     const ms = (r.duration_ms || 0) + ' ms';
     if (r.ok) {
       $('ai-test-result').textContent = '连通 · HTTP ' + r.status + ' · ' + ms
-        + ' · 返回模型 ' + (r.model || '-') + '（请求 ' + (r.model_requested || '-') + '）';
+        + ' · ' + (r.endpoint_path || '') + ' · 返回模型 ' + (r.model || '-')
+        + '（请求 ' + (r.model_requested || '-') + '）';
       $('ai-test-result').className = 'msg ok';
     } else {
       $('ai-test-result').textContent = '未通过' + (r.status ? ' · HTTP ' + r.status : '') + ' · ' + ms
