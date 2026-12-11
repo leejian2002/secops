@@ -115,7 +115,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | ClamAV 安装（`av install`）：识别 debian/rhel/fedora/suse/arch/alpine，包管理器安装 + freshclam/clamd 服务 + 等待病毒库就绪；安装前后探测版本、`--upgrade` 先卸载低版本、freshclam 403/429 EOL 诊断；`--from-source` 在 glibc 太旧时装不上官方 1.4.x 时从源码构建到 `/opt/clamav`（镜像下载 + SHA256/gzip 校验、rustup/rsproxy、EICAR 验证）；**管理台一键安装**（异步任务 + 阶段进度 + 按 glibc/源版本自动选包管理器或源码构建） | `internal/av/install.go` `internal/av/source.go` `internal/api/av.go` `cmd/secops/main.go` | 单测覆盖发行版识别、安装计划、版本比较、升级受阻报错、EOL 诊断、源码安装步骤与四类安装路径推荐；2026-12-09 在 Ubuntu 24.04 真机实装通过，2026-12-11 在 Ubuntu 20.04（glibc 2.31）源码实装 1.4.7 通过（见 6.9）；Web 端 dry-run/幂等/错误分类有单测，真机点装未跑（见 6.18） |
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
-| GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错） | `internal/geo` | 单测覆盖 |
+| GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错）；管理台 Geo 卡片可编辑模式/粒度/国家，保存即按当前库生成并回显前缀数与策略引用条数 | `internal/geo` `internal/api/geo_build.go` `web/index.html` | 单测覆盖；2026-12-11 dev-122 用真库（75 MB）生成 CN 19,783 个前缀，界面点验通过（见 6.8.4） |
 | fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17） |
 | AI 规则工厂：OpenAI Chat Completions 兼容接入（可指讯飞星火 MaaS `/v2/chat/completions`）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4） |
 | 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
@@ -612,6 +612,8 @@ mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS�
 
 在线下载固定写 `<state>/geo/geolite2-country.csv`；`geo.source=auto` 时会**优先使用这份在线库**，`geo.data_file`（如 DB-IP City Lite）只作本地备用——否则会出现"下载成功但仍显示未装库"。管理台下载最长等 4 分钟，反代写超时已放宽到 6 分钟，成功后会显示库版本、文件大小、网段数与已生成集合数。
 
+**生成口径也能在管理台改**：GeoLite2 卡片里的「模式 / 粒度 / 国家」是可直接编辑的控件（此前只是只读文字，库装好了也没地方生成集合）。保存后立刻按当前库生成集合并回显本次生成了多少前缀、落在哪些集合键、被当前策略的 `geo` 引用了几条（按条目精确比对）；没装库、没勾国家、策略没引用时都会写明下一步，不静默。粒度只提供后端真能生成的两档：**国家 / 省份**（州名精确匹配）——ASN 不支持，因为 GeoLite2-Country CSV 没有 ASN 列，所以界面不提供该选项。
+
 许可：GeoLite2 需免费账号，使用与再分发受 MaxMind EULA 约束，界面与文档保留 `GeoLite2 data created by MaxMind, available from https://www.maxmind.com`。对方有每日下载次数限制，界面文案明说"点一次就够"。
 
 ### 6.8.5 API
@@ -620,9 +622,14 @@ mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS�
 GET  /api/v1/intel/feeds       源清单（含 has_key / key_hint / 条数 / 上次错误）
 POST /api/v1/intel/key         {name, auth_key?, enabled?}  回填并落盘 0600
 POST /api/v1/intel/sync        {name}  立即拉一次（受 min_interval_minutes 约束）
-GET  /api/v1/geo/status        库文件、凭据状态、已生成集合
+GET  /api/v1/geo/status        库文件、凭据状态、已生成集合（含每条集合的前缀数与生成时间）
+GET  /api/v1/geo/settings      同上（开关 / 数据源 / 模式 / 粒度 / 国家）
+POST /api/v1/geo/settings      {enabled?, source?, mode?, granularity?, countries?, provinces?}
+                               有库且选了国家时顺手启动一次生成，返回 job
 POST /api/v1/geo/key           {account_id?, license_key}
 POST /api/v1/geo/download      下载 + 解包 + 转 CSV + 按国家生成集合
+POST /api/v1/geo/build         {csv_path?, countries?, province?, key?, skip_header?} 本地 CSV 构建（异步任务）
+GET  /api/v1/geo/build/status  构建进度与结果（含 policy_refs：被策略引用的条数）
 ```
 
 ### 6.8.6 安全边界
