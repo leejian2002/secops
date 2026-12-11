@@ -58,7 +58,10 @@
   .tablewrap { width: 100%; overflow-x: auto; }
   .f2btable { min-width: 1120px; }
   .f2btable th, .f2btable td { white-space: nowrap; }
-  .f2btable th.ops, .f2btable td.ops { text-align: right; }
+  /* 操作列钉在右侧：窗口变窄时内容横向滚动，但「预览/启用」永远在可视区右缘 */
+  .f2btable th.ops, .f2btable td.ops {
+        text-align: right; position: sticky; right: 0; background: var(--panel);
+        box-shadow: -8px 0 8px -8px rgba(0, 0, 0, .75); }
   .f2btable td.ops button { margin-left: 6px; white-space: nowrap; }
   /* 说明列允许换行：一句用途说明比路径长，硬 nowrap 会把表格撑得过宽 */
   .f2btable td.f2bdesc { white-space: normal; min-width: 300px; max-width: 380px;
