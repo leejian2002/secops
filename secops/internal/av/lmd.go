@@ -323,29 +323,71 @@ func sameSigAlreadyLoaded(src, dst string) bool {
 }
 
 // ReloadClamd 让 clamd 重新读取病毒库。返回是否成功与给用户的提示。
+//
+// 先走 clamdscan --reload（最快，不断扫描）；某些环境下 clamd 会回
+// "COMMAND UNAVAILABLE"（例如以非守护方式启动），此时退到 systemd 重载/重启。
 func ReloadClamd() (bool, string) {
-	if p, ok := sourceBinary("clamdscan"); ok {
-		if out, err := exec.Command(p, "--reload").CombinedOutput(); err == nil {
-			return true, "已通过 " + p + " --reload 重载"
-		} else {
-			return false, fmt.Sprintf("%s --reload 失败：%v: %s", p, err, summarizeEngineOutput(string(out)))
+	var attempts []string
+	for _, bin := range clamdReloadBins() {
+		args := []string{"--reload"}
+		if conf := clamdConfForReload(); conf != "" {
+			args = append(args, "--config-file="+conf)
 		}
-	}
-	if p, err := exec.LookPath("clamdscan"); err == nil {
-		if out, cerr := exec.Command(p, "--reload").CombinedOutput(); cerr == nil {
-			return true, "已通过 " + p + " --reload 重载"
-		} else {
-			return false, fmt.Sprintf("%s --reload 失败：%v: %s", p, cerr, summarizeEngineOutput(string(out)))
+		out, err := exec.Command(bin, args...).CombinedOutput()
+		if err == nil {
+			return true, "已通过 " + bin + " --reload 重载"
 		}
+		attempts = append(attempts, fmt.Sprintf("%s --reload: %s", bin, summarizeEngineOutput(string(out))))
 	}
 	for _, unit := range []string{"clamav-daemon", "clamd@scan", "clamd"} {
-		if out, err := exec.Command("systemctl", "reload", unit).CombinedOutput(); err == nil {
-			return true, "已重载 systemd 单元 " + unit
-		} else if strings.Contains(string(out), "not found") {
+		out, err := exec.Command("systemctl", "reload-or-restart", unit).CombinedOutput()
+		if err == nil {
+			return true, "已通过 systemctl reload-or-restart " + unit + " 重载"
+		}
+		msg := summarizeEngineOutput(string(out))
+		if strings.Contains(msg, "not found") || strings.Contains(msg, "not loaded") {
 			continue
 		}
+		attempts = append(attempts, fmt.Sprintf("systemctl reload-or-restart %s: %s", unit, msg))
 	}
-	return false, "找不到 clamdscan，也无法重载 clamav-daemon/clamd@scan/clamd"
+	if len(attempts) == 0 {
+		return false, "找不到 clamdscan，也没有可重载的 clamd systemd 单元"
+	}
+	return false, strings.Join(dedupeMessages(attempts), "；") + "；请手动重启 clamd（systemctl restart clamav-daemon）后生效"
+}
+
+// clamdReloadBins 返回可用于 --reload 的 clamdscan 路径（源码版优先）。
+func clamdReloadBins() []string {
+	var out []string
+	if p, ok := sourceBinary("clamdscan"); ok {
+		out = append(out, p)
+	}
+	if p, err := exec.LookPath("clamdscan"); err == nil && !containsString(out, p) {
+		out = append(out, p)
+	}
+	return out
+}
+
+// clamdConfForReload 找一个能读到 LocalSocket 的 clamd.conf；找不到就让 clamdscan 用默认值。
+func clamdConfForReload() string {
+	if conf := sourceClamdConf(); conf != "" {
+		return conf
+	}
+	for _, p := range []string{"/etc/clamav/clamd.conf", "/etc/clamd.conf", "/etc/clamd.d/scan.conf"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 // LMDSigSummary 返回排序后的签名文件列表（状态页展开用）。
