@@ -269,6 +269,16 @@
         <h3>最近一次手动扫描</h3>
         <div id="av-result" style="color:var(--muted);font-size:12.5px">（无）</div>
       </div>
+      <div class="rptcard">
+        <h3>扫描组件</h3>
+        <div id="av-health" style="color:var(--muted);font-size:12.5px">检测中…</div>
+        <div id="av-install-plan" class="msg" style="margin-top:6px"></div>
+        <div class="row" style="margin-top:8px">
+          <button class="primary" id="av-install-btn" disabled>一键安装 ClamAV</button>
+        </div>
+        <div id="av-install-msg" class="msg" style="margin-top:6px"></div>
+        <pre id="av-install-out" style="display:none;margin-top:8px;max-height:220px"></pre>
+      </div>
     </div>
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">隔离区</h3>
     <div class="row" style="margin-top:0">
@@ -1610,8 +1620,9 @@ function fmtBytes(n) {
   return (n / 1048576).toFixed(1) + ' MB';
 }
 
-async function pollJob(path, id, onUpdate) {
-  for (let i = 0; i < 600; i++) {
+async function pollJob(path, id, onUpdate, maxSeconds) {
+  const limit = maxSeconds || 600;
+  for (let i = 0; i < limit; i++) {
     const r = await api(path + '?id=' + encodeURIComponent(id));
     if (onUpdate) onUpdate(r.job);
     if (!r.job || r.job.status !== 'running') return r.job;
@@ -1634,14 +1645,28 @@ function renderAVJob(j) {
   const rep = (j.result && typeof j.result === 'object') ? j.result : null;
   if (rep) {
     rows.push(['模式', rep.mode || 'path']);
+    rows.push(['引擎', rep.engine || '']);
+    if (rep.engine_note) rows.push(['引擎说明', rep.engine_note, 'warn']);
     rows.push(['命中', String((rep.hits || []).length)]);
     const disp = rep.disposition || {};
     rows.push(['已隔离', String((disp.findings || []).length)]);
     rows.push(['已删除', String((disp.deleted || []).length)]);
     rows.push(['耗时', (rep.duration_ms || 0) + ' ms']);
-    if ((rep.errors || []).length) rows.push(['提示', rep.errors.slice(0, 5).join('；'), 'warn']);
+    if ((rep.errors || []).length) rows.push(['原因', rep.errors[0], 'warn']);
   }
   kv(box, rows);
+  const errs = (rep && rep.errors) || [];
+  if (errs.length > 1) {
+    const d = document.createElement('details');
+    const s = document.createElement('summary');
+    s.className = 'msg';
+    s.textContent = '展开其余 ' + (errs.length - 1) + ' 条细节';
+    d.appendChild(s);
+    const pre = document.createElement('pre');
+    pre.textContent = errs.slice(1).join('\n');
+    d.appendChild(pre);
+    box.appendChild(d);
+  }
   const hits = rep && (rep.disposition || {}).handled || [];
   if (hits.length) {
     const t = document.createElement('table');
@@ -1662,11 +1687,164 @@ function renderAVJob(j) {
   }
 }
 
+let avRec = {};
+let avInstallWatching = '';
+
+function avStateText(h) {
+  if (!h || !h.state) return '扫描引擎状态未知';
+  if (h.state === 'not_installed') return '未安装 ClamAV';
+  if (h.state === 'clamd_down') return '已安装 ClamAV' + (h.version ? '（' + h.version + '）' : '') + '，但 clamd 未运行';
+  return '可用：' + (h.kind || '引擎') + (h.version ? ' · ' + h.version : '');
+}
+
+// renderAVHealth 把"扫描前体检"和"本次安装走哪条路"直接画出来，不让用户点下去才报错。
+function renderAVHealth(r) {
+  const h = r.health || {};
+  avRec = r.install_recommendation || {};
+  const info = $('av-health');
+  const lines = [avStateText(h)];
+  if (h.state === 'not_installed') {
+    info.className = 'msg bad';
+    lines.push('未安装时「开始扫描」不可用：先点下方安装。');
+  } else if (h.state === 'clamd_down') {
+    info.className = 'msg warn';
+    lines.push('扫描时会先尝试启动 clamav-daemon 并等 socket；起不来自动降级 clamscan（每次重扫都重新加载签名，明显更慢）。');
+    lines.push('病毒库' + (h.database_ready ? '已就绪' : '未就绪'));
+  } else {
+    info.className = 'msg';
+    if (h.kind === 'clamscan') lines.push('只有 clamscan：每次扫描都会重新加载签名，速度明显更慢。');
+    lines.push('病毒库' + (h.database_ready ? '已就绪' : '未就绪（首次下载可能十几分钟）'));
+  }
+  info.textContent = '';
+  lines.forEach(t => {
+    const d = document.createElement('div');
+    d.textContent = t;
+    info.appendChild(d);
+  });
+
+  const plan = $('av-install-plan');
+  if (avRec.path === 'source') {
+    plan.className = 'msg warn';
+    plan.textContent = '本次安装走源码构建：' + (avRec.reason || '') +
+      '（' + (avRec.estimate || '编译约 4 分钟 + 首次病毒库下载十几分钟') + '）';
+  } else {
+    plan.className = 'msg';
+    plan.textContent = '本次安装走包管理器：' + (avRec.reason || '按发行版装包') +
+      (avRec.repo_version ? '（源版本 ' + avRec.repo_version + '）' : '');
+  }
+
+  const btn = $('av-install-btn');
+  if (r.install_running) {
+    btn.disabled = true;
+    btn.textContent = '安装中…';
+  } else if (h.state === 'ready' && avRec.path !== 'source') {
+    btn.disabled = true;
+    btn.textContent = '已安装可用';
+  } else if (h.state === 'ready') {
+    btn.disabled = false;
+    btn.textContent = '源码构建 1.4.x（替换当前版本）';
+  } else {
+    btn.disabled = false;
+    btn.textContent = avRec.path === 'source' ? '源码构建 ClamAV 1.4.x' : '一键安装 ClamAV';
+  }
+
+  const sb = $('av-scan-btn');
+  sb.disabled = (h.state === 'not_installed') || !!r.running;
+  sb.title = h.state === 'not_installed' ? '未安装 ClamAV' : '';
+}
+
+function renderAVInstallSteps(res) {
+  const out = $('av-install-out');
+  const steps = (res && res.steps) || [];
+  if (!steps.length) { out.style.display = 'none'; return; }
+  const lines = [];
+  steps.forEach(s => {
+    lines.push('[' + s.status + '] ' + s.name);
+    if (s.cmd && s.cmd.length) lines.push('  $ ' + s.cmd.join(' '));
+    if (s.output) lines.push(s.output.split('\n').map(l => '  ' + l).join('\n'));
+    if (s.error) lines.push('  → ' + s.error);
+    lines.push('');
+  });
+  if ((res.notes || []).length) lines.push('提示：' + res.notes.join('\n'));
+  out.textContent = lines.join('\n');
+  out.style.display = 'block';
+}
+
+function avInstallDoneMessage(j, secs) {
+  const res = (j && j.result) || {};
+  renderAVInstallSteps(res);
+  if (!j || j.status === 'error') {
+    setMsg('av-install-msg', '安装失败（' + secs + ' 秒）：' + (res.error || (j && j.error) || '未知原因'), 'bad');
+    return;
+  }
+  const parts = ['完成（' + secs + ' 秒）'];
+  parts.push(res.from_source ? '源码构建' : '包管理器安装');
+  if (res.version) parts.push(res.version);
+  if (res.engine) parts.push('引擎 ' + res.engine);
+  parts.push('病毒库' + (res.database_ready ? '已就绪' : '未就绪（后台可能还在下载）'));
+  setMsg('av-install-msg', parts.join(' · '), res.database_ready ? 'ok' : 'warn');
+}
+
+function watchAVInstall(job) {
+  if (!job || avInstallWatching === job.id) return;
+  avInstallWatching = job.id;
+  const started = new Date(job.started_at).getTime();
+  pollJob('/api/v1/av/install/status', job.id, cur => {
+    if (cur && cur.status === 'running') {
+      const secs = Math.round((Date.now() - started) / 1000);
+      setMsg('av-install-msg', '安装中…已等待 ' + secs + ' 秒' +
+        (cur.progress ? ' · 当前阶段：' + cur.progress : ''), '');
+    }
+  }, 2400).then(j => {
+    avInstallDoneMessage(j, Math.round((Date.now() - started) / 1000));
+  }).catch(e => {
+    setMsg('av-install-msg', '安装状态查询失败：' + e.message, 'bad');
+  }).then(() => {
+    avInstallWatching = '';
+    loadAV().catch(() => {});
+  });
+}
+
+$('av-install-btn').onclick = async () => {
+  const src = avRec.path === 'source';
+  const text = src
+    ? '本次会从源码构建 ClamAV 1.4.x：\n· ' + (avRec.reason || '') + '\n· 编译约 4 分钟 + 首次病毒库下载十几分钟\n· 不卸载发行版 ClamAV，不动防火墙\n\n继续？'
+    : '用系统包管理器安装 ClamAV：\n· 会装系统包并下载病毒库（可能几百 MB）\n· 不修改防火墙规则\n\n继续？';
+  if (!confirm(text)) return;
+  const btn = $('av-install-btn');
+  const started = Date.now();
+  btn.disabled = true;
+  $('av-install-out').style.display = 'none';
+  setMsg('av-install-msg', '正在启动安装…', '');
+  try {
+    const r = await api('/api/v1/av/install', { method: 'POST', json: true,
+      body: JSON.stringify({ confirm: true, path: avRec.path || 'auto' }) });
+    if (r.already) {
+      setMsg('av-install-msg', 'ClamAV 已可用' + (r.version ? '（' + r.version + '）' : '') + '，无需重复安装', 'ok');
+      await loadAV().catch(() => { btn.disabled = false; });
+      return;
+    }
+    const j = await pollJob('/api/v1/av/install/status', r.job.id, cur => {
+      if (cur && cur.status === 'running') {
+        const secs = Math.round((Date.now() - started) / 1000);
+        setMsg('av-install-msg', '安装中…已等待 ' + secs + ' 秒' +
+          (cur.progress ? ' · 当前阶段：' + cur.progress : ''), '');
+      }
+    }, 2400);
+    avInstallDoneMessage(j, Math.round((Date.now() - started) / 1000));
+  } catch (e) {
+    setMsg('av-install-msg', '安装请求失败：' + e.message, 'bad');
+    btn.disabled = false;
+    return;
+  }
+  await loadAV().catch(() => { btn.disabled = false; });
+};
+
 async function loadAV() {
   const r = await api('/api/v1/av/status');
   const st = r.scan_state || {};
-  const parts = [];
-  parts.push(r.engine_available ? '引擎 ' + r.engine : '引擎不可用');
+  const h = r.health || {};
+  const parts = [avStateText(h)];
   parts.push('处置 ' + r.action);
   parts.push('隔离 ' + r.quarantine_count + ' 条');
   if (st.last_incremental && String(st.last_incremental).indexOf('0001-01-01') !== 0) {
@@ -1675,7 +1853,16 @@ async function loadAV() {
   if (st.last_error) parts.push('上次错误：' + st.last_error);
   const el = $('avstate');
   el.textContent = '　' + parts.join(' · ');
-  el.className = r.engine_available ? '' : 'bad';
+  el.className = h.state === 'ready' ? 'ok' : (h.state === 'clamd_down' ? 'warn' : 'bad');
+  renderAVHealth(r);
+  if (r.install_running) watchAVInstall(r.install_running);
+  if (!r.install_running && h.state === 'not_installed' && (r.install_recent || []).length) {
+    const last = r.install_recent[0];
+    if (last.status === 'error') {
+      setMsg('av-install-msg', '上次安装失败：' + (last.error || '未知原因'), 'bad');
+    }
+  }
+  // 扫描进行中时仍要刷新任务进度卡片。
   if (r.running) renderAVJob(r.running);
   else if ((r.recent || []).length) renderAVJob(r.recent[0]);
   if (r.action) $('av-action').value = r.action;
@@ -1760,13 +1947,17 @@ $('av-scan-btn').onclick = async () => {
         Math.round((Date.now() - new Date(cur.started_at).getTime()) / 1000) + ' 秒', '');
     });
     renderAVJob(j);
+    const rep = (j && j.result) || {};
     if (j && j.status === 'error') setMsg('av-scan-msg', '扫描失败：' + j.error, 'bad');
-    else setMsg('av-scan-msg', '扫描完成', 'ok');
+    else if (rep.engine_note) setMsg('av-scan-msg', '扫描完成（引擎 ' + (rep.engine || '') + '）：' + rep.engine_note, 'warn');
+    else setMsg('av-scan-msg', '扫描完成（引擎 ' + (rep.engine || '') + '）', 'ok');
     await loadAV(); await loadQuarantine();
   } catch (e) {
     setMsg('av-scan-msg', '启动失败：' + e.message, 'bad');
+    await loadAV().catch(() => { btn.disabled = false; });
+    return;
   }
-  btn.disabled = false;
+  await loadAV().catch(() => { btn.disabled = false; });
 };
 $('av-refresh').onclick = () => { loadAV().catch(e => setMsg('av-scan-msg', '加载失败：' + e.message, 'bad')); loadQuarantine().catch(() => {}); };
 $('av-q-refresh').onclick = () => loadQuarantine().catch(e => setMsg('av-q-msg', '加载失败：' + e.message, 'bad'));

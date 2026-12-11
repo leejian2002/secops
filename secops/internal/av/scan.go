@@ -69,19 +69,22 @@ type Disposition struct {
 
 // ScanReport 是一次扫描的完整结果。
 type ScanReport struct {
-	Mode           string      `json:"mode"`
-	Roots          []string    `json:"roots"`
-	Since          *time.Time  `json:"since,omitempty"`
-	CandidateFiles int         `json:"candidate_files,omitempty"`
-	Truncated      bool        `json:"truncated,omitempty"`
-	Engine         string      `json:"engine,omitempty"`
-	Hits           []Hit       `json:"hits"`
-	Disposition    Disposition `json:"disposition"`
-	ScanError      string      `json:"scan_error,omitempty"`
-	Errors         []string    `json:"errors,omitempty"`
-	StartedAt      time.Time   `json:"started_at"`
-	FinishedAt     time.Time   `json:"finished_at"`
-	DurationMS     int64       `json:"duration_ms"`
+	Mode           string     `json:"mode"`
+	Roots          []string   `json:"roots"`
+	Since          *time.Time `json:"since,omitempty"`
+	CandidateFiles int        `json:"candidate_files,omitempty"`
+	Truncated      bool       `json:"truncated,omitempty"`
+	Engine         string     `json:"engine,omitempty"`
+	// EngineNote 说明本次为什么用这个引擎（自动启动 clamd、降级 clamscan 的原因）。
+	// 只在非默认路径时出现，界面据此解释"为什么这次很慢"。
+	EngineNote  string      `json:"engine_note,omitempty"`
+	Hits        []Hit       `json:"hits"`
+	Disposition Disposition `json:"disposition"`
+	ScanError   string      `json:"scan_error,omitempty"`
+	Errors      []string    `json:"errors,omitempty"`
+	StartedAt   time.Time   `json:"started_at"`
+	FinishedAt  time.Time   `json:"finished_at"`
+	DurationMS  int64       `json:"duration_ms"`
 }
 
 // scanArgs 构造 clamscan 的参数。
@@ -125,7 +128,7 @@ func runEngine(e Engine, args []string) ([]Hit, error) {
 				return hits, nil
 			}
 		}
-		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, boundedEngineOutput(text))
+		return hits, fmt.Errorf("扫描执行失败: %v: %s", err, summarizeEngineOutput(text))
 	}
 	return hits, nil
 }
@@ -147,6 +150,50 @@ func boundedEngineOutput(s string) string {
 		cut--
 	}
 	return s[:cut] + fmt.Sprintf("\n...(扫描器输出共 %d 字节，已截断)", len(s))
+}
+
+// reClamdSocket 匹配 clamdscan 连不上 clamd 的那句固定报错。
+var reClamdSocket = regexp.MustCompile(`Could not connect to clamd on (?:LocalSocket|TCPAddr)\s+([^\s:]+)`)
+
+// summarizeEngineOutput 把扫描器 stderr 压成"一条原因"。
+// 典型场景：clamdscan 对每个文件都打一遍 "Could not connect to clamd on LocalSocket ..."，
+// 原样返回就是十几屏重复，用户只想知道"clamd 没跑"。
+func summarizeEngineOutput(s string) string {
+	if m := reClamdSocket.FindStringSubmatch(s); m != nil {
+		return "clamd 未运行或 socket 不可用（" + m[1] + "）：请启动 clamav-daemon；本机有 clamscan 时 secops 会自动降级扫描"
+	}
+	seen := map[string]bool{}
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		lines = append(lines, line)
+		if len(lines) >= 6 {
+			break
+		}
+	}
+	return boundedEngineOutput(strings.Join(lines, "\n"))
+}
+
+// dedupeMessages 去掉重复/空错误，并限制条数：界面只展示一条主因 + 可展开细节。
+func dedupeMessages(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range in {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
 }
 
 // scanWithList 把文件清单写到临时文件，交给 clamdscan --file-list。
@@ -194,7 +241,7 @@ func ScanRoots(e Engine, roots, excludes []string, maxMB int) ([]Hit, []string, 
 		}
 	}
 	if len(scanErrs) > 0 {
-		return hits, warns, fmt.Errorf("%s", strings.Join(scanErrs, "; "))
+		return hits, warns, fmt.Errorf("%s", strings.Join(dedupeMessages(scanErrs), "; "))
 	}
 	return hits, warns, nil
 }
@@ -243,7 +290,7 @@ func ScanFiles(e Engine, files []string, maxMB int) ([]Hit, []string, error) {
 		}
 	}
 	if len(scanErrs) > 0 {
-		return hits, nil, fmt.Errorf("%s", strings.Join(scanErrs, "; "))
+		return hits, nil, fmt.Errorf("%s", strings.Join(dedupeMessages(scanErrs), "; "))
 	}
 	return hits, nil, nil
 }
@@ -425,10 +472,10 @@ func Execute(eng Engine, req ScanRequest, q Quarantine, lg *audit.Log, actor str
 
 	rep.Hits = hits
 	rep.Disposition = HandleHits(hits, req.Action, req.DryRun, q, lg, actor)
-	rep.Errors = warns
+	rep.Errors = dedupeMessages(warns)
 	if scanErr != nil {
 		rep.ScanError = scanErr.Error()
-		rep.Errors = append(rep.Errors, scanErr.Error())
+		rep.Errors = dedupeMessages(append(rep.Errors, scanErr.Error()))
 	}
 	rep.FinishedAt = time.Now()
 	rep.DurationMS = rep.FinishedAt.Sub(rep.StartedAt).Milliseconds()
@@ -452,6 +499,9 @@ func LogScan(lg *audit.Log, actor string, rep ScanReport) {
 		"deleted":     len(rep.Disposition.Deleted),
 		"duration_ms": rep.DurationMS,
 		"engine":      rep.Engine,
+	}
+	if rep.EngineNote != "" {
+		detail["engine_note"] = rep.EngineNote
 	}
 	if rep.CandidateFiles > 0 {
 		detail["candidate_files"] = rep.CandidateFiles

@@ -344,6 +344,9 @@ type InstallOptions struct {
 	NoService   bool
 	Upgrade     bool // 已装版本低于推荐时，先卸载旧版再安装
 	FromSource  bool // 发行版包与官方二进制都不可用时，从源码构建到 /opt/clamav
+	// Progress 在每一步开始前回调当前阶段名，供管理台显示"正在装依赖/编译/下载病毒库"。
+	// 传 nil 时忽略；回调必须在调用方保证线程安全。
+	Progress func(stage string)
 }
 
 // StepResult 是单步执行结果。
@@ -456,6 +459,9 @@ func Install(plan InstallPlan, opt InstallOptions) InstallResult {
 	waitSeen := false
 	dbReady := true
 	for _, step := range plan.Steps {
+		if opt.Progress != nil {
+			opt.Progress(step.Name)
+		}
 		if step.WaitDB {
 			r := StepResult{Name: step.Name}
 			ready, out := waitDatabase(opt.WaitSeconds)

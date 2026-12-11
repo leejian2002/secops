@@ -168,7 +168,9 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 		return res
 	}
 
-	eng, derr := Detect()
+	// 计划扫描也走同一套降级逻辑：clamd 没跑先尝试启动，起不来就用 clamscan 扫完，
+	// 而不是每 10 分钟失败一次。
+	eng, engNote, derr := SelectEngine(true, 30*time.Second)
 	if derr != nil {
 		res.Error = derr.Error()
 		if plan.Full {
@@ -220,6 +222,7 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 		}, q, lg, "scheduler")
 		st.FullAttemptFor = plan.FullTrigger
 		st.FullAttemptAt = rep.StartedAt
+		rep.EngineNote = engNote
 		if runErr == nil {
 			st.LastFull = plan.FullTrigger
 		}
@@ -237,6 +240,7 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 		}, q, lg, "scheduler")
 		// 无论成败都推进游标：失败后 10 分钟再试，而不是每 30 秒重试一次。
 		st.LastIncremental = rep.StartedAt
+		rep.EngineNote = engNote
 		record(rep, runErr)
 	}
 

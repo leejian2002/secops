@@ -200,6 +200,9 @@ func installFromSource(plan InstallPlan, opt InstallOptions) InstallResult {
 	}
 
 	for _, s := range steps {
+		if opt.Progress != nil {
+			opt.Progress(s.Name)
+		}
 		r := StepResult{Name: s.Name, Cmd: s.Cmd}
 		out, err := s.Run()
 		r.Output = clampOutput(out)

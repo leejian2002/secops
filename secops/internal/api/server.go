@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"secops/internal/audit"
+	"secops/internal/av"
 	"secops/internal/config"
 	"secops/internal/docker"
 	"secops/internal/fw"
@@ -36,6 +37,11 @@ type Server struct {
 	intelMu sync.Mutex
 	// settingsMu 串行化运行期设置的读-改-写，避免两个浏览器同时保存时后写覆盖前写
 	settingsMu sync.Mutex
+	// avRecMu 缓存"该走包管理器还是源码构建"的探测结果（apt-cache/dnf 查询不便宜）
+	avRecMu  sync.Mutex
+	avRec    av.InstallRecommendation
+	avRecAt  time.Time
+	avRecSet bool
 	// jobs 是异步任务（手动扫描 / 本地构建）的进程内状态
 	jobs     *jobRegistry
 	jobsOnce sync.Once
@@ -165,6 +171,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/av/status", s.auth(s.handleAVStatus))
 	mux.HandleFunc("/api/v1/av/scan", s.auth(s.handleAVScan))
 	mux.HandleFunc("/api/v1/av/scan/status", s.auth(s.handleAVScanStatus))
+	mux.HandleFunc("/api/v1/av/install", s.auth(s.handleAVInstall))
+	mux.HandleFunc("/api/v1/av/install/status", s.auth(s.handleAVInstallStatus))
 	mux.HandleFunc("/api/v1/av/quarantine", s.auth(s.handleQuarantine))
 	mux.HandleFunc("/api/v1/av/quarantine/restore", s.auth(s.handleQuarantineRestore))
 	mux.HandleFunc("/api/v1/av/quarantine/purge", s.auth(s.handleQuarantinePurge))

@@ -25,8 +25,11 @@ type jobState struct {
 	Status     string     `json:"status"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
-	Result     any        `json:"result,omitempty"`
-	Error      string     `json:"error,omitempty"`
+	// Progress 是当前阶段（如"编译（cmake --build，约 4 分钟）"），
+	// 让安装这种十几分钟的任务能告诉用户"卡在哪一步"。
+	Progress string `json:"progress,omitempty"`
+	Result   any    `json:"result,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 type jobRegistry struct {
@@ -71,12 +74,22 @@ func (r *jobRegistry) finish(id string, result any, err error) {
 	now := time.Now().UTC()
 	j.FinishedAt = &now
 	j.Result = result
+	j.Progress = ""
 	if err != nil {
 		j.Status = jobError
 		j.Error = err.Error()
 		return
 	}
 	j.Status = jobDone
+}
+
+// setProgress 更新运行中任务的阶段文案（安装类长任务用）。
+func (r *jobRegistry) setProgress(id, stage string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if j, ok := r.jobs[id]; ok && j.Status == jobRunning {
+		j.Progress = stage
+	}
 }
 
 func (r *jobRegistry) get(id string) (jobState, bool) {

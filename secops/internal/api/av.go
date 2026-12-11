@@ -17,12 +17,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"secops/internal/audit"
 	"secops/internal/av"
 )
 
 const avScanJobKind = "av.scan"
+const avInstallJobKind = "av.install"
 
 type avStatusView struct {
 	Enabled         bool         `json:"enabled"`
@@ -36,6 +38,24 @@ type avStatusView struct {
 	ScanStateError  string       `json:"scan_state_error,omitempty"`
 	Running         *jobState    `json:"running,omitempty"`
 	Recent          []jobState   `json:"recent,omitempty"`
+
+	// Health 是"扫描前体检"：未安装 / clamd 未运行 / 可用，界面先展示再去点扫描。
+	Health         av.EngineStatus          `json:"health"`
+	Recommendation av.InstallRecommendation `json:"install_recommendation"`
+	InstallRunning *jobState                `json:"install_running,omitempty"`
+	InstallRecent  []jobState               `json:"install_recent,omitempty"`
+}
+
+// avRecommendation 缓存 1 分钟：安装路径探测要跑 apt-cache/dnf，不必每次状态刷新都跑。
+func (s *Server) avRecommendation() av.InstallRecommendation {
+	s.avRecMu.Lock()
+	defer s.avRecMu.Unlock()
+	if s.avRecSet && time.Since(s.avRecAt) < time.Minute {
+		return s.avRec
+	}
+	rec := av.RecommendInstall()
+	s.avRec, s.avRecAt, s.avRecSet = rec, time.Now(), true
+	return rec
 }
 
 func (s *Server) avStatusView() avStatusView {
@@ -44,12 +64,14 @@ func (s *Server) avStatusView() avStatusView {
 		Action:        s.Cfg.AV.Action,
 		QuarantineDir: s.Paths.QuarDir,
 	}
-	if eng, err := av.Detect(); err == nil {
-		v.Engine = eng.String()
-		v.EngineAvailable = true
+	v.Health = av.Status()
+	if v.Health.State == av.StateNotInstalled {
+		v.EngineError = v.Health.Message
 	} else {
-		v.EngineError = err.Error()
+		v.EngineAvailable = true
+		v.Engine = v.Health.Kind + "(" + v.Health.Bin + ")"
 	}
+	v.Recommendation = s.avRecommendation()
 	if st, err := av.LoadScanState(av.ScanStatePath(s.Paths.StateDir)); err == nil {
 		v.ScanState = st
 	} else {
@@ -62,6 +84,10 @@ func (s *Server) avStatusView() avStatusView {
 		v.Running = &j
 	}
 	v.Recent = s.jobReg().listKind(avScanJobKind, 5)
+	if j, ok := s.jobReg().running(avInstallJobKind); ok {
+		v.InstallRunning = &j
+	}
+	v.InstallRecent = s.jobReg().listKind(avInstallJobKind, 3)
 	return v
 }
 
@@ -118,6 +144,12 @@ func (s *Server) handleAVScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 扫描前先体检：没装就直接说清楚，别让用户点下去再收一屏 clamd 报错。
+	if st := av.Status(); st.State == av.StateNotInstalled {
+		writeErr(w, http.StatusBadRequest, st.Message)
+		return
+	}
+
 	reg := s.jobReg()
 	if j, ok := reg.running(avScanJobKind); ok {
 		writeErr(w, http.StatusConflict, "已有扫描在进行（"+j.ID+"），等它结束再来")
@@ -132,7 +164,8 @@ func (s *Server) handleAVScan(w http.ResponseWriter, r *http.Request) {
 	dry := req.DryRun
 
 	go func() {
-		eng, derr := av.Detect()
+		// clamd 没跑就先尝试启动；起不来降级 clamscan，并把原因带进报告。
+		eng, note, derr := av.SelectEngine(true, 30*time.Second)
 		if derr != nil {
 			s.Log.Append(audit.Entry{Actor: actor, Action: "av.scan", Target: "engine", Result: "error",
 				Detail: map[string]any{"error": derr.Error(), "manual": true}})
@@ -144,6 +177,7 @@ func (s *Server) handleAVScan(w http.ResponseWriter, r *http.Request) {
 			Mode: "path", Roots: []string{p}, ExcludeDirs: excludes,
 			MaxFileSizeMB: maxMB, Action: action, DryRun: dry,
 		}, q, s.Log, actor)
+		rep.EngineNote = note
 		av.LogScan(s.Log, actor, rep)
 		if !dry && len(rep.Hits) > 0 {
 			// 手动扫描和定时扫描一样要即时告警；告警失败只留审计，不改变扫描结论。
@@ -307,4 +341,159 @@ func cleanAbsPath(raw, what string) (string, error) {
 func withinDir(p, dir string) bool {
 	p, dir = filepath.Clean(p), filepath.Clean(dir)
 	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
+}
+
+// ---------- ClamAV 一键安装 ----------
+
+type avInstallReq struct {
+	Confirm bool   `json:"confirm"`
+	DryRun  bool   `json:"dry_run"`
+	Distro  string `json:"distro"`
+	Path    string `json:"path"` // auto|package|source
+	Upgrade bool   `json:"upgrade"`
+}
+
+// avInstallDecision 复用 CLI 的判断口径，并允许请求显式覆盖（排练/排障用）。
+func (s *Server) avInstallDecision(reqPath, override string) (av.InstallRecommendation, av.InstallPlan, error) {
+	rec := s.avRecommendation()
+	var plan av.InstallPlan
+	var err error
+	if strings.TrimSpace(override) != "" {
+		plan, err = av.PlanInstallByID(override)
+		if err != nil {
+			return rec, plan, err
+		}
+		if d, derr := av.DetectDistro(); derr == nil && rec.Family == "" {
+			rec.Family = d.Family
+		}
+		rec.Path = "package"
+		rec.Reason = "按请求指定的发行版 " + override + " 使用包管理器"
+	} else {
+		d, derr := av.DetectDistro()
+		if derr != nil {
+			return rec, plan, fmt.Errorf("无法识别发行版：%v", derr)
+		}
+		plan, err = av.PlanInstall(d)
+		if err != nil {
+			return rec, plan, err
+		}
+	}
+	switch p := strings.ToLower(strings.TrimSpace(reqPath)); p {
+	case "", "auto":
+	case "package":
+		rec.Path = "package"
+		rec.Reason = "按请求强制走包管理器"
+	case "source":
+		rec.Path = "source"
+		rec.Reason = "按请求强制走源码构建"
+		rec.Estimate = "源码构建：编译约 4 分钟 + 首次病毒库下载十几分钟"
+	default:
+		return rec, plan, fmt.Errorf("path 只能是 auto|package|source")
+	}
+	return rec, plan, nil
+}
+
+func (s *Server) handleAVInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req avInstallReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	rec, plan, err := s.avInstallDecision(req.Path, req.Distro)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.DryRun {
+		res := av.Install(plan, av.InstallOptions{DryRun: true, FromSource: rec.Path == "source"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "dry_run": true, "recommendation": rec, "result": res,
+		})
+		return
+	}
+	if !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "安装 ClamAV 会装系统包/编译源码并下载病毒库，需要 confirm=true")
+		return
+	}
+	// 已经可用且拦截结论也是"包管理器"时短路，避免重复下载几百 MB 病毒库。
+	if st := av.Status(); st.State == av.StateReady && rec.Path == "package" && !req.Upgrade {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "already": true, "engine": st.Kind, "version": st.Version,
+			"database_ready": st.DatabaseReady, "state": st.State,
+			"hint": "ClamAV 已可用；如需换成源码版或升级，请显式选择源码构建/升级",
+		})
+		return
+	}
+	reg := s.jobReg()
+	if j, ok := reg.running(avInstallJobKind); ok {
+		writeErr(w, http.StatusConflict, "已有安装任务在进行（"+j.ID+"），等它结束再来")
+		return
+	}
+	job := reg.create(avInstallJobKind)
+	actor := remoteActor(r)
+
+	go func() {
+		opts := av.InstallOptions{
+			FromSource:  rec.Path == "source",
+			Upgrade:     req.Upgrade,
+			WaitSeconds: 600,
+			Progress: func(stage string) {
+				reg.setProgress(job.ID, stage)
+			},
+		}
+		res := av.Install(plan, opts)
+		// 安装会改变版本与病毒库，清掉推荐缓存，下次状态刷新重新探测。
+		s.avRecMu.Lock()
+		s.avRecSet = false
+		s.avRecMu.Unlock()
+
+		detail := map[string]any{
+			"family": rec.Family, "path": rec.Path, "reason": rec.Reason,
+			"version": res.Version, "engine": res.Engine,
+			"database_ready": res.DatabaseReady, "from_source": res.FromSource,
+		}
+		result := "ok"
+		if res.Error != "" {
+			result = "error"
+			detail["error"] = res.Error
+		}
+		s.Log.Append(audit.Entry{Actor: actor, Action: "av.install", Target: rec.Family, Result: result, Detail: detail})
+		if res.Error != "" {
+			reg.finish(job.ID, res, fmt.Errorf("%s", res.Error))
+			return
+		}
+		reg.finish(job.ID, res, nil)
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok": true, "job": job, "recommendation": rec,
+		"hint": "安装在后台执行（源码构建约 4 分钟编译 + 病毒库下载；包安装视网速）；轮询 /api/v1/av/install/status?id=" + job.ID,
+	})
+}
+
+func (s *Server) handleAVInstallStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		recent := s.jobReg().listKind(avInstallJobKind, 1)
+		if len(recent) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"job": nil})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"job": recent[0]})
+		return
+	}
+	j, ok := s.jobReg().get(id)
+	if !ok || j.Kind != avInstallJobKind {
+		writeErr(w, http.StatusNotFound, "没有这个安装任务: "+id)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": j})
 }

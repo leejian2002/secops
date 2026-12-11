@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,54 @@ func TestAVScanValidation(t *testing.T) {
 	}
 	if v.Action == "" {
 		t.Fatal("status 应回显当前处置动作")
+	}
+	if v.Health.State != av.StateNotInstalled && v.Health.State != av.StateClamdDown && v.Health.State != av.StateReady {
+		t.Fatalf("health.state 取值非法：%q", v.Health.State)
+	}
+	if v.Health.Message == "" {
+		t.Fatal("status 应带回引擎状态说明（界面直接展示，避免点下去才报错）")
+	}
+	if v.Recommendation.Path != "package" && v.Recommendation.Path != "source" {
+		t.Fatalf("install_recommendation.path 取值非法：%q", v.Recommendation.Path)
+	}
+}
+
+func TestAVInstallValidation(t *testing.T) {
+	s := newSettingsTestServer(t)
+	if rec := postJSON(t, s.handleAVInstall, `{}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺少 confirm 应 400，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := postJSON(t, s.handleAVInstall, `{"dry_run":true,"distro":"debian","path":"bogus"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法 path 应 400，实际 %d", rec.Code)
+	}
+	if rec := postJSON(t, s.handleAVInstall, `{"dry_run":true,"distro":"plan9"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("未知发行版演练应 400，实际 %d", rec.Code)
+	}
+}
+
+func TestAVInstallDryRun(t *testing.T) {
+	s := newSettingsTestServer(t)
+	rec := postJSON(t, s.handleAVInstall, `{"dry_run":true,"distro":"debian"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dry-run 应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "apt-get") || !strings.Contains(body, "planned") {
+		t.Fatalf("dry-run 应回显 Debian 安装步骤：%s", body)
+	}
+	if !strings.Contains(body, `"recommendation"`) {
+		t.Fatalf("应同时回显本次该走哪条安装路径：%s", body)
+	}
+}
+
+func TestAVInstallStatusEmpty(t *testing.T) {
+	s := newSettingsTestServer(t)
+	rec := getJSON(t, s.handleAVInstallStatus, "/api/v1/av/install/status")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install/status 应 200，实际 %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"job":null`) {
+		t.Fatalf("没有安装任务时应返回 job:null：%s", rec.Body.String())
 	}
 }
 
