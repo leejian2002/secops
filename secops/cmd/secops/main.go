@@ -937,7 +937,8 @@ func avScan(args []string) int {
 		rep = av.ScanReport{Mode: "path", Roots: []string{*path}, Engine: "simulated",
 			Hits: hits, Disposition: disp, StartedAt: now, FinishedAt: now}
 	} else {
-		eng, derr := av.Detect()
+		// 与 Web/调度器一致：clamd 没跑先尝试启动，起不来降级 clamscan，而不是直接失败。
+		eng, note, derr := av.SelectEngine(true, 30*time.Second)
 		if derr != nil {
 			return die(derr)
 		}
@@ -947,7 +948,7 @@ func avScan(args []string) int {
 			MaxFileSizeMB: b.cfg.AV.MaxFileSizeMB, Action: *action, DryRun: *dry,
 			Yara: yr,
 		}, q, b.lg, "cli")
-		rep.EngineNote = ynote
+		rep.EngineNote = av.JoinNotes(note, ynote)
 		hits = rep.Hits
 	}
 

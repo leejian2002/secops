@@ -372,8 +372,8 @@ func scanRealtimeBatch(cfg *config.Config, p config.Paths, lg *audit.Log, batch 
 	})
 }
 
-// joinNotes 把 ClamAV 与 YARA 的说明拼成一条，空值跳过。
-func joinNotes(parts ...string) string {
+// JoinNotes 把多个引擎的说明拼成一条，空值跳过（CLI/API/调度器共用）。
+func JoinNotes(parts ...string) string {
 	var out []string
 	for _, p := range parts {
 		if p = strings.TrimSpace(p); p != "" {
@@ -382,6 +382,9 @@ func joinNotes(parts ...string) string {
 	}
 	return strings.Join(out, "；")
 }
+
+// joinNotes 是包内旧名，保留给现有调用点。
+func joinNotes(parts ...string) string { return JoinNotes(parts...) }
 
 // RealtimeHint 在配置启用但依赖缺失时给出可执行提示（CLI/文档共用）。
 func RealtimeHint(st RealtimeStatus) string {
