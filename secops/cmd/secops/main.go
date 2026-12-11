@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -887,61 +885,15 @@ func avEngines(args []string) int {
 		"engines":  av.Inventory(b.cfg.AV.YaraRulesDirs),
 		"realtime": av.RealtimeSnapshot(b.cfg),
 	}
-	// 实时监控的计数只存在 daemon 进程里，CLI 自己探测永远是 0；
-	// 能连上 daemon 的 unix socket 就用 daemon 的视角（需要 root 或同 uid）。
-	if rt, derr := readRealtimeFromDaemon(b.cfg.APISocket); derr == nil {
+	// 实时监控的计数只存在 secopsd 进程里。CLI 不去连 daemon socket（同一 socket
+	// 上最小请求会等不到响应头），而是明确告诉用户去管理台看运行态。
+	if b.cfg.AV.RealtimeEnabled {
+		rt := av.RealtimeSnapshot(b.cfg)
+		rt.Message = "实时监控由 secopsd 维护：CLI 只显示配置，运行计数/命中请从管理台或 daemon 的 /api/v1/av/status 查看"
 		out["realtime"] = rt
-		out["realtime_source"] = "daemon"
-	} else {
-		out["realtime_source"] = "local"
-		out["realtime_hint"] = "本地进程看不到实时监控计数（" + derr.Error() + "）；请从管理台查看运行态"
 	}
 	printJSON(out)
 	return 0
-}
-
-// readRealtimeFromDaemon 通过 unix socket 读 /api/v1/av/status 里的 realtime 段。
-//
-// 刻意手写最小 HTTP/1.1 请求，而不是用 http.Client + unix Transport：
-// 后者在这个 socket 上会等到超时（收不到响应头），而同样请求用 curl 正常。
-func readRealtimeFromDaemon(sock string) (av.RealtimeStatus, error) {
-	if sock == "" {
-		return av.RealtimeStatus{}, fmt.Errorf("未配置 api_socket")
-	}
-	conn, err := net.DialTimeout("unix", sock, 3*time.Second)
-	if err != nil {
-		return av.RealtimeStatus{}, fmt.Errorf("连接 daemon socket 失败: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	req := "GET /api/v1/av/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-	if _, err := conn.Write([]byte(req)); err != nil {
-		return av.RealtimeStatus{}, fmt.Errorf("发送请求失败: %v", err)
-	}
-	raw, err := io.ReadAll(conn)
-	if err != nil {
-		return av.RealtimeStatus{}, fmt.Errorf("读取响应失败: %v", err)
-	}
-	text := string(raw)
-	i := strings.Index(text, "\r\n\r\n")
-	if i < 0 {
-		return av.RealtimeStatus{}, fmt.Errorf("响应格式异常（无空行分隔）")
-	}
-	head, body := text[:i], text[i+4:]
-	if !strings.Contains(head, " 200 ") {
-		status := head
-		if i := strings.Index(head, "\r\n"); i > 0 {
-			status = head[:i]
-		}
-		return av.RealtimeStatus{}, fmt.Errorf("daemon 返回 %s", status)
-	}
-	var payload struct {
-		Realtime av.RealtimeStatus `json:"realtime"`
-	}
-	if err := json.Unmarshal([]byte(body), &payload); err != nil {
-		return av.RealtimeStatus{}, fmt.Errorf("解析 daemon 响应失败: %v", err)
-	}
-	return payload.Realtime, nil
 }
 
 // avLMDUpdate 更新 LMD 签名并链接进 ClamAV、重载 clamd（需要 root）。
