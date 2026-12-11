@@ -173,10 +173,20 @@ func tryStartClamd(wait time.Duration) (unit, out string) {
 				break
 			}
 			b, err := exec.Command("systemctl", "start", u).CombinedOutput()
+			msg := strings.TrimSpace(string(b))
+			// systemctl start 在"条件不满足"时也返回 0，但单元根本没跑；
+			// 这里补一句人能看懂的原因（Ubuntu 的 clamav-daemon 要求 main.cvd，
+			// 而 ClamAV 1.4+ 已不再分发 main 库，属于最常见的起不来原因）。
+			if err == nil && exec.Command("systemctl", "is-active", "--quiet", u).Run() != nil && msg == "" {
+				if cond := conditionResult(u); cond != "" && cond != "yes" {
+					msg = "单元 " + u + " 被 systemd 条件跳过（ConditionResult=" + cond +
+						"）；常见原因是缺 /var/lib/clamav/main.cvd（ClamAV 1.4+ 已不再分发 main 库）"
+				}
+			}
 			// 只保留第一个有内容的报错：最后一个往往是 "clamd.service not found"，
 			// 会把真正的原因（例如 clamav-daemon 被 mask）盖掉。
-			if out == "" && strings.TrimSpace(string(b)) != "" {
-				out = strings.TrimSpace(string(b))
+			if out == "" && msg != "" {
+				out = msg
 			}
 			if err == nil && exec.Command("systemctl", "is-active", "--quiet", u).Run() == nil {
 				unit = u
@@ -257,6 +267,15 @@ func engineConf(kind string) string {
 		return sourceClamdConf()
 	}
 	return ""
+}
+
+// conditionResult 返回 systemd 单元的 ConditionResult（yes/no）；拿不到时返回空。
+func conditionResult(unit string) string {
+	out, err := exec.Command("systemctl", "show", "-p", "ConditionResult", "--value", unit).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // InstallRecommendation 描述管理台一键安装本次该走哪条路径。
