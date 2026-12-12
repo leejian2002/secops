@@ -22,14 +22,17 @@ import (
 const alertTestCooldown = 10 * time.Second
 
 type alertTestReq struct {
-	Kind         string    `json:"kind"`
-	SMTPHost     *string   `json:"smtp_host"`
-	SMTPPort     *int      `json:"smtp_port"`
-	SMTPUser     *string   `json:"smtp_user"`
-	SMTPPassword *string   `json:"smtp_password"`
-	From         *string   `json:"from"`
-	To           *[]string `json:"to"`
-	Webhook      *string   `json:"webhook"`
+	Kind           string    `json:"kind"`
+	SMTPHost       *string   `json:"smtp_host"`
+	SMTPPort       *int      `json:"smtp_port"`
+	SMTPUser       *string   `json:"smtp_user"`
+	SMTPPassword   *string   `json:"smtp_password"`
+	From           *string   `json:"from"`
+	To             *[]string `json:"to"`
+	Webhook        *string   `json:"webhook"`
+	WebhookFormat  *string   `json:"webhook_format"`
+	WebhookKeyword *string   `json:"webhook_keyword"`
+	WebhookSecret  *string   `json:"webhook_secret"`
 }
 
 func (s *Server) handleAlertTest(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +143,37 @@ func (s *Server) handleAlertTest(w http.ResponseWriter, r *http.Request) {
 			}
 			raw = v
 		}
-		res = report.ProbeWebhook(report.WebhookProbeOptions{URL: raw, Timeout: 10 * time.Second})
+		format := cfg.Notify.WebhookFormat
+		if req.WebhookFormat != nil {
+			format = *req.WebhookFormat
+		}
+		format, err := report.NormalizeWebhookFormat(format)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		keyword := cfg.Notify.WebhookKeyword
+		if req.WebhookKeyword != nil {
+			keyword = strings.TrimSpace(*req.WebhookKeyword)
+			if len(keyword) > 64 || strings.ContainsAny(keyword, "\r\n\x00") {
+				writeErr(w, http.StatusBadRequest, "钉钉关键词非法（>64 或含换行）")
+				return
+			}
+		}
+		secret := cfg.Notify.WebhookSecret
+		if req.WebhookSecret != nil {
+			if len(*req.WebhookSecret) > 256 || strings.ContainsAny(*req.WebhookSecret, "\r\n\x00") {
+				writeErr(w, http.StatusBadRequest, "钉钉加签密钥非法（>256 或含换行）")
+				return
+			}
+			secret = *req.WebhookSecret
+		}
+		res = report.ProbeWebhook(report.WebhookProbeOptions{
+			URL: raw, Format: format, Keyword: keyword, Secret: secret, Timeout: 10 * time.Second,
+		})
+		detail["webhook_format"] = format
+		detail["webhook_keyword"] = keyword
+		detail["webhook_secret_set"] = secret != ""
 	}
 
 	detail["ok"] = res.OK

@@ -208,6 +208,13 @@ type Config struct {
 		From         string   `json:"from"`
 		To           []string `json:"to"`
 		Webhook      string   `json:"webhook"`
+		// WebhookFormat 决定请求体结构（generic|wecom|dingtalk|feishu|slack）；
+		// 留空 = generic，保持旧配置文件的行为不变。
+		WebhookFormat string `json:"webhook_format,omitempty"`
+		// WebhookKeyword 是钉钉"关键词"安全设置要匹配的词，默认 secops。
+		WebhookKeyword string `json:"webhook_keyword,omitempty"`
+		// WebhookSecret 是钉钉"加签"模式的密钥；只从 0600 运行期文件读，不写回 config.json。
+		WebhookSecret string `json:"webhook_secret,omitempty"`
 	} `json:"notify"`
 
 	// Report 是运行日报/周报/月报的全局开关与归档策略。

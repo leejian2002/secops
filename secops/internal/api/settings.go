@@ -255,11 +255,19 @@ type alertSettingsView struct {
 	To                []string `json:"to"`
 	HasWebhook        bool     `json:"has_webhook"`
 	WebhookHint       string   `json:"webhook_hint"`
+	WebhookFormat     string   `json:"webhook_format"`
+	WebhookKeyword    string   `json:"webhook_keyword"`
+	HasWebhookSecret  bool     `json:"has_webhook_secret"`
 	Warnings          []string `json:"warnings"`
 	RuntimePath       string   `json:"runtime_path"`
 }
 
 func (s *Server) alertSettingsView() alertSettingsView {
+	format, _ := report.NormalizeWebhookFormat(s.Cfg.Notify.WebhookFormat)
+	keyword := s.Cfg.Notify.WebhookKeyword
+	if strings.TrimSpace(keyword) == "" {
+		keyword = report.DefaultWebhookKeyword
+	}
 	v := alertSettingsView{
 		Channels:          s.Cfg.AV.AlertChannels,
 		EffectiveChannels: av.AlertChannels(s.Cfg),
@@ -271,6 +279,9 @@ func (s *Server) alertSettingsView() alertSettingsView {
 		To:                s.Cfg.Notify.To,
 		HasWebhook:        strings.TrimSpace(s.Cfg.Notify.Webhook) != "",
 		WebhookHint:       maskWebhook(s.Cfg.Notify.Webhook),
+		WebhookFormat:     format,
+		WebhookKeyword:    keyword,
+		HasWebhookSecret:  s.Cfg.Notify.WebhookSecret != "",
 		Warnings:          alertWarnings(s.Cfg),
 		RuntimePath:       config.RuntimeSettingsPath(s.Paths.StateDir),
 	}
@@ -325,14 +336,17 @@ func maskWebhook(raw string) string {
 }
 
 type alertSettingsReq struct {
-	Channels     *[]string `json:"channels"`
-	SMTPHost     *string   `json:"smtp_host"`
-	SMTPPort     *int      `json:"smtp_port"`
-	SMTPUser     *string   `json:"smtp_user"`
-	SMTPPassword *string   `json:"smtp_password"`
-	From         *string   `json:"from"`
-	To           *[]string `json:"to"`
-	Webhook      *string   `json:"webhook"`
+	Channels       *[]string `json:"channels"`
+	SMTPHost       *string   `json:"smtp_host"`
+	SMTPPort       *int      `json:"smtp_port"`
+	SMTPUser       *string   `json:"smtp_user"`
+	SMTPPassword   *string   `json:"smtp_password"`
+	From           *string   `json:"from"`
+	To             *[]string `json:"to"`
+	Webhook        *string   `json:"webhook"`
+	WebhookFormat  *string   `json:"webhook_format"`
+	WebhookKeyword *string   `json:"webhook_keyword"`
+	WebhookSecret  *string   `json:"webhook_secret"`
 }
 
 func (s *Server) handleAlertSettings(w http.ResponseWriter, r *http.Request) {
@@ -353,13 +367,16 @@ func (s *Server) updateAlertSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var (
-		channels []string
-		host     string
-		smUser   string
-		from     string
-		webhook  string
-		password string
-		to       []string
+		channels  []string
+		host      string
+		smUser    string
+		from      string
+		webhook   string
+		whFormat  string
+		whKeyword string
+		whSecret  string
+		password  string
+		to        []string
 	)
 	if req.Channels != nil {
 		v, err := cleanChannels(*req.Channels)
@@ -404,6 +421,38 @@ func (s *Server) updateAlertSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		webhook = v
+	}
+	if req.WebhookFormat != nil {
+		v, err := report.NormalizeWebhookFormat(*req.WebhookFormat)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		whFormat = v
+	}
+	if req.WebhookKeyword != nil {
+		v := strings.TrimSpace(*req.WebhookKeyword)
+		if len(v) > 64 {
+			writeErr(w, http.StatusBadRequest, "钉钉关键词过长（>64）")
+			return
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			writeErr(w, http.StatusBadRequest, "钉钉关键词含换行或空字节")
+			return
+		}
+		whKeyword = v
+	}
+	if req.WebhookSecret != nil {
+		// 与 SMTP 密码同级：不 trim、不回显，只挡换行/空字节。
+		if len(*req.WebhookSecret) > 256 {
+			writeErr(w, http.StatusBadRequest, "钉钉加签密钥过长（>256）")
+			return
+		}
+		if strings.ContainsAny(*req.WebhookSecret, "\r\n\x00") {
+			writeErr(w, http.StatusBadRequest, "钉钉加签密钥含换行或空字节")
+			return
+		}
+		whSecret = *req.WebhookSecret
 	}
 	if req.SMTPPassword != nil {
 		// 密码不 trim：首尾空格可能就是密码的一部分；只挡换行/空字节。
@@ -471,6 +520,18 @@ func (s *Server) updateAlertSettings(w http.ResponseWriter, r *http.Request) {
 		s.Cfg.Notify.Webhook = webhook
 		rt.Alert.Webhook = &webhook
 	}
+	if req.WebhookFormat != nil {
+		s.Cfg.Notify.WebhookFormat = whFormat
+		rt.Alert.WebhookFormat = &whFormat
+	}
+	if req.WebhookKeyword != nil {
+		s.Cfg.Notify.WebhookKeyword = whKeyword
+		rt.Alert.WebhookKeyword = &whKeyword
+	}
+	if req.WebhookSecret != nil {
+		s.Cfg.Notify.WebhookSecret = whSecret
+		rt.Alert.WebhookSecret = &whSecret
+	}
 	if err := rt.Save(s.Paths.StateDir); err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存运行期设置失败: "+err.Error())
 		return
@@ -482,7 +543,10 @@ func (s *Server) updateAlertSettings(w http.ResponseWriter, r *http.Request) {
 			"smtp_host": s.Cfg.Notify.SMTPHost, "smtp_port": s.Cfg.Notify.SMTPPort,
 			"smtp_user": s.Cfg.Notify.SMTPUser, "has_password": s.Cfg.Notify.SMTPPassword != "",
 			"from": s.Cfg.Notify.From, "to": len(s.Cfg.Notify.To),
-			"webhook_set": strings.TrimSpace(s.Cfg.Notify.Webhook) != "",
+			"webhook_set":        strings.TrimSpace(s.Cfg.Notify.Webhook) != "",
+			"webhook_format":     s.Cfg.Notify.WebhookFormat,
+			"webhook_keyword":    s.Cfg.Notify.WebhookKeyword,
+			"webhook_secret_set": s.Cfg.Notify.WebhookSecret != "",
 		},
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": s.alertSettingsView()})

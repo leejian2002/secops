@@ -445,6 +445,19 @@
         <label>Webhook URL（留空=不改）</label>
         <input type="text" id="alert-webhook" placeholder="https://...">
         <label><input type="checkbox" id="alert-webhook-clear"> 清除已保存的 webhook</label>
+        <label>Webhook 格式（要和企业微信/钉钉/飞书/Slack 群机器人一致）</label>
+        <select id="alert-webhook-format">
+          <option value="generic">通用 JSON（自建端点）</option>
+          <option value="wecom">企业微信群机器人</option>
+          <option value="dingtalk">钉钉群机器人（关键词/加签）</option>
+          <option value="feishu">飞书自定义机器人</option>
+          <option value="slack">Slack Incoming Webhook</option>
+        </select>
+        <label>钉钉关键词（正文必须包含，默认 secops）</label>
+        <input type="text" id="alert-webhook-keyword" placeholder="secops">
+        <label>钉钉加签密钥（留空=不改；关键词模式不用填）</label>
+        <input type="password" id="alert-webhook-secret" autocomplete="new-password">
+        <label><input type="checkbox" id="alert-webhook-secret-clear"> 清除已保存的加签密钥</label>
       </div>
       <div class="rptcard">
         <h3>SMTP</h3>
@@ -471,9 +484,13 @@
     </div>
     <div class="row" style="margin-top:2px"><span id="alert-test-result" class="msg"></span></div>
     <p style="color:var(--muted);margin:10px 0 0">
-      两个通道都不勾 = 自动（配了哪个用哪个）。密码与 webhook 的路径/查询串只写 0600 文件，界面不回显明文。<br>
+      两个通道都不勾 = 自动（配了哪个用哪个）。密码、webhook 的路径/查询串与钉钉加签密钥只写 0600 文件，界面不回显明文。<br>
       「测试」会用表单里<strong>当前填的值</strong>（含还没保存的）真发一封测试信 / 真打一次 webhook：
-      邮件主题带「测试」标识、webhook 载荷带 <code>test:true</code>，都不会被当成真实告警；同一通道 10 秒内只能测一次。
+      邮件主题带「测试」标识、webhook 载荷带测试标记并<strong>按所选格式</strong>组装，都不会被当成真实告警；同一通道 10 秒内只能测一次。<br>
+      群机器人 URL 都从群设置里拿：企业微信「群机器人 → 添加 → Webhook 地址」、钉钉「群设置 → 智能群助手 → 机器人 → Webhook」、
+      飞书「群设置 → 群机器人 → 添加自定义机器人 → Webhook 地址」、Slack「Incoming Webhooks → Add to Slack」。<br>
+      钉钉的安全设置选「关键词」时填一个正文必含的词（默认 <code>secops</code>，报告标题天然带）；
+      选「加签」时把 <code>SEC…</code> 密钥填到上面，程序会自动补 timestamp 与 sign。
     </p>
   </section>
 <section class="wide" id="sec-intel">
@@ -1367,6 +1384,11 @@ async function loadAlertSettings() {
   $('alert-webhook').placeholder = r.has_webhook
     ? ('已配置 ' + r.webhook_hint + '，留空=不改') : 'https://...';
   $('alert-webhook-clear').checked = false;
+  $('alert-webhook-format').value = r.webhook_format || 'generic';
+  $('alert-webhook-keyword').value = r.webhook_keyword || 'secops';
+  $('alert-webhook-secret').value = '';
+  $('alert-webhook-secret').placeholder = r.has_webhook_secret ? '已配置，留空=不改' : '（未配置）';
+  $('alert-webhook-secret-clear').checked = false;
   $('alert-smtp-host').value = r.smtp_host || '';
   $('alert-smtp-port').value = r.smtp_port || '';
   $('alert-smtp-user').value = r.smtp_user || '';
@@ -1384,6 +1406,10 @@ async function loadAlertSettings() {
 }
 
 // 连通测试：用表单里当前的值真发一封测试信 / 真打一次 webhook（不保存配置）。
+const WEBHOOK_FORMAT_LABEL = {
+  generic: '通用 JSON', wecom: '企业微信', dingtalk: '钉钉', feishu: '飞书', slack: 'Slack'
+};
+
 function alertTestBody(kind) {
   const b = { kind: kind };
   const port = parseInt($('alert-smtp-port').value, 10);
@@ -1394,6 +1420,9 @@ function alertTestBody(kind) {
   b.to = splitLines($('alert-smtp-to').value);
   if ($('alert-smtp-pass').value) b.smtp_password = $('alert-smtp-pass').value;
   if (kind === 'webhook' && $('alert-webhook').value.trim()) b.webhook = $('alert-webhook').value.trim();
+  b.webhook_format = $('alert-webhook-format').value;
+  b.webhook_keyword = $('alert-webhook-keyword').value.trim();
+  if ($('alert-webhook-secret').value) b.webhook_secret = $('alert-webhook-secret').value;
   return JSON.stringify(b);
 }
 
@@ -1413,11 +1442,13 @@ async function runAlertTest(kind, btn) {
           (r.note ? '（' + r.note + '）' : '');
       } else {
         el.textContent = '连通 · ' + r.target + ' · HTTP ' + r.status_code + ' · ' + ms +
+          ' · 格式 ' + (WEBHOOK_FORMAT_LABEL[r.format] || r.format || '通用 JSON') +
           (r.response ? ' · 响应：' + r.response : '');
       }
       el.className = 'msg ok';
     } else {
       el.textContent = '未通过[' + (r.error_kind || '错误') + '] · ' + ms + ' · ' + (r.target || '-') +
+        (r.format ? ' · 格式 ' + (WEBHOOK_FORMAT_LABEL[r.format] || r.format) : '') +
         ' · ' + (r.error || '未知错误');
       el.className = 'msg bad';
     }
@@ -1446,6 +1477,13 @@ $('alert-save').onclick = async () => {
   body.smtp_user = $('alert-smtp-user').value.trim();
   body.from = $('alert-smtp-from').value.trim();
   body.to = splitLines($('alert-smtp-to').value);
+  body.webhook_format = $('alert-webhook-format').value;
+  body.webhook_keyword = $('alert-webhook-keyword').value.trim();
+  if ($('alert-webhook-secret-clear').checked) {
+    body.webhook_secret = '';
+  } else if ($('alert-webhook-secret').value) {
+    body.webhook_secret = $('alert-webhook-secret').value;
+  }
   if ($('alert-smtp-pass-clear').checked) {
     body.smtp_password = '';
   } else if ($('alert-smtp-pass').value) {

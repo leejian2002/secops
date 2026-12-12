@@ -9,8 +9,8 @@ package report
 
 import (
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -275,18 +275,11 @@ func buildMessage(from string, to []string, subject, body string) []byte {
 	return []byte(b.String())
 }
 
-type webhookPayload struct {
-	Kind     string    `json:"kind"`
-	Window   *Window   `json:"window,omitempty"`
-	Subject  string    `json:"subject"`
-	Findings []string  `json:"findings,omitempty"`
-	Markdown string    `json:"markdown"`
-	SentAt   time.Time `json:"sent_at"`
-}
-
-// SendWebhook 把摘要 + 全文 POST 到 notify.webhook。
+// SendWebhook 把摘要 + 全文按所选格式 POST 到 notify.webhook。
 //
 // 只发 POST JSON，不跟随跳转（避免被 302 到内网地址）；10s 超时。
+// 群机器人常在 HTTP 200 的响应体里用 errcode 拒收（关键词不命中、加签错误等），
+// 这里一并检查，避免"界面显示已发送、群里没有消息"。
 func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 	url = strings.TrimSpace(url)
 	if url == "" {
@@ -295,6 +288,10 @@ func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		return fmt.Errorf("webhook 只允许 http(s): %q", url)
 	}
+	format, err := NormalizeWebhookFormat(cfg.Notify.WebhookFormat)
+	if err != nil {
+		return err
+	}
 	// 报告有窗口；病毒告警这类即时消息没有窗口，直接省略 window 字段，
 	// 避免下游看到 0001-01-01 的空时间。
 	var win *Window
@@ -302,11 +299,17 @@ func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 		w := d.Window
 		win = &w
 	}
-	p := webhookPayload{Kind: string(d.Kind), Window: win, Subject: SanitizeHeader(d.Subject),
-		Markdown: d.Markdown, SentAt: time.Now()}
-	b, err := json.Marshal(p)
+	now := time.Now()
+	body, err := BuildWebhookBody(format, cfg.Notify.WebhookKeyword, WebhookMessage{
+		Kind: string(d.Kind), Window: win, Subject: d.Subject, Markdown: d.Markdown, SentAt: now,
+	})
 	if err != nil {
 		return err
+	}
+	if format == WebhookDingTalk {
+		if url, err = DingTalkSignedURL(url, cfg.Notify.WebhookSecret, now); err != nil {
+			return err
+		}
 	}
 	client := &http.Client{
 		Timeout: 10 * time.Second,
@@ -314,7 +317,7 @@ func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(b)))
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -325,8 +328,12 @@ func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 		return err
 	}
 	defer resp.Body.Close()
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook 返回 %d", resp.StatusCode)
+		return fmt.Errorf("webhook 返回 %d：%s", resp.StatusCode, truncateOneLine(string(rb), 200))
+	}
+	if apiErr := WebhookAPIError(format, rb); apiErr != "" {
+		return fmt.Errorf("%s 拒收：%s", WebhookFormatLabel(format), apiErr)
 	}
 	return nil
 }

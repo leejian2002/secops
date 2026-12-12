@@ -127,7 +127,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
 | Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 9 组（认证 8 + 审计写入 1）；2026-12-09 dev-122 端到端验证（见 6.12） |
 | 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人；**接收人默认继承告警渠道收件人并预填到输入框**，SMTP 可用时默认勾「邮件」，「实际发送给」始终显示真实地址 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）+ 继承/迁移 9 组；dev-122 状态接口与浏览器实测预填、默认通道与继承，见 6.7.8 / 6.21.4 / 6.21.5 |
-| 告警渠道连通测试：管理台「测试邮件 / 测试 Webhook」用表单当前值（含未保存）真发一封测试信 / 真打一次 webhook，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应、HTTP 状态与响应片段；失败分 config/dns/connect_refused/timeout/tls/auth/recipient_rejected/sender_rejected/plaintext_refused/http/network/smtp；同通道 10 秒冷却，审计 `notify.test` 不记密码、webhook 只记 `scheme://host/…` | `internal/report/probe.go` `internal/api/alertprobe.go` `web/index.html` | 单测用假 SMTP / httptest 覆盖成功、认证失败、收件人被拒、连接被拒、明文拒绝、webhook 2xx/非 2xx；2026-12-12 dev-122 真实 SMTP 投递 + 本地桩验证，见 6.21 |
+| 告警渠道连通测试：管理台「测试邮件 / 测试 Webhook」用表单当前值（含未保存）真发一封测试信 / 真打一次 webhook，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应、HTTP 状态与响应片段；失败分 config/dns/connect_refused/timeout/tls/auth/recipient_rejected/sender_rejected/plaintext_refused/http/network/smtp；同通道 10 秒冷却，审计 `notify.test` 不记密码、webhook 只记 `scheme://host/…`；webhook 支持通用/企业微信/钉钉（关键词/加签）/飞书/Slack 五种格式 | `internal/report/probe.go` `internal/report/webhook.go` `internal/api/alertprobe.go` `web/index.html` | 单测用假 SMTP / httptest 覆盖成功、认证失败、收件人被拒、连接被拒、明文拒绝、webhook 各格式字段与平台 errcode；2026-12-12 dev-122 真实 SMTP 投递 + 本地桩逐一验证 5 种格式，见 6.21 / 6.21.6 |
 | API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + 登录会话/Bearer 反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 认证登录已做端到端验证（6.12）；`secopsd` 常驻启动仍未验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
 
@@ -1055,7 +1055,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 |---|---|---|
 | GET/POST | `/api/v1/settings/scan` | 查看/修改扫描计划 |
 | GET/POST | `/api/v1/settings/alert` | 查看/修改告警渠道与 SMTP/webhook |
-| POST | `/api/v1/settings/alert/test` | 连通测试：`{"kind":"mail"\|"webhook"}`，可用表单里未保存的值；10 秒冷却，失败分类（见 6.21） |
+| POST | `/api/v1/settings/alert/test` | 连通测试：`{"kind":"mail"\|"webhook"}`，可用表单里未保存的值；webhook 另收 `webhook_format`/`webhook_keyword`/`webhook_secret`；10 秒冷却，失败分类（见 6.21） |
 | GET/POST | `/api/v1/geo/settings` | 查看/修改 GeoIP 开关与数据源 |
 | GET | `/api/v1/geo/status` | 库文件、凭据状态、已生成集合（新增 `enabled/source/download_allowed`） |
 | POST | `/api/v1/intel/key` | 回填/更新情报源 key 或启停（已存在） |
@@ -1851,6 +1851,51 @@ httptest 覆盖 webhook 2xx 与 502 的分类、错误片段与目标脱敏；�
   接收人输入框均为 `lijian@xunmuiot.com`，「邮件」已勾选，灰字显示
   「实际发送给：lijian@xunmuiot.com（继承告警渠道接收人）」。
 - `make check` 全绿（gofmt / vet / `go test -race`）。
+
+### 6.21.6 Webhook 格式兼容（群机器人）
+
+**怎么拿到 URL**（都在群设置里，不是 secops 生成的）：
+
+| 平台 | 路径 | 备注 |
+|---|---|---|
+| 企业微信群机器人 | 群聊右上角 → 群机器人 → 添加机器人 → 复制 Webhook 地址 | 形如 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…`；可设"自定义关键词" |
+| 钉钉群机器人 | 群设置 → 智能群助手 → 添加机器人 → 自定义 → 复制 Webhook | 形如 `https://oapi.dingtalk.com/robot/send?access_token=…`；安全设置选"关键词"或"加签" |
+| 飞书自定义机器人 | 群设置 → 群机器人 → 添加机器人 → 自定义机器人 → 复制 Webhook 地址 | 形如 `https://open.feishu.cn/open-apis/bot/v2/hook/…`；可开签名校验 |
+| Slack | api.slack.com/apps → Incoming Webhooks → Add New Webhook | 形如 `https://hooks.slack.com/services/…` |
+| 自建端点 | 你自己的 HTTP 服务 | 接收 secops 的通用 JSON，见下 |
+
+**格式怎么选**：管理台「通知与情报 → 告警渠道」的「Webhook 格式」下拉框。
+
+- `通用 JSON（自建端点）`：`{"kind":"daily","window":…,"subject":"…","markdown":"…","sent_at":"…"}`
+  （测试时多一个 `"test":true`），与旧版本完全一致，已有自建端点不用改。
+- `企业微信群机器人`：`{"msgtype":"text","text":{"content":"…"}}`。
+- `钉钉群机器人`：`{"msgtype":"text","text":{"content":"…"}}`。
+  - 关键词模式：正文必须含安全设置里的词，**默认 `secops`**（报告标题自带）；不会命中时程序自动把关键词补在正文最前面。
+  - 加签模式：把 `SEC…` 密钥填进「钉钉加签密钥」，程序按
+    `sign = base64(HMAC-SHA256(secret, timestamp+"\n"+secret))` 自动追加 `timestamp`/`sign`。
+- `飞书自定义机器人`：`{"msg_type":"text","content":{"text":"…"}}`。
+- `Slack Incoming Webhook`：`{"text":"…"}`。
+
+**同一套组装逻辑同时用于真实告警投递与「测试 Webhook」**：测试也按所选格式发，
+并回显格式、HTTP 状态与响应片段；群机器人常见的「HTTP 200 + errcode 拒收」
+（关键词不命中、加签错误、频率超限）会被解析成失败，不再显示"已连通"。
+钉钉加签密钥与 SMTP 密码同级：只写 0600 的 `runtime-settings.json`，
+接口只回 `has_webhook_secret`，审计只记 `webhook_secret_set`。
+
+**dev-122 实测**（本地桩逐个格式，验证后已停实例、删脚本，并把告警设置恢复原样：
+`channels=["mail"]`、webhook 清空、格式回 `generic`）：
+
+- 企业微信收到 `msgtype=text`、`text.content` 带标题与测试标识；
+  飞书收到 `msg_type=text`、`content.text`；Slack 只有 `text`；通用格式带 `test:true`。
+- 钉钉关键词：关键词填 `巡检` 时正文被补上 `巡检`、桩返回 `errcode=0`；
+  桩要求 `巡检` 而正文没有时，返回 `errcode=310000 keywords not in content`，
+  界面/接口如实报「钉钉群机器人 拒收」。
+- 钉钉加签：桩收到 `access_token` + `timestamp` + `sign`；清空密钥后桩返回
+  `errcode=310000 sign not match`，同样报失败。
+- 设置接口回 `webhook_format`/`webhook_keyword`/`has_webhook_secret`，
+  不出现密钥明文；审计里 `grep SECtestsecret` 为 0 条。
+- `make check` 全绿；单测逐格式断言字段名（`msgtype`/`msg_type`/`text`/`content.text`）、
+  关键词补全、加签算法与平台 errcode 解析。
 
 ---
 

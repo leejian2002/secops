@@ -12,7 +12,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +29,9 @@ import (
 // TestMailSubject 是测试邮件的主题：带明显测试标识，避免被当成真实告警。
 const TestMailSubject = "[secops] 告警渠道连通测试（测试邮件，可忽略）"
 
+// TestWebhookSubject 是测试 webhook 的标题，同样带测试标识。
+const TestWebhookSubject = "[secops] 告警渠道连通测试（测试 webhook，可忽略）"
+
 // MailProbeOptions 是探测一次 SMTP 所需的全部参数（可来自尚未保存的表单）。
 type MailProbeOptions struct {
 	Host           string
@@ -44,7 +46,11 @@ type MailProbeOptions struct {
 
 // WebhookProbeOptions 是探测一次 webhook 的参数。
 type WebhookProbeOptions struct {
-	URL     string
+	URL string
+	// Format/Keyword/Secret 决定请求体结构与钉钉的校验方式，可来自尚未保存的表单。
+	Format  string
+	Keyword string
+	Secret  string
 	Timeout time.Duration
 }
 
@@ -56,7 +62,9 @@ type ProbeResult struct {
 	Mode       string `json:"mode,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
 	// Banner 是 SMTP 服务器问候语，Status 是最终接收响应（如 queued as ...）。
-	Banner     string `json:"banner,omitempty"`
+	Banner string `json:"banner,omitempty"`
+	// Format 是 webhook 实际使用的格式（generic|wecom|dingtalk|feishu|slack）。
+	Format     string `json:"format,omitempty"`
 	StartTLS   bool   `json:"starttls"`
 	Authed     bool   `json:"authed"`
 	Status     string `json:"status,omitempty"`
@@ -279,6 +287,11 @@ func ProbeWebhook(o WebhookProbeOptions) ProbeResult {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	format, ferr := NormalizeWebhookFormat(o.Format)
+	if ferr != nil {
+		return probeFail(res, start, "config", ferr.Error())
+	}
+	res.Format = format
 	raw := strings.TrimSpace(o.URL)
 	res.Target = MaskURL(raw)
 	if raw == "" {
@@ -287,15 +300,22 @@ func ProbeWebhook(o WebhookProbeOptions) ProbeResult {
 	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
 		return probeFail(res, start, "config", "webhook 只允许 http(s)：目标被隐藏为 "+res.Target)
 	}
-	payload, err := json.Marshal(map[string]any{
-		"kind":    "test",
-		"test":    true,
-		"subject": TestMailSubject,
-		"message": "这是一条来自 secops 管理台的连通测试，不是病毒告警、不是运行报告，可忽略。",
-		"sent_at": time.Now(),
+	if o.Secret != "" && format != WebhookDingTalk {
+		return probeFail(res, start, "config", "加签密钥只用于钉钉格式；当前格式是 "+WebhookFormatLabel(format))
+	}
+	now := time.Now()
+	payload, err := BuildWebhookBody(format, o.Keyword, WebhookMessage{
+		Kind: "test", Subject: TestWebhookSubject,
+		Markdown: "这是一条来自 secops 管理台的连通测试，不是病毒告警、不是运行报告，可忽略。",
+		SentAt:   now, Test: true,
 	})
 	if err != nil {
 		return probeFail(res, start, "config", "构造测试载荷失败："+probeErrText(err))
+	}
+	if format == WebhookDingTalk {
+		if raw, err = DingTalkSignedURL(raw, o.Secret, now); err != nil {
+			return probeFail(res, start, "config", "钉钉加签失败："+probeErrText(err))
+		}
 	}
 	client := &http.Client{
 		Timeout: timeout,
@@ -324,6 +344,11 @@ func ProbeWebhook(o WebhookProbeOptions) ProbeResult {
 			detail = "（空响应体）"
 		}
 		return probeFail(res, start, "http", fmt.Sprintf("webhook 返回 HTTP %d：%s", resp.StatusCode, detail))
+	}
+	// 群机器人用 HTTP 200 + errcode 表示拒收（关键词不命中、加签错误、频率超限等）。
+	if apiErr := WebhookAPIError(format, body); apiErr != "" {
+		return probeFail(res, start, "http",
+			fmt.Sprintf("%s 拒收：%s；响应：%s", WebhookFormatLabel(format), apiErr, res.Response))
 	}
 	res.OK = true
 	res.DurationMS = time.Since(start).Milliseconds()

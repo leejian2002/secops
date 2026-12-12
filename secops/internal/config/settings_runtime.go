@@ -38,6 +38,11 @@ type AlertSettings struct {
 	From         *string   `json:"from,omitempty"`
 	To           *[]string `json:"to,omitempty"`
 	Webhook      *string   `json:"webhook,omitempty"`
+	// WebhookFormat 决定请求体结构：generic|wecom|dingtalk|feishu|slack。
+	WebhookFormat  *string `json:"webhook_format,omitempty"`
+	WebhookKeyword *string `json:"webhook_keyword,omitempty"`
+	// WebhookSecret 是钉钉加签密钥，与 SMTP 密码同级：只落 0600 文件，不回显明文。
+	WebhookSecret *string `json:"webhook_secret,omitempty"`
 }
 
 // GeoSettings 是 GeoIP 的总开关、数据源与"按国家生成集合"的覆盖项。
@@ -196,6 +201,15 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if al.Webhook != nil {
 		c.Notify.Webhook = *al.Webhook
+	}
+	if al.WebhookFormat != nil {
+		c.Notify.WebhookFormat = *al.WebhookFormat
+	}
+	if al.WebhookKeyword != nil {
+		c.Notify.WebhookKeyword = *al.WebhookKeyword
+	}
+	if al.WebhookSecret != nil {
+		c.Notify.WebhookSecret = *al.WebhookSecret
 	}
 
 	if r.Geo.Enabled != nil {
