@@ -86,6 +86,10 @@
   .kv { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 6px 12px; }
   .kv b { color: var(--muted); font-weight: 500; }
   .kv > div { min-width: 0; overflow-wrap: anywhere; }
+  /* 行内 meta：给纯文本用，不继承 .kv 的两列网格；整体不拆词，窄了由外层换行 */
+  .meta { color: var(--muted); white-space: nowrap; }
+  /* 待确认变更只有“标签 值”配对，标签列按内容宽度，避免 130px 空白把值推远 */
+  #pending { grid-template-columns: max-content minmax(0, 1fr); }
   .ok { color: var(--accent); } .bad { color: var(--danger); } .warn { color: var(--warn); }
   footer { padding: 10px 24px 24px; color: var(--muted); font-size: 12px; }
   footer a { color: var(--muted); }
@@ -158,7 +162,7 @@
 <body>
 <header>
   <h1>secops <span>管理台</span></h1>
-  <span id="backend" class="kv" style="color:var(--muted)">后端探测中…</span>
+  <span id="backend" class="meta">后端探测中…</span>
   <div class="tok">
     <span id="who" style="color:var(--muted)"></span>
     <button id="logout">登出</button>
@@ -193,12 +197,12 @@
     <div class="row"><button id="refresh">刷新</button></div>
   </section>
 <section class="wide" id="sec-readiness">
-    <h2>需要处理 <span id="readiness-count" class="kv" style="color:var(--muted)"></span></h2>
+    <h2>需要处理 <span id="readiness-count" class="meta"></span></h2>
     <div id="readiness" class="readiness">加载中…</div>
     <p class="msg" style="margin:10px 0 0">这里只列需要你决定或补齐的项；配置在「配置」页签，报告与记录在「记录」页签。</p>
   </section>
 <section class="wide" id="sec-suggestions">
-    <h2>容器暴露面建议 <span id="sugcount" class="kv" style="color:var(--muted)"></span></h2>
+    <h2>容器暴露面建议 <span id="sugcount" class="meta"></span></h2>
     <div class="suglist" id="suggestions">（未扫描）</div>
     <div class="row"><button id="scan">立即扫描</button><span id="sugscan-msg" class="msg"></span></div>
     <p style="color:var(--muted);margin:10px 0 0">扫描只产出建议，不改规则。「接受」会写入 policy/overlay.json 并立即应用，仍受 60 秒确认窗口约束。</p>
@@ -286,7 +290,7 @@
     <pre id="out">（未预览）</pre>
   </section>
 <section class="wide" id="sec-docker">
-    <h2>docker 网络治理 <span id="dkcount" class="kv" style="color:var(--muted)"></span></h2>
+    <h2>docker 网络治理 <span id="dkcount" class="meta"></span></h2>
     <div class="kv" id="dockernet">（未加载）</div>
     <div class="row">
       <button id="dkrefresh">刷新对照</button>
@@ -374,7 +378,7 @@
     </div>
     <div class="rptcard" style="margin-top:12px">
       <h3>扫描引擎（ClamAV / YARA / LMD） <span id="av-engine-summary" class="msg" style="font-weight:400"></span></h3>
-      <div class="kv" style="grid-template-columns:96px 1fr;align-items:start">
+      <div class="kv" style="grid-template-columns:96px minmax(0,1fr);align-items:start">
         <b>ClamAV</b>
         <div id="av-eng-clamav" class="msg">检测中…</div>
         <b>YARA</b>

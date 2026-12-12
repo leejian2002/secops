@@ -1964,6 +1964,31 @@ HTTP 200 掩盖了平台拒收。
 
 ---
 
+## 6.22 管理台顶栏与待确认卡片排版修复（2026-12-12）
+
+**问题**：约 900px 首屏下，顶栏 `后端：nft / 管理器 ufw` 的 `ufw` 被挤到第二行；
+`待确认变更` 的 `状态` 与值之间出现 130px 空白，窄窗口下看起来像值另起一行。
+
+**根因**：
+- `#backend` 误用了 `.kv`（`display:grid; grid-template-columns:130px minmax(0,1fr)`）。
+  纯文本被放进 130px 的首列，文本在列内换行，`ufw` 就掉到第二行。
+- `#readiness-count` / `#sugcount` / `#dkcount` 同样误用 `.kv`，短文本暂时没露馅，但同属隐患。
+- `#pending` 使用通用 `.kv` 的 130px 标签列，标签与值之间空出 130px，视觉上像被拆成两行。
+
+**修复**：
+- 新增 `.meta`（`color:var(--muted); white-space:nowrap`），顶栏后端与三个计数改为 `.meta`；
+  窄窗口由 header 的 `flex-wrap` 整体换行，不在词中间断。
+- `#pending` 标签列改为 `max-content`，值列 `minmax(0,1fr)`，`状态` 与值紧邻同一行。
+- 扫描引擎内部的 `96px 1fr` 改为 `96px minmax(0,1fr)`，长文本不撑破卡片。
+- 全局排查：已无“只有文本子节点却带 `.kv`”的元素；宽表格仍在 `.tablewrap` 内滚动。
+
+**验证**（dev-122 临时实例 + 临时账号，验证后已停实例、删账号文件）：
+- 1280 / 960 / 760 三档截图：顶栏后端一行、`状态` 与值同一行，无单字掉行；
+  `document.body.scrollWidth` 均小于视口，无页面级横向滚动；浏览器 console 无 JS 报错。
+- `make check` 全绿（gofmt / vet / `go test -race`）。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
