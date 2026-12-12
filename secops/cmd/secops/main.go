@@ -1835,7 +1835,7 @@ func cmdReport(args []string) int {
 			return die(err)
 		}
 		pp := report.PlanPath(b.p.StateDir)
-		plan, err := report.Load(pp)
+		plan, err := report.Ensure(b.cfg, pp)
 		if err != nil {
 			return die(err)
 		}

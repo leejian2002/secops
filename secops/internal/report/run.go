@@ -62,7 +62,7 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 	}
 	loc := Loc(cfg)
 
-	plan, err := Load(PlanPath(paths.StateDir))
+	plan, err := Ensure(cfg, PlanPath(paths.StateDir))
 	if err != nil {
 		return res, err
 	}
@@ -116,8 +116,11 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 	res.Snapshot = &snap
 	res.Subject = Subject(snap, sched)
 	eff := EffectiveRecipients(cfg, sched)
-	res.Recipients = eff.Recipients
-	res.RecipientsInherited = eff.Inherited
+	// 只有真的勾了 mail 才谈得上"发给谁"；没勾时执行结果里不能声称发给别人。
+	if eff.MailEnabled {
+		res.Recipients = eff.Recipients
+		res.RecipientsInherited = eff.Inherited
+	}
 
 	catchup := !o.DryRun && o.Now.Sub(trig) > 2*time.Hour
 	res.Markdown = Markdown(snap, sched, RenderOpts{Trigger: o.Trigger, Loc: loc, Catchup: catchup})
@@ -224,7 +227,7 @@ type ArchiveInfo struct {
 
 // BuildStatus 汇总当前报告状态。
 func BuildStatus(cfg *config.Config, paths config.Paths) Status {
-	plan, _ := Load(PlanPath(paths.StateDir))
+	plan, _ := Ensure(cfg, PlanPath(paths.StateDir))
 	st := Status{
 		Enabled: cfg.Report.Enabled, Timezone: cfg.Report.Timezone, KeepDays: cfg.Report.KeepDays,
 		Plan: plan, Effective: map[string]Effective{}, Warnings: map[string][]string{},
@@ -286,7 +289,7 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, every time.Dur
 		case <-t.C:
 		}
 		// 计划可能在 Web 上被改过：每轮重新读，避免"改了不生效"
-		plan, err := Load(PlanPath(paths.StateDir))
+		plan, err := Ensure(cfg, PlanPath(paths.StateDir))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "报告计划读取失败: %v\n", err)
 			continue

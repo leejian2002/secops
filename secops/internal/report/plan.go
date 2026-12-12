@@ -86,11 +86,17 @@ func StatePath(stateDir string) string { return filepath.Join(stateDir, "report-
 // ArchiveDir 返回报告归档目录。
 func ArchiveDir(root string) string { return filepath.Join(root, "reports") }
 
+// planVersion 是 report-plan.json 的格式版本。
+//
+// v2：默认通道跟随告警渠道——配了 SMTP 就默认也勾上 mail，并把接收人留空视为"继承 notify.to"。
+// 升级只在 v1 时期的"只有落盘、没填接收人"的计划上做一次；用户显式改过的计划不再动。
+const planVersion = 2
+
 // Defaults 给出出厂计划：三种报告都"生成但不外发"，时间取运维最常看的点。
 // 刻意默认关闭发送：发给谁是安全决策，必须由人在 Web 上点一次。
 func Defaults() Plan {
 	return Plan{
-		Version: 1,
+		Version: planVersion,
 		Daily: Schedule{
 			Enabled:  false,
 			At:       "08:30",
@@ -128,7 +134,7 @@ func Load(path string) (Plan, error) {
 // Save 原子写调度计划（先写临时文件再 rename，避免半截 JSON）。
 func Save(path string, p Plan) error {
 	p = normalizePlan(p)
-	p.Version = 1
+	p.Version = planVersion
 	p.UpdatedAt = time.Now()
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
@@ -142,6 +148,62 @@ func Save(path string, p Plan) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// Ensure 读取计划并完成一次性默认化：告警渠道配了 SMTP 时，默认通道带上 mail。
+//
+// 目的：SMTP 都配好了却还要人再勾一次"邮件"，经常被忽略，导致以为在发、其实只落盘。
+// 只升级 v1（"只有落盘、没填接收人"）的计划；用户显式选择（v2）永不改动。
+// 计划文件还不存在时只返回带默认通道的内存计划，不落盘。
+func Ensure(cfg *config.Config, path string) (Plan, error) {
+	plan, err := Load(path)
+	if err != nil {
+		return plan, err
+	}
+	if plan.UpdatedAt.IsZero() {
+		if smtpReady(cfg) {
+			for _, k := range Kinds() {
+				s := plan.Get(k)
+				if onlyFile(s.Channels) && len(s.Recipients) == 0 {
+					s.Channels = []string{ChanFile, ChanMail}
+					plan.Set(k, s)
+				}
+			}
+		}
+		return plan, nil
+	}
+	if ApplyDefaults(cfg, &plan) {
+		if err := Save(path, plan); err != nil {
+			return plan, fmt.Errorf("调度计划升级失败: %w", err)
+		}
+		// Save 内部会写新的 updated_at；这里同步给返回值，否则状态页显示的还是旧时间。
+		plan.UpdatedAt = time.Now()
+	}
+	return plan, nil
+}
+
+// ApplyDefaults 把 v1 计划升级到 v2 的默认通道；返回是否有变更（需要回写）。
+func ApplyDefaults(cfg *config.Config, p *Plan) bool {
+	if p == nil || p.Version >= planVersion || !smtpReady(cfg) {
+		return false
+	}
+	for _, k := range Kinds() {
+		s := p.Get(k)
+		if onlyFile(s.Channels) && len(s.Recipients) == 0 {
+			s.Channels = []string{ChanFile, ChanMail}
+			p.Set(k, s)
+		}
+	}
+	p.Version = planVersion
+	return true
+}
+
+func smtpReady(cfg *config.Config) bool {
+	return cfg != nil && strings.TrimSpace(cfg.Notify.SMTPHost) != ""
+}
+
+func onlyFile(chs []string) bool {
+	return len(chs) == 1 && chs[0] == ChanFile
 }
 
 // normalizePlan 补齐缺省值（老版本文件、手写 JSON 都可能缺字段）。
@@ -285,7 +347,7 @@ func normalizeChannels(in []string) []string {
 	return out
 }
 
-// Effective 是"这份报告实际会发给谁"的只读视图。
+// Effective 是"这份报告会发给谁"的只读视图。
 //
 // 接收人留空 = 继承告警渠道的收件人（notify.to）：日报/周报/月报和病毒告警
 // 通常发给同一批人，让运维只维护一份名单；某一类报告想发给别人，就在那类报告
@@ -293,27 +355,40 @@ func normalizeChannels(in []string) []string {
 type Effective struct {
 	Recipients []string `json:"recipients"`
 	Inherited  bool     `json:"inherited"`
+	// MailEnabled 表示这份计划勾了 mail 通道。接收人可能已经解析出来（用于界面回显），
+	// 但没勾 mail 时不会真的外发——界面必须把这两件事同时说清楚。
+	MailEnabled bool `json:"mail_enabled"`
 	// Reason 说明为什么是这些人（继承/显式/没有）。
 	Reason string `json:"reason"`
 }
 
-// EffectiveRecipients 计算实际接收人。只有勾了 mail 通道才谈得上"继承"：
-// 只落盘或只推 webhook 的报告不需要收件人。
+// EffectiveRecipients 解析接收人：显式填写优先，留空则继承 notify.to。
+//
+// 与通道无关：即使没勾 mail，也要算出"如果发会发给谁"，否则界面只能显示"（无）"，
+// 运维无法判断名单是否正确。是否真的外发由 MailEnabled 表示。
 func EffectiveRecipients(cfg *config.Config, s Schedule) Effective {
-	if len(s.Recipients) > 0 {
-		return Effective{Recipients: s.Recipients, Reason: "报告里显式填写"}
-	}
+	mailOn := false
 	for _, c := range s.Channels {
-		if c != ChanMail {
-			continue
+		if c == ChanMail {
+			mailOn = true
+			break
 		}
-		if cfg != nil && len(cfg.Notify.To) > 0 {
-			return Effective{Recipients: cfg.Notify.To, Inherited: true,
-				Reason: "留空，继承告警渠道接收人（notify.to）"}
-		}
-		return Effective{Recipients: []string{}, Reason: "报告和告警渠道都没有接收人"}
 	}
-	return Effective{Recipients: []string{}, Reason: "没有邮件通道，不需要接收人"}
+	if len(s.Recipients) > 0 {
+		reason := "报告里显式填写"
+		if !mailOn {
+			reason += "；当前未勾「邮件」通道，不会外发"
+		}
+		return Effective{Recipients: s.Recipients, MailEnabled: mailOn, Reason: reason}
+	}
+	if cfg != nil && len(cfg.Notify.To) > 0 {
+		reason := "留空，继承告警渠道接收人（notify.to）"
+		if !mailOn {
+			reason += "；当前未勾「邮件」通道，不会外发"
+		}
+		return Effective{Recipients: cfg.Notify.To, Inherited: true, MailEnabled: mailOn, Reason: reason}
+	}
+	return Effective{Recipients: []string{}, MailEnabled: mailOn, Reason: "报告和告警渠道都没有接收人"}
 }
 
 // Warnings 返回"计划本身合法，但按当前配置发不出去"的问题。
@@ -322,10 +397,15 @@ func EffectiveRecipients(cfg *config.Config, s Schedule) Effective {
 // "现在点发送会失败/会只落盘"，而不是假装保存成功。
 func Warnings(cfg *config.Config, k Kind, s Schedule) []string {
 	var w []string
+	eff := EffectiveRecipients(cfg, s)
 	if !s.Enabled {
 		return w
 	}
-	eff := EffectiveRecipients(cfg, s)
+	// 有名单却没勾邮件：典型是"以为在发、其实只落盘"，必须明说。
+	if !eff.MailEnabled && len(eff.Recipients) > 0 {
+		w = append(w, string(k)+"：接收人是 "+strings.Join(eff.Recipients, "、")+
+			"，但没勾「邮件」通道 → 只会落盘归档，不会发邮件")
+	}
 	for _, c := range s.Channels {
 		switch c {
 		case ChanMail:

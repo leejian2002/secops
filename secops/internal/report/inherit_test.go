@@ -24,6 +24,9 @@ func TestEffectiveRecipientsExplicitWins(t *testing.T) {
 	if eff.Inherited {
 		t.Fatal("显式填了接收人就不该标记为继承")
 	}
+	if !eff.MailEnabled {
+		t.Fatal("勾了 mail 通道时 MailEnabled 应为 true")
+	}
 	if len(eff.Recipients) != 1 || eff.Recipients[0] != "daily@example.com" {
 		t.Fatalf("应使用报告自己的接收人，实际 %v", eff.Recipients)
 	}
@@ -33,18 +36,28 @@ func TestEffectiveRecipientsInheritsAlertList(t *testing.T) {
 	cfg := cfgWithAlert([]string{"alert@example.com"})
 	eff := EffectiveRecipients(cfg, Schedule{Channels: []string{ChanFile, ChanMail}})
 	if !eff.Inherited {
-		t.Fatal("接收人留空且勾了 mail，应标记为继承告警渠道接收人")
+		t.Fatal("接收人留空应标记为继承告警渠道接收人")
+	}
+	if !eff.MailEnabled {
+		t.Fatal("勾了 mail 通道时 MailEnabled 应为 true")
 	}
 	if len(eff.Recipients) != 1 || eff.Recipients[0] != "alert@example.com" {
 		t.Fatalf("应继承 notify.to，实际 %v", eff.Recipients)
 	}
 }
 
-func TestEffectiveRecipientsNoMailChannel(t *testing.T) {
+// 没勾 mail 也要算出名单：界面要能显示"如果发会发给谁"，而不是只显示"（无）"。
+func TestEffectiveRecipientsWithoutMailChannelStillResolves(t *testing.T) {
 	cfg := cfgWithAlert([]string{"alert@example.com"})
-	eff := EffectiveRecipients(cfg, Schedule{Channels: []string{ChanFile, ChanWebhook}})
-	if eff.Inherited || len(eff.Recipients) != 0 {
-		t.Fatalf("没勾 mail 时不需要接收人，实际 %+v", eff)
+	eff := EffectiveRecipients(cfg, Schedule{Channels: []string{ChanFile}})
+	if eff.MailEnabled {
+		t.Fatal("没勾 mail 时 MailEnabled 应为 false")
+	}
+	if !eff.Inherited || len(eff.Recipients) != 1 || eff.Recipients[0] != "alert@example.com" {
+		t.Fatalf("没勾 mail 也应解析出继承名单，实际 %+v", eff)
+	}
+	if !strings.Contains(eff.Reason, "不会外发") {
+		t.Fatalf("reason 要说明没勾邮件不会外发，实际 %q", eff.Reason)
 	}
 }
 
@@ -84,5 +97,69 @@ func TestWarningsQuietWhenInherited(t *testing.T) {
 	w := Warnings(cfg, Daily, Schedule{Enabled: true, At: "08:30", Channels: []string{ChanFile, ChanMail}})
 	if len(w) != 0 {
 		t.Fatalf("能继承到接收人且 SMTP 齐全时不应有告警，实际 %v", w)
+	}
+}
+
+func TestWarningsWhenMailChannelUnchecked(t *testing.T) {
+	cfg := cfgWithAlert([]string{"alert@example.com"})
+	cfg.Notify.SMTPHost = "smtp.example.com"
+	w := Warnings(cfg, Daily, Schedule{Enabled: true, At: "08:30", Channels: []string{ChanFile}})
+	joined := strings.Join(w, "；")
+	if !strings.Contains(joined, "没勾「邮件」") {
+		t.Fatalf("有名单但没勾邮件时要提示只落盘，实际 %q", joined)
+	}
+}
+
+func TestApplyDefaultsAddsMailWhenSMTPConfigured(t *testing.T) {
+	cfg := cfgWithAlert([]string{"alert@example.com"})
+	cfg.Notify.SMTPHost = "smtp.example.com"
+	p := Defaults()
+	p.Version = 1 // 模拟 0a72d1c 之前落盘的旧计划
+	if !ApplyDefaults(cfg, &p) {
+		t.Fatal("旧计划在 SMTP 可用时应发生一次升级")
+	}
+	if p.Version != planVersion {
+		t.Fatalf("升级后版本应为 %d，实际 %d", planVersion, p.Version)
+	}
+	for _, k := range Kinds() {
+		s := p.Get(k)
+		if len(s.Channels) != 2 || s.Channels[0] != ChanFile || s.Channels[1] != ChanMail {
+			t.Fatalf("%s 应默认补上 mail 通道，实际 %v", k, s.Channels)
+		}
+	}
+}
+
+func TestApplyDefaultsKeepsUserChoice(t *testing.T) {
+	cfg := cfgWithAlert([]string{"alert@example.com"})
+	cfg.Notify.SMTPHost = "smtp.example.com"
+
+	// v2 计划：用户已经看到并保存过，即使只有落盘也不再自动加 mail
+	p := Defaults()
+	if ApplyDefaults(cfg, &p) {
+		t.Fatal("v2 计划不应再被升级")
+	}
+
+	// v1 但显式填了接收人：说明用户已在关心这件事，不动
+	old := Defaults()
+	old.Version = 1
+	old.Weekly = Schedule{At: "MON 08:30", Recipients: []string{"own@example.com"}, Channels: []string{ChanFile}}
+	ApplyDefaults(cfg, &old)
+	if len(old.Weekly.Channels) != 1 || old.Weekly.Channels[0] != ChanFile {
+		t.Fatalf("显式填过接收人的计划不应被改，实际 %v", old.Weekly.Channels)
+	}
+}
+
+func TestEnsureNewPlanDefaultsToMail(t *testing.T) {
+	cfg := cfgWithAlert([]string{"alert@example.com"})
+	cfg.Notify.SMTPHost = "smtp.example.com"
+	plan, err := Ensure(cfg, PlanPath(t.TempDir()))
+	if err != nil {
+		t.Fatalf("Ensure 失败: %v", err)
+	}
+	for _, k := range Kinds() {
+		s := plan.Get(k)
+		if len(s.Channels) != 2 || s.Channels[1] != ChanMail {
+			t.Fatalf("新装机器默认应带 mail 通道，实际 %s=%v", k, s.Channels)
+		}
 	}
 }

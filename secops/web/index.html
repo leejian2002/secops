@@ -615,7 +615,7 @@
     <label><input type="checkbox" id="rpt-daily-en"> 启用（关闭时仍可手工生成）</label>
     <label>发送时间</label>
     <input type="text" id="rpt-daily-at" placeholder="08:30">
-    <label>接收人（留空 = 用告警渠道接收人，逗号/换行分隔）</label>
+    <label>接收人（默认继承告警渠道收件人，可直接改）</label>
     <textarea id="rpt-daily-to" rows="3" placeholder="留空即继承告警渠道接收人"></textarea>
     <div class="rpteff" id="rpt-daily-eff"></div>
     <div class="rptch">
@@ -635,7 +635,7 @@
     <label><input type="checkbox" id="rpt-weekly-en"> 启用（关闭时仍可手工生成）</label>
     <label>发送时间</label>
     <input type="text" id="rpt-weekly-at" placeholder="MON 08:30">
-    <label>接收人（留空 = 用告警渠道接收人，逗号/换行分隔）</label>
+    <label>接收人（默认继承告警渠道收件人，可直接改）</label>
     <textarea id="rpt-weekly-to" rows="3" placeholder="留空即继承告警渠道接收人"></textarea>
     <div class="rpteff" id="rpt-weekly-eff"></div>
     <div class="rptch">
@@ -655,7 +655,7 @@
     <label><input type="checkbox" id="rpt-monthly-en"> 启用（关闭时仍可手工生成）</label>
     <label>发送时间</label>
     <input type="text" id="rpt-monthly-at" placeholder="1 08:30">
-    <label>接收人（留空 = 用告警渠道接收人，逗号/换行分隔）</label>
+    <label>接收人（默认继承告警渠道收件人，可直接改）</label>
     <textarea id="rpt-monthly-to" rows="3" placeholder="留空即继承告警渠道接收人"></textarea>
     <div class="rpteff" id="rpt-monthly-eff"></div>
     <div class="rptch">
@@ -1163,8 +1163,16 @@ async function loadPolicy() {
 // ---------- 运行报告（日报/周报/月报） ----------
 const RPT_KINDS = ['daily', 'weekly', 'monthly'];
 const rptEl = (k, s) => document.getElementById('rpt-' + k + '-' + s);
-// rptEff 缓存后端算好的「实际发送给谁」，用于二次确认弹窗与失败提示。
+// rptEff 缓存后端算好的「实际发送给谁」，用于预填、二次确认弹窗与失败提示。
 const rptEff = {};
+// rptDirty 记录用户是否手动改过接收人；没改过时始终跟随告警渠道刷新。
+const rptDirty = {};
+const rptPrefill = {};
+
+function sameRecipients(a, b) {
+  const norm = list => (list || []).map(s => String(s).toLowerCase()).sort().join(',');
+  return norm(a) === norm(b);
+}
 
 function rptMsg(k, text, cls) {
   const el = rptEl(k, 'msg');
@@ -1172,6 +1180,10 @@ function rptMsg(k, text, cls) {
   el.className = cls || '';
   el.style.color = cls === 'bad' ? 'var(--danger)' : (cls === 'ok' ? 'var(--accent)' : 'var(--muted)');
 }
+
+RPT_KINDS.forEach(function (k) {
+  rptEl(k, 'to').addEventListener('input', function () { rptDirty[k] = true; });
+});
 
 async function loadReports() {
   const r = await api('/api/v1/reports');
@@ -1182,22 +1194,31 @@ async function loadReports() {
     const s = (r.plan || {})[k] || {};
     rptEl(k, 'en').checked = !!s.enabled;
     rptEl(k, 'at').value = s.at || '';
-    rptEl(k, 'to').value = (s.recipients || []).join(', ');
     const ch = s.channels || ['file'];
     rptEl(k, 'ch-file').checked = ch.indexOf('file') >= 0;
     rptEl(k, 'ch-mail').checked = ch.indexOf('mail') >= 0;
     rptEl(k, 'ch-hook').checked = ch.indexOf('webhook') >= 0;
     const eff = (r.effective || {})[k] || {};
     rptEff[k] = eff;
+    // 接收人预填：显式填写优先，留空就把继承来的地址直接显示出来。
+    // 用户动过（rptDirty）就不再覆盖，避免把正在编辑的内容冲掉。
+    const toEl = rptEl(k, 'to');
+    if (!rptDirty[k]) {
+      const shown = (s.recipients || []).length ? s.recipients : (eff.recipients || []);
+      toEl.value = shown.join('\n');
+      rptPrefill[k] = toEl.value;
+    }
+    toEl.placeholder = '留空即继承告警渠道接收人';
     const effEl = rptEl(k, 'eff');
     if ((eff.recipients || []).length) {
       effEl.textContent = '实际发送给：' + eff.recipients.join('、') +
-        (eff.inherited ? '（继承告警渠道接收人，留空即沿用；要单独发给别人就填上面）' : '');
-      effEl.className = 'rpteff';
+        (eff.inherited ? '（继承告警渠道接收人）' : '（报告里显式填写）') +
+        (eff.mail_enabled ? '' : ' · 当前未勾「邮件」通道，只落盘不会外发');
+      effEl.className = 'rpteff' + (eff.mail_enabled ? '' : ' warn');
     } else {
       const usesMail = ch.indexOf('mail') >= 0;
       effEl.textContent = '实际发送给：（无）' + (usesMail
-        ? '　邮件通道会失败：请填接收人，或先到「通知与情报 → 告警渠道」配好接收人'
+        ? '　请填接收人，或先到「通知与情报 → 告警渠道」配好接收人'
         : '');
       effEl.className = 'rpteff' + (usesMail ? ' warn' : '');
     }
@@ -1215,6 +1236,14 @@ async function loadReports() {
     : '（暂无归档；生成一次后出现在 ' + '/var/lib/secops/reports' + '）';
 }
 
+// 保存时把"就是继承来的那批人"还原成留空，否则会把名单固化成显式值，之后不再跟随告警渠道。
+function recipientsForSave(k) {
+  const to = rptBody(k).recipients;
+  const eff = rptEff[k] || {};
+  if (eff.inherited && sameRecipients(to, eff.recipients || [])) return [];
+  return to;
+}
+
 function rptBody(k) {
   const chans = [];
   if (rptEl(k, 'ch-file').checked) chans.push('file');
@@ -1228,7 +1257,10 @@ function rptBody(k) {
 RPT_KINDS.forEach(function (k) {
   rptEl(k, 'save').onclick = async () => {
     try {
-      const r = await api('/api/v1/reports/plan', { method: 'POST', json: true, body: JSON.stringify(rptBody(k)) });
+      const body = rptBody(k);
+      body.recipients = recipientsForSave(k);
+      const r = await api('/api/v1/reports/plan', { method: 'POST', json: true, body: JSON.stringify(body) });
+      rptDirty[k] = false;
       const w = (r.warnings || [])[0];
       rptMsg(k, '已保存' + (w ? '　⚠ ' + w : '') , w ? 'bad' : 'ok');
       await loadReports();
@@ -1246,8 +1278,10 @@ RPT_KINDS.forEach(function (k) {
     const formTo = rptBody(k).recipients;
     const eff = rptEff[k] || {};
     const to = formTo.length ? formTo : (eff.recipients || []);
+    const inheritedNow = eff.inherited && sameRecipients(formTo, eff.recipients || []);
     if (!confirm('立即生成并发送同一期报告？\n接收人：' +
-                 (to.length ? to.join('、') + (formTo.length ? '' : '（继承告警渠道接收人）') : '（无，只落盘）') +
+                 (to.length ? to.join('、') + (inheritedNow ? '（继承告警渠道接收人）' : '') : '（无，只落盘）') +
+                 (eff.mail_enabled ? '' : '\n注意：当前没勾「邮件」通道，这次不会发邮件（只落盘/推 webhook）。') +
                  '\n这次按已保存的计划发送，是真的外发（发邮件/推 webhook），不是预览。')) return;
     try {
       const r = await api('/api/v1/reports/run', { method: 'POST', json: true,
@@ -1421,6 +1455,8 @@ $('alert-save').onclick = async () => {
     await api('/api/v1/settings/alert', { method: 'POST', json: true, body: JSON.stringify(body) });
     setMsg('alert-msg', '已保存', 'ok');
     await loadAlertSettings();
+    // 告警收件人变了：报告卡片里继承来的预填名单要跟着刷新（用户改过的卡片不动）。
+    loadReports().catch(() => {});
   } catch (e) {
     setMsg('alert-msg', '保存失败：' + e.message, 'bad');
   }

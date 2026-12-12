@@ -54,7 +54,7 @@ func (s *Server) handleReportPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pp := report.PlanPath(s.Paths.StateDir)
-	plan, err := report.Load(pp)
+	plan, err := report.Ensure(s.Cfg, pp)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
