@@ -194,6 +194,16 @@
 <section id="sec-status">
     <h2>运行状态</h2>
     <div class="kv" id="status">—</div>
+    <div class="kv" id="status-counters" style="margin-top:6px">
+      <b>计数器</b>
+      <div>
+        <details id="counters-details" class="inline-details" hidden>
+          <summary id="counters-summary"></summary>
+          <pre id="counters-pre"></pre>
+        </details>
+        <span id="counters-empty" class="msg">加载中…</span>
+      </div>
+    </div>
     <div class="row"><button id="refresh">刷新</button></div>
   </section>
 <section class="wide" id="sec-readiness">
@@ -814,8 +824,28 @@ async function api(path, opts) {
 }
 
 function kv(el, rows) {
-  el.innerHTML = rows.map(([k, v, cls]) =>
+  const html = rows.map(([k, v, cls]) =>
     `<b>${k}</b><div class="${cls || ''}">${v}</div>`).join('');
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+// 动态重绘时保留 details 的展开与内部滚动位置：给 details 标 data-key，重绘后恢复。
+function captureOpenDetails(root) {
+  const m = {};
+  root.querySelectorAll('details[data-key]').forEach(function (d) {
+    const pre = d.querySelector('pre');
+    m[d.dataset.key] = { open: d.open, top: pre ? pre.scrollTop : 0 };
+  });
+  return m;
+}
+function restoreOpenDetails(root, open) {
+  root.querySelectorAll('details[data-key]').forEach(function (d) {
+    const s = open[d.dataset.key];
+    if (!s) return;
+    if (s.open) d.open = true;
+    const pre = d.querySelector('pre');
+    if (pre && s.top) pre.scrollTop = s.top;
+  });
 }
 
 // 长任务统一反馈：按钮进入 busy 态，结束后恢复原文字，避免“点下去没反应”。
@@ -851,10 +881,6 @@ async function loadStatus() {
     ['管理器', b.manager || '-'],
     ['ufw / firewalld', `${b.ufw_active ? '启用' : '未启用'} / ${b.firewalld_active ? '启用' : '未启用'}`],
     ['告警', notes, notes === '无' ? '' : 'warn'],
-    ['计数器', st.counters && st.counters.length
-      ? '<details class="inline-details"><summary>' + st.counters.length + ' 个集合（点开明细）</summary><pre>'
-        + JSON.stringify(st.counters, null, 2) + '</pre></details>'
-      : '（表不存在或未授权读取）'],
   ];
   // 容器行：0.0.0.0 发布端口由 Docker 的 DNAT 直接放行，input 链管不到 —— 必须标红
   const dk = st.docker;
@@ -875,6 +901,24 @@ async function loadStatus() {
     }
   }
   kv($('status'), rows);
+  // 计数器明细使用稳定节点，只更新文本；刷新时保持展开与滚动位置。
+  const counters = Array.isArray(st.counters) ? st.counters : [];
+  const cDetails = $('counters-details'), cSummary = $('counters-summary');
+  const cPre = $('counters-pre'), cEmpty = $('counters-empty');
+  if (counters.length) {
+    cDetails.hidden = false; cEmpty.hidden = true;
+    cSummary.textContent = counters.length + ' 个集合（点开明细）';
+    const json = JSON.stringify(counters, null, 2);
+    if (cPre.textContent !== json) {
+      const top = cPre.scrollTop;
+      cPre.textContent = json;
+      cPre.scrollTop = top;
+    }
+  } else {
+    cDetails.open = false; cDetails.hidden = true; cEmpty.hidden = false;
+    cEmpty.textContent = '（表不存在或未授权读取）';
+    cSummary.textContent = ''; cPre.textContent = '';
+  }
   const p = st.pending;
   $('confirm').disabled = !p; $('rollback').disabled = !p;
   const pendSec = $('sec-pending');
@@ -2243,6 +2287,7 @@ async function pollJob(path, id, onUpdate, maxSeconds) {
 
 function renderAVJob(j) {
   const box = $('av-result');
+  const open = captureOpenDetails(box);
   box.innerHTML = '';
   box.className = 'kv';
   if (!j) { box.textContent = '（无）'; return; }
@@ -2268,6 +2313,7 @@ function renderAVJob(j) {
   const errs = (rep && rep.errors) || [];
   if (errs.length > 1) {
     const d = document.createElement('details');
+    d.dataset.key = 'av-job-errors';
     const s = document.createElement('summary');
     s.className = 'msg';
     s.textContent = '展开其余 ' + (errs.length - 1) + ' 条细节';
@@ -2295,6 +2341,7 @@ function renderAVJob(j) {
     }
     box.appendChild(t);
   }
+  restoreOpenDetails(box, open);
 }
 
 let avRec = {};
@@ -2520,8 +2567,11 @@ function esc(s) {
 
 function avEngineFill(id, cls, lines) {
   const el = $(id);
+  if (!el) return;
+  const open = captureOpenDetails(el);
   el.className = cls;
   el.innerHTML = lines.filter(Boolean).map(l => '<div>' + l + '</div>').join('');
+  restoreOpenDetails(el, open);
 }
 
 // avLmdErrKind 把后端 error_kind 变成用户能行动的原因。
@@ -2552,7 +2602,7 @@ function renderAVRealtime(rt) {
   }
   if (rt.last_error) lines.push('<span class="bad">最近错误：' + esc(rt.last_error) + '</span>');
   if (dirs.length) {
-    lines.push('<details><summary>监控目录（' + dirs.length + '）</summary>' +
+    lines.push('<details data-key="av-realtime-dirs"><summary>监控目录（' + dirs.length + '）</summary>' +
       dirs.map(d => '<code>' + esc(d) + '</code>').join('<br>') + '</details>');
   }
   avEngineFill('av-realtime', cls, lines.map((l, i) => (i === 0 ? '<b>实时监控</b>：' + l : l)));
