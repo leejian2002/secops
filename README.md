@@ -54,7 +54,8 @@ sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
   测试与真实投递同一套组装逻辑，平台 errcode 拒收会如实报错（通用格式也解析 errcode/errno/code/ok/success/error），
   并按 URL 域名自动预选格式；日报/周报/月报接收人留空时继承告警渠道收件人，
   界面把继承名单**直接预填进输入框**（未改随告警渠道刷新），SMTP 可用时默认勾「邮件」，
-  「实际发送给」始终显示真实地址，渠道与告警配置不一致时给 warnings 而不是静默不发。
+  「实际发送给」始终显示真实地址，渠道与告警配置不一致时给 warnings 而不是静默不发；
+  手工「立即发送」强制重发、按钮有进行中态，结束后按落盘/邮件/webhook 逐通道回显成功或失败原因。
   dev-122 实测真实 SMTP 投递（`smtp.exmail.qq.com:587`，2391 ms）与本地 webhook 桩，详见 `secops/README.md` 6.21。
 - 本轮新增并已单测通过：**端口级白名单 FR-14**（per-port 集合 + `priority -300` 守卫链，全局 allow 绕不过）、
   **容器端口治理 FR-25**（`fwd_in`/`fwd_out` 挂 `forward priority -10`，出向只封黑名单）、

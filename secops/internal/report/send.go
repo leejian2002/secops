@@ -170,16 +170,26 @@ func SendMail(cfg *config.Config, sched Schedule, d Delivery) error {
 }
 
 func sendSTARTTLS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte, allowPlain bool) error {
-	c, err := smtp.Dial(addr)
+	// 显式超时：smtp.Dial 没有超时，服务器/链路不响应时会挂到内核 SYN 重试结束（~2 分钟），
+	// 手工点「立即发送」的请求就跟着卡住。Dial 20s + 整段会话 90s 封顶。
+	conn, err := (&net.Dialer{Timeout: 20 * time.Second}).Dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("连接 SMTP 失败 %s: %w", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(90 * time.Second))
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		return err
 	}
 	defer c.Close()
 	if err := c.Hello("localhost"); err != nil {
 		return err
 	}
 	if ok, _ := c.Extension("STARTTLS"); ok {
-		if err := c.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+		// 上限锁 TLS 1.2：QQ 企业邮（smtp.exmail.qq.com）等部分服务器对 Go 的 TLS 1.3
+		// ClientHello 不响应，握手会一直挂到超时；TLS 1.2 足以保护凭据与正文。
+		if err := c.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}); err != nil {
 			return fmt.Errorf("STARTTLS 握手失败: %w", err)
 		}
 	} else if !allowPlain {
@@ -215,11 +225,12 @@ func sendSTARTTLS(addr, host string, auth smtp.Auth, from string, to []string, m
 
 func sendImplicitTLS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 15 * time.Second}, "tcp", addr,
-		&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12})
 	if err != nil {
 		return fmt.Errorf("TLS 连接失败 %s: %w", addr, err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(90 * time.Second))
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		return err

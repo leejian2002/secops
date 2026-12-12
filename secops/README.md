@@ -126,7 +126,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
 | Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 9 组（认证 8 + 审计写入 1）；2026-12-09 dev-122 端到端验证（见 6.12） |
-| 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人；**接收人默认继承告警渠道收件人并预填到输入框**，SMTP 可用时默认勾「邮件」，「实际发送给」始终显示真实地址 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）+ 继承/迁移 9 组；dev-122 状态接口与浏览器实测预填、默认通道与继承，见 6.7.8 / 6.21.4 / 6.21.5 |
+| 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人；**接收人默认继承告警渠道收件人并预填到输入框**，SMTP 可用时默认勾「邮件」，「实际发送给」始终显示真实地址；手工「立即发送」强制重发、按钮有进行中态并按通道回显成功/失败 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）+ 继承/迁移 9 组；dev-122 状态接口与浏览器实测预填、默认通道与继承、立即发送与邮件投递，见 6.7.8 / 6.21.4 / 6.21.5 / 6.21.8 |
 | 告警渠道连通测试：管理台「测试邮件 / 测试 Webhook」用表单当前值（含未保存）真发一封测试信 / 真打一次 webhook，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应、HTTP 状态与响应片段；失败分 config/dns/connect_refused/timeout/tls/auth/recipient_rejected/sender_rejected/plaintext_refused/http/network/smtp；同通道 10 秒冷却，审计 `notify.test` 不记密码、webhook 只记 `scheme://host/…`；webhook 支持通用/企业微信/钉钉（关键词/加签）/飞书/Slack 五种格式，通用格式也识别 errcode 等平台错误，并按 URL 域名预选格式 | `internal/report/probe.go` `internal/report/webhook.go` `internal/api/alertprobe.go` `web/index.html` | 单测用假 SMTP / httptest 覆盖成功、认证失败、收件人被拒、连接被拒、明文拒绝、webhook 各格式字段与平台 errcode；2026-12-12 dev-122 真实 SMTP 投递、本地桩逐一验证 5 种格式、真实企业微信地址复测 40058 与 wecom 成功，见 6.21 / 6.21.6 / 6.21.7 |
 | API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + 登录会话/Bearer 反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 认证登录已做端到端验证（6.12）；`secopsd` 常驻启动仍未验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
@@ -1927,6 +1927,39 @@ HTTP 200 掩盖了平台拒收。
   `suggested_format:"wecom"`，错误里带平台原文，不再显示「连通」。
 - `wecom`：同一地址返回 `errcode=0`，203 ms，真发出一条测试消息。
 - 已把该地址的保存格式从 `generic` 改为 `wecom`（域名与格式一致，避免继续失败）。
+- `make check` 全绿（gofmt / vet / `go test -race`）。
+
+### 6.21.8 「立即发送」没反应与 SMTP 握手挂起（2026-12-12 追加）
+
+**现象**：日报卡片点「立即发送」没有反应。
+
+**根因（API 与浏览器实测）**：
+1. 同一窗口已经发过，`report.Run` 按幂等返回 `skipped`；前端把"未发送：这一期已发过"写进卡片后，
+   紧接着 `loadReports()` 刷新又把它覆盖成"最近一次"，于是看起来什么都没发生。
+2. 手工发送没有禁用按钮、没有进行中提示；而 SMTP 走 TLS 1.3 时，
+   QQ 企业邮（`smtp.exmail.qq.com`）对 Go 的 ClientHello 不响应，请求会卡到内核超时（实测 2 分钟）。
+3. 卡片只显示"最近一次"，没有说明报告未启用、或告警渠道已配 SMTP/webhook 但报告没勾对应通道。
+
+**修复**：
+- 「立即发送」改为 `force:true`：手工点击就是要真发，不再被"这一期已发过"或 `report.enabled=false` 挡住；
+  确认框明确写"同一期已发过也会重发、这是真外发"。
+- 点击后按钮立即置灰显示「发送中…」，结束后恢复；结果按通道回显，例如
+  `已发往：落盘 ✓（已归档，未外发） / 邮件 ✓（1 个接收人） / webhook ✗ errcode=… `，
+  并且**在刷新之后**再写一次，不会被"最近一次"覆盖。三类报告共用同一逻辑。
+- `Status` 新增 `hints`：未启用、告警渠道已配 SMTP 但没勾「邮件」、已配 webhook 但没勾「webhook」，
+  都直接显示在卡片上（未启用时不再沉默）。
+- SMTP 兼容与超时：STARTTLS/465 显式锁 **TLS 1.2**（1.3 握手会挂住部分服务器），
+  Dial 20s、整段会话 90s 封顶；不再出现 2 分钟无响应。
+
+**dev-122 实测**（临时实例 + 临时账号，验证后已停实例、删账号文件、计划恢复为 `["file","mail"]`）：
+
+- 浏览器：日报点「立即发送」→ confirm → 卡片底部显示「已发往：落盘 ✓（已归档，未外发） 窗口 2026-12-11」，
+  刷新后仍保留；卡片上能看到未启用、没勾邮件、没勾 webhook 三条提示。
+- `daily` 勾 `file+mail+webhook`：`webhook:"ok"`（真实企业微信群机器人）、`file:"ok"`，
+  邮件当时因 TLS 1.3 握手失败为 `partial`；定位后锁 TLS 1.2。
+- 修 TLS 后：邮件探测 `ok:true`、`authed:true`、`Ok: queued as`、2087 ms；
+  `daily` 勾 `file+mail` 投递 `result:"ok"`、`mail:"ok（1 个接收人）"`、耗时 2.4 s，邮件与落盘均成功。
+- 周报、月报分别以 `file` 通道跑通（`result:"ok"`）。
 - `make check` 全绿（gofmt / vet / `go test -race`）。
 
 ---

@@ -212,9 +212,11 @@ type Status struct {
 	// Effective 给出每类报告"实际发送给谁"，界面直接用，不自己再拼一遍继承逻辑。
 	Effective map[string]Effective `json:"effective"`
 	Warnings  map[string][]string  `json:"warnings"`
-	Last      map[string]LastRun   `json:"last"`
-	Archives  []ArchiveInfo        `json:"archives"`
-	UpdatedAt time.Time            `json:"updated_at"`
+	// Hints 是"能发但可能不是你想的那样"的提示（未启用、告警渠道可用却没勾对应通道）。
+	Hints     map[string][]string `json:"hints"`
+	Last      map[string]LastRun  `json:"last"`
+	Archives  []ArchiveInfo       `json:"archives"`
+	UpdatedAt time.Time           `json:"updated_at"`
 }
 
 // ArchiveInfo 是一份已归档报告的元信息。
@@ -231,12 +233,15 @@ func BuildStatus(cfg *config.Config, paths config.Paths) Status {
 	st := Status{
 		Enabled: cfg.Report.Enabled, Timezone: cfg.Report.Timezone, KeepDays: cfg.Report.KeepDays,
 		Plan: plan, Effective: map[string]Effective{}, Warnings: map[string][]string{},
-		Last: map[string]LastRun{}, UpdatedAt: plan.UpdatedAt,
+		Hints: map[string][]string{}, Last: map[string]LastRun{}, UpdatedAt: plan.UpdatedAt,
 	}
 	for _, k := range Kinds() {
 		st.Effective[string(k)] = EffectiveRecipients(cfg, plan.Get(k))
 		if w := Warnings(cfg, k, plan.Get(k)); len(w) > 0 {
 			st.Warnings[string(k)] = w
+		}
+		if h := Hints(cfg, k, plan.Get(k)); len(h) > 0 {
+			st.Hints[string(k)] = h
 		}
 	}
 	if s, err := LoadState(StatePath(paths.StateDir)); err == nil {

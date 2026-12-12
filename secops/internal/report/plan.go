@@ -430,6 +430,34 @@ func Warnings(cfg *config.Config, k Kind, s Schedule) []string {
 	return w
 }
 
+// Hints 返回"计划本身能用，但按当前开关/勾选可能不是你以为的结果"的提示。
+//
+// 与 Warnings 的分工：Warnings 是"勾了却发不出去"（必须修），
+// Hints 是"没勾/没启用，所以不会像你想的那样发"（告知即可）。
+func Hints(cfg *config.Config, k Kind, s Schedule) []string {
+	var h []string
+	if !s.Enabled {
+		h = append(h, string(k)+" 未启用：不会按计划自动发送；需要时点「立即发送」手工生成")
+	}
+	hasMail, hasHook := false, false
+	for _, c := range s.Channels {
+		switch c {
+		case ChanMail:
+			hasMail = true
+		case ChanWebhook:
+			hasHook = true
+		}
+	}
+	if !hasMail && smtpReady(cfg) && len(cfg.Notify.To) > 0 {
+		h = append(h, string(k)+" 没勾「邮件」→ 不会发邮件（告警渠道已配好 SMTP 和接收人）")
+	}
+	if !hasHook && strings.TrimSpace(cfg.Notify.Webhook) != "" {
+		format, _ := NormalizeWebhookFormat(cfg.Notify.WebhookFormat)
+		h = append(h, string(k)+" 没勾「webhook」→ 不会推送到群里（告警渠道已配 "+WebhookFormatLabel(format)+"）")
+	}
+	return h
+}
+
 // ---------- 时间窗与触发点 ----------
 
 // Window 是一份报告覆盖的时间段。

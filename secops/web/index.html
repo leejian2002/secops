@@ -1245,6 +1245,8 @@ async function loadReports() {
     if (last) parts.push('最近 ' + (last.window_key || '-') + ' · ' + (last.result || '-') +
       (last.sent_at ? ' · ' + new Date(last.sent_at).toLocaleString() : ''));
     if (w.length) parts.push('⚠ ' + w.join('；'));
+    const hints = (r.hints || {})[k] || [];
+    if (hints.length) parts.push('提示：' + hints.join('；'));
     rptMsg(k, parts.join('　') || '尚未发送过', w.length ? 'bad' : (last ? 'ok' : ''));
   });
   const arch = (r.archives || []);
@@ -1271,6 +1273,18 @@ function rptBody(k) {
            recipients: to, channels: chans };
 }
 
+// 把后端每个通道的结果（ok / error: ...）翻成「落盘 ✓ / 邮件 ✗ …」。
+const RPT_CH_LABEL = { file: '落盘', mail: '邮件', webhook: 'webhook' };
+function rptSendSummary(send) {
+  const m = (send && send.channels) || {};
+  return ['file', 'mail', 'webhook'].filter(c => m[c] !== undefined).map(c => {
+    const v = String(m[c]);
+    const label = RPT_CH_LABEL[c] || c;
+    const ok = v === 'ok' || v.indexOf('ok（') === 0;
+    return ok ? label + ' ✓' + v.slice(2) : label + ' ✗ ' + v.replace(/^error:\s*/, '');
+  }).join(' / ');
+}
+
 RPT_KINDS.forEach(function (k) {
   rptEl(k, 'save').onclick = async () => {
     try {
@@ -1292,6 +1306,7 @@ RPT_KINDS.forEach(function (k) {
     } catch (e) { $('rptmd').textContent = '预览失败：' + e.message; }
   };
   rptEl(k, 'send').onclick = async () => {
+    const btn = rptEl(k, 'send');
     const formTo = rptBody(k).recipients;
     const eff = rptEff[k] || {};
     const to = formTo.length ? formTo : (eff.recipients || []);
@@ -1299,22 +1314,38 @@ RPT_KINDS.forEach(function (k) {
     if (!confirm('立即生成并发送同一期报告？\n接收人：' +
                  (to.length ? to.join('、') + (inheritedNow ? '（继承告警渠道接收人）' : '') : '（无，只落盘）') +
                  (eff.mail_enabled ? '' : '\n注意：当前没勾「邮件」通道，这次不会发邮件（只落盘/推 webhook）。') +
-                 '\n这次按已保存的计划发送，是真的外发（发邮件/推 webhook），不是预览。')) return;
+                 '\n同一期已发过也会重发；这次是真的外发（发邮件/推 webhook），不是预览。')) return;
+    btn.disabled = true;
+    btn.classList.add('busy');
+    btn.textContent = '发送中…';
+    let resultMsg = '', resultCls = 'ok';
     try {
+      // force=true：手工点「立即发送」就是要真发，不被"这一期已发过"挡住。
       const r = await api('/api/v1/reports/run', { method: 'POST', json: true,
-        body: JSON.stringify({ kind: k, dry_run: false }) });
+        body: JSON.stringify({ kind: k, dry_run: false, force: true }) });
       if (r.skipped) {
-        rptMsg(k, '未发送：' + (r.reason || ''), 'bad');
+        resultMsg = '未发送：' + (r.reason || '');
+        resultCls = 'bad';
       } else {
-        const ch = Object.keys(r.send.channels || {}).map(x => x + '=' + r.send.channels[x]).join('；');
+        const summary = rptSendSummary(r.send);
         const sentTo = (r.recipients || []);
-        rptMsg(k, '已生成 ' + (r.window ? r.window.key : '') + '　' + ch +
-          (sentTo.length ? '　实际发送给 ' + sentTo.join('、') : ''),
-          r.send.result === 'error' ? 'bad' : 'ok');
+        resultMsg = '已发往：' + (summary || '（无通道结果）') +
+          (r.window ? '　窗口 ' + r.window.key : '') +
+          (sentTo.length ? '　收件人 ' + sentTo.join('、') : '');
+        resultCls = r.send.result === 'error' ? 'bad' : 'ok';
         if (r.send.files && r.send.files.length) $('rptmd').textContent = '已归档：' + r.send.files.join('、');
       }
-      await loadReports();
-    } catch (e) { rptMsg(k, '发送失败：' + e.message, 'bad'); }
+    } catch (e) {
+      resultMsg = '发送失败：' + e.message;
+      resultCls = 'bad';
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('busy');
+      btn.textContent = '立即发送';
+    }
+    try { await loadReports(); } catch (e) { /* 刷新失败不影响本次结果回显 */ }
+    // 刷新会把卡片消息重置成"最近一次"，所以结果要在刷新之后再写一次。
+    rptMsg(k, resultMsg, resultCls);
   };
 });
 $('rptrefresh').onclick = () => withBusy($('rptrefresh'), '刷新中…', () => loadReports()).catch(e => $('rptarch').textContent = '加载失败：' + e.message);

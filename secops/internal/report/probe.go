@@ -175,7 +175,8 @@ func ProbeMail(o MailProbeOptions) ProbeResult {
 				return probeFail(res, start, "tls",
 					fmt.Sprintf("服务器拒绝 STARTTLS（%d %s）", code, oneLine(msg)))
 			}
-			tc := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+			// 与真实投递一致锁 TLS 1.2：部分服务器对 Go 的 TLS 1.3 ClientHello 不响应。
+			tc := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12})
 			if err := tc.Handshake(); err != nil {
 				return probeFailNet(res, start, err, addr)
 			}
@@ -363,7 +364,8 @@ func dialSMTP(host string, port int, timeout time.Duration) (net.Conn, error) {
 	d := &net.Dialer{Timeout: timeout}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	if port == 465 {
-		return tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		// 与 send.go 一致锁 TLS 1.2，避免服务器对 Go 的 TLS 1.3 握手不响应。
+		return tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12})
 	}
 	return d.Dial("tcp", addr)
 }

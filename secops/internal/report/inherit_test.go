@@ -110,6 +110,25 @@ func TestWarningsWhenMailChannelUnchecked(t *testing.T) {
 	}
 }
 
+func TestHintsCoverDisabledAndChannelGaps(t *testing.T) {
+	cfg := cfgWithAlert([]string{"alert@example.com"})
+	cfg.Notify.SMTPHost = "smtp.example.com"
+	cfg.Notify.Webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x"
+	cfg.Notify.WebhookFormat = WebhookWeCom
+	h := strings.Join(Hints(cfg, Daily, Schedule{Channels: []string{ChanFile}}), "；")
+	for _, want := range []string{"未启用", "没勾「邮件」", "没勾「webhook」"} {
+		if !strings.Contains(h, want) {
+			t.Fatalf("提示应包含 %q，实际 %q", want, h)
+		}
+	}
+
+	// 都勾齐且已启用：没有提示
+	h2 := Hints(cfg, Daily, Schedule{Enabled: true, Channels: []string{ChanFile, ChanMail, ChanWebhook}})
+	if len(h2) != 0 {
+		t.Fatalf("配置一致时不应有提示，实际 %v", h2)
+	}
+}
+
 func TestApplyDefaultsAddsMailWhenSMTPConfigured(t *testing.T) {
 	cfg := cfgWithAlert([]string{"alert@example.com"})
 	cfg.Notify.SMTPHost = "smtp.example.com"
