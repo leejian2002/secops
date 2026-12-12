@@ -126,7 +126,8 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 管理入口识别：`secops peers` 从 `/proc/net/tcp{,6}` 解析 SSH 来源 IP + DMI 判厂商 + 控制台提示，绝不自动改策略 | `internal/hostinfo` | 单测覆盖十六进制小端解析、厂商映射、CGNAT 警告 |
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
 | Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 9 组（认证 8 + 审计写入 1）；2026-12-09 dev-122 端到端验证（见 6.12） |
-| 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）；本机验证收发与拒绝明文路径，见 6.7.8 |
+| 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人；**接收人留空自动继承告警渠道收件人**，界面回显「实际发送给 X」 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）+ 继承判定 7 组；dev-122 真机验证继承与 dry-run 实际收件人，见 6.7.8 / 6.21.4 |
+| 告警渠道连通测试：管理台「测试邮件 / 测试 Webhook」用表单当前值（含未保存）真发一封测试信 / 真打一次 webhook，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应、HTTP 状态与响应片段；失败分 config/dns/connect_refused/timeout/tls/auth/recipient_rejected/sender_rejected/plaintext_refused/http/network/smtp；同通道 10 秒冷却，审计 `notify.test` 不记密码、webhook 只记 `scheme://host/…` | `internal/report/probe.go` `internal/api/alertprobe.go` `web/index.html` | 单测用假 SMTP / httptest 覆盖成功、认证失败、收件人被拒、连接被拒、明文拒绝、webhook 2xx/非 2xx；2026-12-12 dev-122 真实 SMTP 投递 + 本地桩验证，见 6.21 |
 | API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + 登录会话/Bearer 反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 认证登录已做端到端验证（6.12）；`secopsd` 常驻启动仍未验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
 
@@ -527,6 +528,8 @@ secops report set --kind monthly -at "1 09:00" -to "it@example.com" -channels fi
 Web 管理台新增"运行报告"面板：三张卡片（日报/周报/月报），各自有
 **启用开关、发送时间、接收人（多行邮箱）、通道勾选（落盘/邮件/webhook）**，
 外加「预览」「立即发送」。「立即发送」会弹二次确认并列出接收人——因为它真的会发邮件。
+**接收人留空 = 继承告警渠道收件人**（`notify.to`），卡片下方回显「实际发送给：…（继承告警渠道接收人）」；
+要单独发给别人就在那类报告里显式填写覆盖（见 6.21）。
 
 ### 6.7.6 安全与投递边界
 
@@ -1052,6 +1055,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 |---|---|---|
 | GET/POST | `/api/v1/settings/scan` | 查看/修改扫描计划 |
 | GET/POST | `/api/v1/settings/alert` | 查看/修改告警渠道与 SMTP/webhook |
+| POST | `/api/v1/settings/alert/test` | 连通测试：`{"kind":"mail"\|"webhook"}`，可用表单里未保存的值；10 秒冷却，失败分类（见 6.21） |
 | GET/POST | `/api/v1/geo/settings` | 查看/修改 GeoIP 开关与数据源 |
 | GET | `/api/v1/geo/status` | 库文件、凭据状态、已生成集合（新增 `enabled/source/download_allowed`） |
 | POST | `/api/v1/intel/key` | 回填/更新情报源 key 或启停（已存在） |
@@ -1073,6 +1077,10 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
   会以 `warnings` 如实返回，而不是假装保存后就能发。
 - **密钥不回显**：情报源 key 只显示尾 4 位；SMTP 密码只回 `has_password`；
   webhook 只回 `scheme://host/…`，查询串（常含 token）不回显。审计里也不写明文。
+- **连通测试**（`POST /api/v1/settings/alert/test`）：允许用尚未保存的表单值真发真打，
+  但同一通道 10 秒冷却（429 + `Retry-After`），避免连点刷对方 SMTP/群机器人；
+  测试邮件带 `X-Secops-Test: 1` 与「测试」主题，webhook 载荷带 `test:true`；
+  审计只记主机/端口/认证状态/耗时/错误分类，密码与 webhook 的路径/查询串不落盘。
 - **GeoIP 开关**：关闭开关或选择 `local` 时，管理台禁止 MaxMind 在线下载；
   它**不会**自动改动已有策略里的 `geo` 规则，避免"改一个配置把线上封禁悄悄撤掉"。
 - **改密**：要求当前密码正确、新密码 ≥10 字符；只存 PBKDF2 哈希；改密后同账号的其它会话
@@ -1742,6 +1750,71 @@ dev-122 实测（2026-12-11）：
 概览/配置/记录三页签切换正常，四个配置分组均可展开收起，AI 协议 4 项、Geo 16 个国家勾选、
 fail2ban 11 个模板、ClamAV/YARA/LMD 三态卡均在；1280 与 760 宽均无页面级横向滚动，
 宽表格只在自身容器内滚动；浏览器 console 无 JS 报错。`make check` 在 dev-122 通过（gofmt/vet/test -race）。
+
+---
+
+## 6.21 告警渠道连通测试 + 报告接收人继承告警配置（2026-12-12）
+
+### 6.21.1 用户看到的问题
+
+告警渠道填完只能靠"等下一次病毒命中"来验证，配错了没人知道；报告接收人又要把告警收件人
+重新抄一遍，改名单时容易漏掉其中一处。
+
+### 6.21.2 测试邮件 / 测试 Webhook
+
+入口在管理台「配置 → 通知与情报 → 告警渠道」，两个按钮：
+
+- **用表单里当前的值测试**（含还没保存的），没填的项回落到已保存配置；密码留空 = 用已保存密码。
+- **邮件**：真发一封主题带「测试」、带 `X-Secops-Test: 1` 的信，回显服务器问候语、
+  STARTTLS 与认证状态、最终 SMTP 响应（如 `Ok: queued as …`）和耗时。
+- **webhook**：真发一次 POST，载荷 `{"kind":"test","test":true,…}` 并带 `X-Secops-Test: 1`，
+  回显 HTTP 状态码与响应片段（压成一行、截 240 字节）。
+- **失败分类**：`config`（缺主机/收件人/发件人）、`dns`、`connect_refused`、`timeout`、
+  `tls`（证书/握手，含自签与主机名不匹配）、`auth`（535 等）、`recipient_rejected`（邮箱不存在/拒收）、
+  `sender_rejected`、`plaintext_refused`（25 端口或服务器不支持 STARTTLS）、`http`（非 2xx）、
+  `network`、`smtp`，每类给可操作提示。
+- **防刷屏**：同一通道 10 秒冷却，超频返回 429 + `Retry-After`。
+- **审计**：每次真实探测写 `notify.test`，只记目标主机/端口、是否 STARTTLS/认证、耗时、状态与错误分类；
+  **不记密码**，webhook 只记 `scheme://host/…`（路径与查询串常含 token）。
+
+实现：`internal/report/probe.go` 用 `net/textproto` 手动走 SMTP 会话，是为了回显"服务器到底说了什么"——
+`net/smtp` 会把中间响应吞掉。加密规则与真实投递一致：465 隐式 TLS、587 强制 STARTTLS、
+25 端口必须显式 `report.allow_plain_smtp`。接口为 `POST /api/v1/settings/alert/test`（`internal/api/alertprobe.go`）。
+
+### 6.21.3 报告接收人继承
+
+- `report-plan.json` 里某类报告的 `recipients` 留空 = **继承 `notify.to`**（告警渠道收件人）；
+  显式填写则覆盖，日报/周报/月报各自独立。
+- 只在勾了 mail 通道时才继承；只落盘或只推 webhook 的报告不需要收件人。
+- `GET /api/v1/reports` 与 `POST /api/v1/reports/plan` 返回
+  `effective: {recipients, inherited, reason}`；管理台在每张卡片下回显
+  「实际发送给：…（继承告警渠道接收人）」，二次确认与发送结果也用这份实际名单。
+- **渠道与告警配置不一致时给提示而不是静默不发**：缺 `smtp_host`、两边都没接收人、
+  缺发件人、25 端口未放行、缺 webhook URL 都会进 `warnings`。
+  启用 mail 但接收人留空不再拦保存（否则"先填报告、后配 SMTP"的正常顺序会被卡住），
+  真发不出去时由 `warnings` 和投递错误说明原因。
+
+### 6.21.4 已验证（dev-122，2026-12-12）
+
+`make check` 全绿（gofmt / vet / `go test -race`）。用一个临时 web 实例
+（`--listen 127.0.0.1:18443 --users-file /tmp/webverify/users.json`，连同一个 secopsd，
+验证后已停实例并删除账号文件）实测：
+
+- **测试邮件**：沿用已保存的 `smtp.exmail.qq.com:587`（STARTTLS + 已认证）真发一封到
+  `lijian@xunmuiot.com`，2391 ms，回显问候语 `smtp.qq.com Esmtp QQ QMail Server` 与
+  `Ok: queued as`；审计 `notify.test` 只有主机/耗时/`authed=true`，无密码。
+- **测试 webhook**：本地桩 `http://127.0.0.1:19090/hook?token=…`，2 ms，HTTP 200；
+  界面与审计里只剩 `http://127.0.0.1:19090/…`，桩确认收到 `test:true` 与 `X-Secops-Test: 1`。
+- **冷却**：紧接着再测邮件返回 HTTP 429「请 8 秒后再试」。
+- **失败分类**：未监听的 `127.0.0.1:19091` → `connect_refused` + 中文提示。
+- **继承**：日报勾 mail、接收人留空 → `effective.recipients=["lijian@xunmuiot.com"]`、
+  `inherited=true`、无 warnings；显式填 `only-me@example.com` → `inherited=false`；
+  dry-run 运行时返回 `recipients=["lijian@xunmuiot.com"]`、`recipients_inherited=true`；
+  恢复为只落盘后 effective 为空。
+
+单测（不依赖外网）：假 SMTP 覆盖成功 / 认证失败 / 收件人被拒 / 连接被拒 / 25 端口明文拒绝，
+httptest 覆盖 webhook 2xx 与 502 的分类、错误片段与目标脱敏；继承判定覆盖显式优先、
+留空继承、无 mail 通道、两边都空与 warnings 文案。
 
 ---
 

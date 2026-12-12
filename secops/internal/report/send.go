@@ -61,6 +61,9 @@ func safeName(s string) string {
 // Deliver 按通道投递。返回结果里每个通道的状态都会写清楚。
 func Deliver(cfg *config.Config, sched Schedule, d Delivery) SendResult {
 	res := SendResult{Channels: map[string]string{}}
+	// 接收人留空 = 继承告警渠道收件人；在投递这一层兜底，保证 CLI/Web/告警
+	// 三条入口拿到的都是同一份"实际发送给谁"。
+	sched.Recipients = EffectiveRecipients(cfg, sched).Recipients
 	for _, ch := range sched.Channels {
 		switch ch {
 		case ChanFile:
@@ -126,7 +129,7 @@ func SendMail(cfg *config.Config, sched Schedule, d Delivery) error {
 		return fmt.Errorf("未配置 notify.smtp_host")
 	}
 	if len(sched.Recipients) == 0 {
-		return fmt.Errorf("没有接收人")
+		return fmt.Errorf("没有接收人：报告里没填，告警渠道的 notify.to 也为空")
 	}
 	port := cfg.Notify.SMTPPort
 	if port == 0 {

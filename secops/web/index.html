@@ -98,6 +98,8 @@
         border: 1px solid var(--line); border-radius: 4px; padding: 5px 7px;
         font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
   .rptcard textarea { width: 100%; }
+  .rpteff { font-size: 12px; color: var(--muted); margin: -2px 0 6px; overflow-wrap: anywhere; }
+  .rpteff.warn { color: var(--warn); }
   .iptable { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
   .iptable th, .iptable td { border-bottom: 1px solid var(--line); padding: 5px 8px; text-align: left; }
   .iptable th { color: var(--muted); font-weight: 500; }
@@ -463,10 +465,15 @@
     </div>
     <div class="row">
       <button class="primary" id="alert-save">保存告警渠道</button>
+      <button id="alert-test-mail">测试邮件</button>
+      <button id="alert-test-hook">测试 Webhook</button>
       <span id="alert-msg" class="msg"></span>
     </div>
+    <div class="row" style="margin-top:2px"><span id="alert-test-result" class="msg"></span></div>
     <p style="color:var(--muted);margin:10px 0 0">
-      两个通道都不勾 = 自动（配了哪个用哪个）。密码与 webhook 的路径/查询串只写 0600 文件，界面不回显明文。
+      两个通道都不勾 = 自动（配了哪个用哪个）。密码与 webhook 的路径/查询串只写 0600 文件，界面不回显明文。<br>
+      「测试」会用表单里<strong>当前填的值</strong>（含还没保存的）真发一封测试信 / 真打一次 webhook：
+      邮件主题带「测试」标识、webhook 载荷带 <code>test:true</code>，都不会被当成真实告警；同一通道 10 秒内只能测一次。
     </p>
   </section>
 <section class="wide" id="sec-intel">
@@ -608,8 +615,9 @@
     <label><input type="checkbox" id="rpt-daily-en"> 启用（关闭时仍可手工生成）</label>
     <label>发送时间</label>
     <input type="text" id="rpt-daily-at" placeholder="08:30">
-    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
-    <textarea id="rpt-daily-to" rows="3" placeholder="ops@example.com"></textarea>
+    <label>接收人（留空 = 用告警渠道接收人，逗号/换行分隔）</label>
+    <textarea id="rpt-daily-to" rows="3" placeholder="留空即继承告警渠道接收人"></textarea>
+    <div class="rpteff" id="rpt-daily-eff"></div>
     <div class="rptch">
       <label><input type="checkbox" id="rpt-daily-ch-file"> 落盘</label>
       <label><input type="checkbox" id="rpt-daily-ch-mail"> 邮件</label>
@@ -627,8 +635,9 @@
     <label><input type="checkbox" id="rpt-weekly-en"> 启用（关闭时仍可手工生成）</label>
     <label>发送时间</label>
     <input type="text" id="rpt-weekly-at" placeholder="MON 08:30">
-    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
-    <textarea id="rpt-weekly-to" rows="3" placeholder="team@example.com"></textarea>
+    <label>接收人（留空 = 用告警渠道接收人，逗号/换行分隔）</label>
+    <textarea id="rpt-weekly-to" rows="3" placeholder="留空即继承告警渠道接收人"></textarea>
+    <div class="rpteff" id="rpt-weekly-eff"></div>
     <div class="rptch">
       <label><input type="checkbox" id="rpt-weekly-ch-file"> 落盘</label>
       <label><input type="checkbox" id="rpt-weekly-ch-mail"> 邮件</label>
@@ -646,8 +655,9 @@
     <label><input type="checkbox" id="rpt-monthly-en"> 启用（关闭时仍可手工生成）</label>
     <label>发送时间</label>
     <input type="text" id="rpt-monthly-at" placeholder="1 08:30">
-    <label>接收人（逗号/换行分隔，只支持邮箱）</label>
-    <textarea id="rpt-monthly-to" rows="3" placeholder="it@example.com"></textarea>
+    <label>接收人（留空 = 用告警渠道接收人，逗号/换行分隔）</label>
+    <textarea id="rpt-monthly-to" rows="3" placeholder="留空即继承告警渠道接收人"></textarea>
+    <div class="rpteff" id="rpt-monthly-eff"></div>
     <div class="rptch">
       <label><input type="checkbox" id="rpt-monthly-ch-file"> 落盘</label>
       <label><input type="checkbox" id="rpt-monthly-ch-mail"> 邮件</label>
@@ -1153,6 +1163,8 @@ async function loadPolicy() {
 // ---------- 运行报告（日报/周报/月报） ----------
 const RPT_KINDS = ['daily', 'weekly', 'monthly'];
 const rptEl = (k, s) => document.getElementById('rpt-' + k + '-' + s);
+// rptEff 缓存后端算好的「实际发送给谁」，用于二次确认弹窗与失败提示。
+const rptEff = {};
 
 function rptMsg(k, text, cls) {
   const el = rptEl(k, 'msg');
@@ -1175,6 +1187,20 @@ async function loadReports() {
     rptEl(k, 'ch-file').checked = ch.indexOf('file') >= 0;
     rptEl(k, 'ch-mail').checked = ch.indexOf('mail') >= 0;
     rptEl(k, 'ch-hook').checked = ch.indexOf('webhook') >= 0;
+    const eff = (r.effective || {})[k] || {};
+    rptEff[k] = eff;
+    const effEl = rptEl(k, 'eff');
+    if ((eff.recipients || []).length) {
+      effEl.textContent = '实际发送给：' + eff.recipients.join('、') +
+        (eff.inherited ? '（继承告警渠道接收人，留空即沿用；要单独发给别人就填上面）' : '');
+      effEl.className = 'rpteff';
+    } else {
+      const usesMail = ch.indexOf('mail') >= 0;
+      effEl.textContent = '实际发送给：（无）' + (usesMail
+        ? '　邮件通道会失败：请填接收人，或先到「通知与情报 → 告警渠道」配好接收人'
+        : '');
+      effEl.className = 'rpteff' + (usesMail ? ' warn' : '');
+    }
     const last = (r.last || {})[k];
     const w = (r.warnings || {})[k] || [];
     const parts = [];
@@ -1217,9 +1243,12 @@ RPT_KINDS.forEach(function (k) {
     } catch (e) { $('rptmd').textContent = '预览失败：' + e.message; }
   };
   rptEl(k, 'send').onclick = async () => {
-    const to = rptBody(k).recipients;
-    if (!confirm('立即生成并发送同一期报告？\n接收人：' + (to.length ? to.join('、') : '（无，只落盘）') +
-                 '\n这次是真的外发（发邮件/推 webhook），不是预览。')) return;
+    const formTo = rptBody(k).recipients;
+    const eff = rptEff[k] || {};
+    const to = formTo.length ? formTo : (eff.recipients || []);
+    if (!confirm('立即生成并发送同一期报告？\n接收人：' +
+                 (to.length ? to.join('、') + (formTo.length ? '' : '（继承告警渠道接收人）') : '（无，只落盘）') +
+                 '\n这次按已保存的计划发送，是真的外发（发邮件/推 webhook），不是预览。')) return;
     try {
       const r = await api('/api/v1/reports/run', { method: 'POST', json: true,
         body: JSON.stringify({ kind: k, dry_run: false }) });
@@ -1227,7 +1256,10 @@ RPT_KINDS.forEach(function (k) {
         rptMsg(k, '未发送：' + (r.reason || ''), 'bad');
       } else {
         const ch = Object.keys(r.send.channels || {}).map(x => x + '=' + r.send.channels[x]).join('；');
-        rptMsg(k, '已生成 ' + (r.window ? r.window.key : '') + '　' + ch, r.send.result === 'error' ? 'bad' : 'ok');
+        const sentTo = (r.recipients || []);
+        rptMsg(k, '已生成 ' + (r.window ? r.window.key : '') + '　' + ch +
+          (sentTo.length ? '　实际发送给 ' + sentTo.join('、') : ''),
+          r.send.result === 'error' ? 'bad' : 'ok');
         if (r.send.files && r.send.files.length) $('rptmd').textContent = '已归档：' + r.send.files.join('、');
       }
       await loadReports();
@@ -1316,6 +1348,54 @@ async function loadAlertSettings() {
   if (w.length) setMsg('alert-msg', '注意：' + w.join('；'), 'bad');
   refreshOverview();
 }
+
+// 连通测试：用表单里当前的值真发一封测试信 / 真打一次 webhook（不保存配置）。
+function alertTestBody(kind) {
+  const b = { kind: kind };
+  const port = parseInt($('alert-smtp-port').value, 10);
+  b.smtp_host = $('alert-smtp-host').value.trim();
+  b.smtp_port = isNaN(port) ? 0 : port;
+  b.smtp_user = $('alert-smtp-user').value.trim();
+  b.from = $('alert-smtp-from').value.trim();
+  b.to = splitLines($('alert-smtp-to').value);
+  if ($('alert-smtp-pass').value) b.smtp_password = $('alert-smtp-pass').value;
+  if (kind === 'webhook' && $('alert-webhook').value.trim()) b.webhook = $('alert-webhook').value.trim();
+  return JSON.stringify(b);
+}
+
+async function runAlertTest(kind, btn) {
+  const el = $('alert-test-result');
+  btn.disabled = true;
+  el.textContent = '测试中…';
+  el.className = 'msg';
+  try {
+    const r = await api('/api/v1/settings/alert/test', { method: 'POST', json: true, body: alertTestBody(kind) });
+    const ms = (r.duration_ms || 0) + ' ms';
+    if (r.ok) {
+      if (kind === 'mail') {
+        el.textContent = '已发出 · ' + r.target + ' · ' + ms + ' · ' + (r.mode || '') +
+          ' · ' + (r.starttls ? 'TLS 已启用' : '未加密') + ' · ' + (r.authed ? '已认证' : '未认证') +
+          ' · 收件人 ' + r.recipients + ' 个 · 服务器：' + (r.status || '已接收') +
+          (r.note ? '（' + r.note + '）' : '');
+      } else {
+        el.textContent = '连通 · ' + r.target + ' · HTTP ' + r.status_code + ' · ' + ms +
+          (r.response ? ' · 响应：' + r.response : '');
+      }
+      el.className = 'msg ok';
+    } else {
+      el.textContent = '未通过[' + (r.error_kind || '错误') + '] · ' + ms + ' · ' + (r.target || '-') +
+        ' · ' + (r.error || '未知错误');
+      el.className = 'msg bad';
+    }
+  } catch (e) {
+    el.textContent = '测试失败：' + e.message;
+    el.className = 'msg bad';
+  }
+  btn.disabled = false;
+}
+
+$('alert-test-mail').onclick = () => runAlertTest('mail', $('alert-test-mail'));
+$('alert-test-hook').onclick = () => runAlertTest('webhook', $('alert-test-hook'));
 
 $('alert-save').onclick = async () => {
   const body = { channels: [] };

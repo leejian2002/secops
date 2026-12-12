@@ -45,6 +45,9 @@ type Server struct {
 	// jobs 是异步任务（手动扫描 / 本地构建）的进程内状态
 	jobs     *jobRegistry
 	jobsOnce sync.Once
+	// alertTestMu / alertTestAt 限流「告警渠道连通测试」，避免连点刷对方 SMTP/群
+	alertTestMu sync.Mutex
+	alertTestAt map[string]time.Time
 }
 
 // New 构造服务。
@@ -186,6 +189,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/peers", s.auth(s.handlePeers))
 	mux.HandleFunc("/api/v1/settings/scan", s.auth(s.handleScanSettings))
 	mux.HandleFunc("/api/v1/settings/alert", s.auth(s.handleAlertSettings))
+	mux.HandleFunc("/api/v1/settings/alert/test", s.auth(s.handleAlertTest))
 	mux.HandleFunc("/api/v1/ai/settings", s.auth(s.handleAISettings))
 	mux.HandleFunc("/api/v1/ai/test", s.auth(s.handleAITest))
 	mux.HandleFunc("/api/v1/reports", s.auth(s.handleReports))

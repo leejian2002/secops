@@ -285,6 +285,37 @@ func normalizeChannels(in []string) []string {
 	return out
 }
 
+// Effective 是"这份报告实际会发给谁"的只读视图。
+//
+// 接收人留空 = 继承告警渠道的收件人（notify.to）：日报/周报/月报和病毒告警
+// 通常发给同一批人，让运维只维护一份名单；某一类报告想发给别人，就在那类报告
+// 里显式填接收人覆盖。
+type Effective struct {
+	Recipients []string `json:"recipients"`
+	Inherited  bool     `json:"inherited"`
+	// Reason 说明为什么是这些人（继承/显式/没有）。
+	Reason string `json:"reason"`
+}
+
+// EffectiveRecipients 计算实际接收人。只有勾了 mail 通道才谈得上"继承"：
+// 只落盘或只推 webhook 的报告不需要收件人。
+func EffectiveRecipients(cfg *config.Config, s Schedule) Effective {
+	if len(s.Recipients) > 0 {
+		return Effective{Recipients: s.Recipients, Reason: "报告里显式填写"}
+	}
+	for _, c := range s.Channels {
+		if c != ChanMail {
+			continue
+		}
+		if cfg != nil && len(cfg.Notify.To) > 0 {
+			return Effective{Recipients: cfg.Notify.To, Inherited: true,
+				Reason: "留空，继承告警渠道接收人（notify.to）"}
+		}
+		return Effective{Recipients: []string{}, Reason: "报告和告警渠道都没有接收人"}
+	}
+	return Effective{Recipients: []string{}, Reason: "没有邮件通道，不需要接收人"}
+}
+
 // Warnings 返回"计划本身合法，但按当前配置发不出去"的问题。
 //
 // 刻意不在保存时拒绝：运维常常先填接收人、后配 SMTP。这里如实告诉前端
@@ -294,14 +325,18 @@ func Warnings(cfg *config.Config, k Kind, s Schedule) []string {
 	if !s.Enabled {
 		return w
 	}
-	if len(s.Recipients) == 0 {
-		w = append(w, string(k)+"：已启用但没有任何接收人 → 不会发送（只落盘）")
-	}
+	eff := EffectiveRecipients(cfg, s)
 	for _, c := range s.Channels {
 		switch c {
 		case ChanMail:
 			if cfg.Notify.SMTPHost == "" {
 				w = append(w, string(k)+"：mail 通道缺 notify.smtp_host → 邮件发不出去")
+			}
+			if len(eff.Recipients) == 0 {
+				w = append(w, string(k)+"：接收人留空，且告警渠道也没配接收人 → 邮件发不出去；请填接收人或先配好告警渠道")
+			}
+			if strings.TrimSpace(cfg.Notify.From) == "" && strings.TrimSpace(cfg.Notify.SMTPUser) == "" {
+				w = append(w, string(k)+"：缺发件人（notify.from 或 notify.smtp_user）→ 邮件发不出去")
 			}
 			if cfg.Notify.SMTPPort == 25 && !cfg.Report.AllowPlainSMTP {
 				w = append(w, string(k)+"：SMTP 端口 25 是明文投递，需显式打开 report.allow_plain_smtp，否则拒绝发送")
@@ -515,14 +550,8 @@ func Validate(k Kind, s Schedule) error {
 		if len(s.Channels) == 0 {
 			return fmt.Errorf("%s 已启用但没有投递通道", k)
 		}
-		if len(s.Recipients) == 0 {
-			// 允许"只落盘"的报告，但必须显式只选 file
-			for _, c := range s.Channels {
-				if c != ChanFile {
-					return fmt.Errorf("%s 已启用 mail/webhook 通道但没有接收人", k)
-				}
-			}
-		}
+		// 接收人留空是合法的：运行时会继承告警渠道的收件人（EffectiveRecipients）。
+		// 真的一个人都没有时，Warnings 会明确提示"邮件发不出去"，而不是保存时就拦下。
 	}
 	for _, c := range s.Channels {
 		switch c {

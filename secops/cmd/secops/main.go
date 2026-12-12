@@ -1887,7 +1887,8 @@ func cmdReport(args []string) int {
 				"channels": s.Channels, "include_names": s.IncludeNames,
 			}})
 		printJSON(map[string]any{
-			"kind": k, "schedule": s, "warnings": report.Warnings(b.cfg, k, s), "plan_path": pp,
+			"kind": k, "schedule": s, "warnings": report.Warnings(b.cfg, k, s),
+			"effective": report.EffectiveRecipients(b.cfg, s), "plan_path": pp,
 		})
 		return 0
 	}

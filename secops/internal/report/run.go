@@ -34,17 +34,20 @@ type RunOptions struct {
 
 // RunResult 是一次生成的结果。
 type RunResult struct {
-	Kind       Kind       `json:"kind"`
-	Window     Window     `json:"window"`
-	Subject    string     `json:"subject"`
-	Markdown   string     `json:"markdown,omitempty"`
-	Send       SendResult `json:"send"`
-	Skipped    bool       `json:"skipped"`
-	SkipReason string     `json:"skip_reason,omitempty"`
-	State      LastRun    `json:"state"`
-	Snapshot   *Snapshot  `json:"snapshot,omitempty"`
-	Took       string     `json:"took"`
-	Catchup    bool       `json:"catchup"`
+	Kind     Kind   `json:"kind"`
+	Window   Window `json:"window"`
+	Subject  string `json:"subject"`
+	Markdown string `json:"markdown,omitempty"`
+	// Recipients 是这份报告"实际会发给谁"（可能来自告警渠道继承）。
+	Recipients          []string   `json:"recipients"`
+	RecipientsInherited bool       `json:"recipients_inherited"`
+	Send                SendResult `json:"send"`
+	Skipped             bool       `json:"skipped"`
+	SkipReason          string     `json:"skip_reason,omitempty"`
+	State               LastRun    `json:"state"`
+	Snapshot            *Snapshot  `json:"snapshot,omitempty"`
+	Took                string     `json:"took"`
+	Catchup             bool       `json:"catchup"`
 }
 
 // Run 生成并（非 dry-run 时）投递一份报告。
@@ -112,6 +115,9 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 	snap := Collect(cfg, paths, k, win, trig, sched.IncludeNames)
 	res.Snapshot = &snap
 	res.Subject = Subject(snap, sched)
+	eff := EffectiveRecipients(cfg, sched)
+	res.Recipients = eff.Recipients
+	res.RecipientsInherited = eff.Inherited
 
 	catchup := !o.DryRun && o.Now.Sub(trig) > 2*time.Hour
 	res.Markdown = Markdown(snap, sched, RenderOpts{Trigger: o.Trigger, Loc: loc, Catchup: catchup})
@@ -161,6 +167,7 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 			"channels":    res.Send.Channels,
 			"files":       res.Send.Files,
 			"recipients":  res.Send.Recipients,
+			"inherited":   res.RecipientsInherited,
 		}
 		if res.Send.Error != "" {
 			detail["error"] = res.Send.Error
@@ -195,14 +202,16 @@ func mergeSend(a, b SendResult) SendResult {
 
 // Status 是给 CLI/Web 的只读视图：计划 + 告警 + 最近发送 + 归档列表。
 type Status struct {
-	Enabled   bool                `json:"enabled"`
-	Timezone  string              `json:"timezone"`
-	KeepDays  int                 `json:"keep_days"`
-	Plan      Plan                `json:"plan"`
-	Warnings  map[string][]string `json:"warnings"`
-	Last      map[string]LastRun  `json:"last"`
-	Archives  []ArchiveInfo       `json:"archives"`
-	UpdatedAt time.Time           `json:"updated_at"`
+	Enabled  bool   `json:"enabled"`
+	Timezone string `json:"timezone"`
+	KeepDays int    `json:"keep_days"`
+	Plan     Plan   `json:"plan"`
+	// Effective 给出每类报告"实际发送给谁"，界面直接用，不自己再拼一遍继承逻辑。
+	Effective map[string]Effective `json:"effective"`
+	Warnings  map[string][]string  `json:"warnings"`
+	Last      map[string]LastRun   `json:"last"`
+	Archives  []ArchiveInfo        `json:"archives"`
+	UpdatedAt time.Time            `json:"updated_at"`
 }
 
 // ArchiveInfo 是一份已归档报告的元信息。
@@ -218,10 +227,11 @@ func BuildStatus(cfg *config.Config, paths config.Paths) Status {
 	plan, _ := Load(PlanPath(paths.StateDir))
 	st := Status{
 		Enabled: cfg.Report.Enabled, Timezone: cfg.Report.Timezone, KeepDays: cfg.Report.KeepDays,
-		Plan: plan, Warnings: map[string][]string{},
+		Plan: plan, Effective: map[string]Effective{}, Warnings: map[string][]string{},
 		Last: map[string]LastRun{}, UpdatedAt: plan.UpdatedAt,
 	}
 	for _, k := range Kinds() {
+		st.Effective[string(k)] = EffectiveRecipients(cfg, plan.Get(k))
 		if w := Warnings(cfg, k, plan.Get(k)); len(w) > 0 {
 			st.Warnings[string(k)] = w
 		}

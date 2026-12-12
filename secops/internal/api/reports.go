@@ -101,8 +101,9 @@ func (s *Server) handleReportPlan(w http.ResponseWriter, r *http.Request) {
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"kind": k, "schedule": sc,
-		"warnings": report.Warnings(s.Cfg, k, sc),
-		"plan":     plan,
+		"effective": report.EffectiveRecipients(s.Cfg, sc),
+		"warnings":  report.Warnings(s.Cfg, k, sc),
+		"plan":      plan,
 	})
 }
 
@@ -136,6 +137,7 @@ func (s *Server) handleReportRun(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{
 		"kind": res.Kind, "window": res.Window, "subject": res.Subject,
+		"recipients": res.Recipients, "recipients_inherited": res.RecipientsInherited,
 		"send": res.Send, "skipped": res.Skipped, "reason": res.SkipReason, "took": res.Took,
 	}
 	if req.DryRun {

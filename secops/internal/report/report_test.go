@@ -112,7 +112,7 @@ func TestParseRecipients(t *testing.T) {
 			t.Fatalf("应拒绝非法接收人: %q", bad)
 		}
 	}
-	// 空串是合法的（表示清空接收人），但启用 mail 通道时 Validate 会拦住
+	// 空串是合法的（表示清空接收人 = 继承告警渠道接收人）
 	if _, err := ParseRecipients(""); err != nil {
 		t.Fatalf("空接收人不应报错: %v", err)
 	}
@@ -132,7 +132,9 @@ func TestValidateSchedule(t *testing.T) {
 		{Weekly, Schedule{At: "星期天 08:30"}, true, "中文星期不支持"},
 		{Monthly, Schedule{At: "31 08:30"}, true, "29-31 在 2 月排不出来"},
 		{Monthly, Schedule{At: "1 08:30", Channels: []string{"file"}}, false, ""},
-		{Weekly, Schedule{At: "MON 08:30", Enabled: true, Channels: []string{"mail"}, Recipients: []string{}}, true, "启用 mail 但无接收人"},
+		// 启用 mail 但接收人留空是合法的：运行时会继承告警渠道接收人，
+		// 真正"两边都没人"时由 Warnings 提示（见 inherit_test.go）。
+		{Weekly, Schedule{At: "MON 08:30", Enabled: true, Channels: []string{"mail"}, Recipients: []string{}}, false, "mail 接收人留空 = 继承告警接收人"},
 		{Daily, Schedule{At: "08:30", Enabled: true, Channels: []string{"file"}}, false, "只落盘不需要接收人"},
 		{Daily, Schedule{At: "08:30", Channels: []string{"sms"}}, true, "未知通道"},
 	}
