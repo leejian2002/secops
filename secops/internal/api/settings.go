@@ -258,8 +258,10 @@ type alertSettingsView struct {
 	WebhookFormat     string   `json:"webhook_format"`
 	WebhookKeyword    string   `json:"webhook_keyword"`
 	HasWebhookSecret  bool     `json:"has_webhook_secret"`
-	Warnings          []string `json:"warnings"`
-	RuntimePath       string   `json:"runtime_path"`
+	// WebhookSuggestedFormat 是按已保存 URL 的域名推荐的格式（空 = 认不出）。
+	WebhookSuggestedFormat string   `json:"webhook_suggested_format"`
+	Warnings               []string `json:"warnings"`
+	RuntimePath            string   `json:"runtime_path"`
 }
 
 func (s *Server) alertSettingsView() alertSettingsView {
@@ -282,8 +284,10 @@ func (s *Server) alertSettingsView() alertSettingsView {
 		WebhookFormat:     format,
 		WebhookKeyword:    keyword,
 		HasWebhookSecret:  s.Cfg.Notify.WebhookSecret != "",
-		Warnings:          alertWarnings(s.Cfg),
-		RuntimePath:       config.RuntimeSettingsPath(s.Paths.StateDir),
+		// 只给"推荐"：用户可能用反代域名，最终以手选格式为准。
+		WebhookSuggestedFormat: report.SuggestWebhookFormat(s.Cfg.Notify.Webhook),
+		Warnings:               alertWarnings(s.Cfg),
+		RuntimePath:            config.RuntimeSettingsPath(s.Paths.StateDir),
 	}
 	if v.Channels == nil {
 		v.Channels = []string{}

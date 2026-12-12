@@ -64,14 +64,16 @@ type ProbeResult struct {
 	// Banner 是 SMTP 服务器问候语，Status 是最终接收响应（如 queued as ...）。
 	Banner string `json:"banner,omitempty"`
 	// Format 是 webhook 实际使用的格式（generic|wecom|dingtalk|feishu|slack）。
-	Format     string `json:"format,omitempty"`
-	StartTLS   bool   `json:"starttls"`
-	Authed     bool   `json:"authed"`
-	Status     string `json:"status,omitempty"`
-	StatusCode int    `json:"status_code,omitempty"`
-	Response   string `json:"response,omitempty"`
-	Recipients int    `json:"recipients,omitempty"`
-	Note       string `json:"note,omitempty"`
+	Format string `json:"format,omitempty"`
+	// SuggestedFormat 是按 URL 域名推荐的格式；与 Format 不同时界面应提示改选。
+	SuggestedFormat string `json:"suggested_format,omitempty"`
+	StartTLS        bool   `json:"starttls"`
+	Authed          bool   `json:"authed"`
+	Status          string `json:"status,omitempty"`
+	StatusCode      int    `json:"status_code,omitempty"`
+	Response        string `json:"response,omitempty"`
+	Recipients      int    `json:"recipients,omitempty"`
+	Note            string `json:"note,omitempty"`
 	// ErrorKind 是失败分类：config|dns|connect_refused|timeout|tls|auth|
 	// recipient_rejected|sender_rejected|plaintext_refused|http|network|smtp
 	ErrorKind string `json:"error_kind,omitempty"`
@@ -294,6 +296,7 @@ func ProbeWebhook(o WebhookProbeOptions) ProbeResult {
 	res.Format = format
 	raw := strings.TrimSpace(o.URL)
 	res.Target = MaskURL(raw)
+	res.SuggestedFormat = SuggestWebhookFormat(raw)
 	if raw == "" {
 		return probeFail(res, start, "config", "未配置 webhook URL")
 	}

@@ -1389,6 +1389,12 @@ async function loadAlertSettings() {
   $('alert-webhook-secret').value = '';
   $('alert-webhook-secret').placeholder = r.has_webhook_secret ? '已配置，留空=不改' : '（未配置）';
   $('alert-webhook-secret-clear').checked = false;
+  alertHookSuggested = r.webhook_suggested_format || '';
+  if (alertHookSuggested && alertHookSuggested !== ($('alert-webhook-format').value || 'generic')) {
+    const lf = f => WEBHOOK_FORMAT_LABEL[f] || f;
+    setMsg('alert-msg', '已保存的 webhook 地址是' + lf(alertHookSuggested) + '的，当前格式却是「' +
+      lf($('alert-webhook-format').value) + '」，建议改成「' + lf(alertHookSuggested) + '」', 'warn');
+  }
   $('alert-smtp-host').value = r.smtp_host || '';
   $('alert-smtp-port').value = r.smtp_port || '';
   $('alert-smtp-user').value = r.smtp_user || '';
@@ -1410,6 +1416,21 @@ const WEBHOOK_FORMAT_LABEL = {
   generic: '通用 JSON', wecom: '企业微信', dingtalk: '钉钉', feishu: '飞书', slack: 'Slack'
 };
 
+// 按域名推荐格式；只做预选与提示，不强制（可能有人用反代域名）。
+function suggestWebhookFormat(raw) {
+  try {
+    const host = (new URL(String(raw || '').trim()).hostname || '').toLowerCase();
+    if (host === 'qyapi.weixin.qq.com') return 'wecom';
+    if (host === 'oapi.dingtalk.com') return 'dingtalk';
+    if (host === 'open.feishu.cn' || host === 'open.larksuite.com') return 'feishu';
+    if (host === 'hooks.slack.com') return 'slack';
+  } catch (e) { /* 还没填成合法 URL */ }
+  return '';
+}
+
+// 已保存 webhook 的域名推荐（用于 URL 输入框为空时的测试提示）。
+let alertHookSuggested = '';
+
 function alertTestBody(kind) {
   const b = { kind: kind };
   const port = parseInt($('alert-smtp-port').value, 10);
@@ -1428,6 +1449,20 @@ function alertTestBody(kind) {
 
 async function runAlertTest(kind, btn) {
   const el = $('alert-test-result');
+  if (kind === 'webhook') {
+    const url = $('alert-webhook').value.trim();
+    const sug = suggestWebhookFormat(url) || (url ? '' : alertHookSuggested);
+    const cur = $('alert-webhook-format').value;
+    if (sug && sug !== cur) {
+      const label = f => WEBHOOK_FORMAT_LABEL[f] || f;
+      if (!confirm('这个地址是' + label(sug) + '的，格式建议选「' + label(sug) + '」。\n' +
+                   '当前选的是「' + label(cur) + '」，仍要按当前格式测试吗？')) {
+        el.textContent = '已取消：请先把「Webhook 格式」改成「' + label(sug) + '」，再点测试';
+        el.className = 'msg warn';
+        return;
+      }
+    }
+  }
   btn.disabled = true;
   el.textContent = '测试中…';
   el.className = 'msg';
@@ -1441,9 +1476,11 @@ async function runAlertTest(kind, btn) {
           ' · 收件人 ' + r.recipients + ' 个 · 服务器：' + (r.status || '已接收') +
           (r.note ? '（' + r.note + '）' : '');
       } else {
+        const hint = (r.suggested_format && r.suggested_format !== r.format)
+          ? ' · 这个地址建议选 ' + (WEBHOOK_FORMAT_LABEL[r.suggested_format] || r.suggested_format) : '';
         el.textContent = '连通 · ' + r.target + ' · HTTP ' + r.status_code + ' · ' + ms +
           ' · 格式 ' + (WEBHOOK_FORMAT_LABEL[r.format] || r.format || '通用 JSON') +
-          (r.response ? ' · 响应：' + r.response : '');
+          (r.response ? ' · 响应：' + r.response : '') + hint;
       }
       el.className = 'msg ok';
     } else {
@@ -1461,6 +1498,12 @@ async function runAlertTest(kind, btn) {
 
 $('alert-test-mail').onclick = () => runAlertTest('mail', $('alert-test-mail'));
 $('alert-test-hook').onclick = () => runAlertTest('webhook', $('alert-test-hook'));
+
+// 填完 URL 自动预选格式：企业微信/钉钉/飞书/Slack 的域名都是固定的。
+$('alert-webhook').addEventListener('change', function () {
+  const sug = suggestWebhookFormat(this.value);
+  if (sug) $('alert-webhook-format').value = sug;
+});
 
 $('alert-save').onclick = async () => {
   const body = { channels: [] };

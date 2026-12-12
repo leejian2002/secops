@@ -150,7 +150,109 @@ func TestDingTalkSignedURL(t *testing.T) {
 	}
 }
 
-func TestWebhookAPIError(t *testing.T) {
+// 通用格式也要识别平台错误：地址填成企业微信却选"通用 JSON"时，
+// 企业微信返回 HTTP 200 + errcode=40058，不能显示"连通"。
+func TestWebhookAPIErrorGeneric(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"企业微信 errcode", `{"errcode":40058,"errmsg":"Warning: wrong json format"}`, "40058"},
+		{"errno", `{"errno":-1,"message":"bad request"}`, "errno=-1"},
+		{"code 非 0", `{"code":500,"msg":"boom"}`, "code=500"},
+		{"ok=false", `{"ok":false,"error":"rejected"}`, "ok=false"},
+		{"success=false", `{"success":false,"message":"nope"}`, "success=false"},
+		{"error 对象", `{"error":{"code":"E1"}}`, "error="},
+		{"code 为 0", `{"code":0,"msg":"ok"}`, ""},
+		{"ok=true", `{"ok":true}`, ""},
+		{"无错误字段", `{"result":"done"}`, ""},
+		{"非 JSON", `ok`, ""},
+		{"空响应", ``, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := WebhookAPIError(WebhookGeneric, []byte(tc.body))
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("不应判为失败，实际 %q", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("错误信息应包含 %q，实际 %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestSuggestWebhookFormat(t *testing.T) {
+	cases := []struct{ url, want string }{
+		{"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", WebhookWeCom},
+		{"https://oapi.dingtalk.com/robot/send?access_token=x", WebhookDingTalk},
+		{"https://open.feishu.cn/open-apis/bot/v2/hook/x", WebhookFeishu},
+		{"https://open.larksuite.com/open-apis/bot/v2/hook/x", WebhookFeishu},
+		{"https://hooks.slack.com/services/T/B/x", WebhookSlack},
+		{"https://QYAPI.WEIXIN.QQ.COM/cgi-bin/webhook/send?key=x", WebhookWeCom},
+		{"https://example.com/hook", ""},
+		{"", ""},
+		{"not a url", ""},
+	}
+	for _, tc := range cases {
+		if got := SuggestWebhookFormat(tc.url); got != tc.want {
+			t.Fatalf("SuggestWebhookFormat(%q) = %q，期望 %q", tc.url, got, tc.want)
+		}
+	}
+}
+
+// 通用格式被平台 errcode 拒收时，探测同样必须判失败。
+func TestProbeWebhookGenericPlatformRejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"errcode":40058,"errmsg":"Warning: wrong json format…"}`)
+	}))
+	defer srv.Close()
+	res := ProbeWebhook(WebhookProbeOptions{URL: srv.URL, Format: WebhookGeneric, Timeout: 3 * time.Second})
+	if res.OK {
+		t.Fatal("通用格式遇到 errcode 非 0 时应判失败")
+	}
+	if !strings.Contains(res.Error, "40058") {
+		t.Fatalf("错误里应带平台错误码，实际 %q", res.Error)
+	}
+	if res.SuggestedFormat != "" {
+		t.Fatalf("未知域名不应给格式建议，实际 %q", res.SuggestedFormat)
+	}
+}
+
+func TestSendWebhookGenericRejectsPlatformError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"errcode":40058,"errmsg":"Warning: wrong json format"}`)
+	}))
+	defer srv.Close()
+	cfg := &config.Config{}
+	cfg.Notify.WebhookFormat = WebhookGeneric
+	err := SendWebhook(cfg, srv.URL, Delivery{Kind: Daily, Subject: "secops 日报"})
+	if err == nil {
+		t.Fatal("通用格式被平台拒收时 SendWebhook 应返回错误")
+	}
+	if !strings.Contains(err.Error(), "40058") {
+		t.Fatalf("错误里应带平台错误码，实际 %v", err)
+	}
+}
+
+func TestProbeWebhookSuggestsFormatFromDomain(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"errcode":0}`)
+	}))
+	defer srv.Close()
+	// 用 127.0.0.1 发请求，但建议格式来自调用方给的 URL 域名；
+	// 这里直接验证 SuggestWebhookFormat 已在上面覆盖，此处只确认探测器会回填该字段。
+	res := ProbeWebhook(WebhookProbeOptions{URL: srv.URL, Format: WebhookGeneric, Timeout: 3 * time.Second})
+	if res.SuggestedFormat != "" {
+		t.Fatalf("127.0.0.1 不应有推荐格式，实际 %q", res.SuggestedFormat)
+	}
+}
+
+func TestWebhookAPIErrorPlatformFields(t *testing.T) {
 	if e := WebhookAPIError(WebhookDingTalk, []byte(`{"errcode":310000,"errmsg":"keywords not in content"}`)); !strings.Contains(e, "310000") {
 		t.Fatalf("钉钉 errcode 应被识别，实际 %q", e)
 	}

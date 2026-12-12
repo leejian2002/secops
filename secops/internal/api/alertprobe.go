@@ -174,6 +174,7 @@ func (s *Server) handleAlertTest(w http.ResponseWriter, r *http.Request) {
 		detail["webhook_format"] = format
 		detail["webhook_keyword"] = keyword
 		detail["webhook_secret_set"] = secret != ""
+		detail["webhook_suggested_format"] = res.SuggestedFormat
 	}
 
 	detail["ok"] = res.OK

@@ -127,7 +127,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 本地恶意 IP 查看与导出（不做举报站）：按来源/族/关键字筛 + 分页；CSV（带 `source_license`/`feed_updated_at`）/ TXT 全量导出，单次上限 30 万条 | `internal/api/intel.go` `internal/api/server.go` `web/index.html` | 单测覆盖筛选、分页、CSV/TXT 与非法 format；数据源为 `state.Feeds[].Entries`（聚合后的 CIDR） |
 | Web 登录认证：用户名密码（PBKDF2-HMAC-SHA256 只存哈希）、首次 `/setup` 初始化、内存会话 + HttpOnly/SameSite=Strict Cookie、非安全方法强制 CSRF、5 次/15 分钟失败限流、登出；Bearer 保留但默认关闭 | `internal/auth` `cmd/secops/web.go` `web/index.html` | 单测 9 组（认证 8 + 审计写入 1）；2026-12-09 dev-122 端到端验证（见 6.12） |
 | 运行报告（日报/周报/月报）：窗口计算、只读采集、Markdown 渲染、归档、SMTP（强制 STARTTLS）/webhook 投递、幂等与失败退避、Web 分别设置接收人；**接收人默认继承告警渠道收件人并预填到输入框**，SMTP 可用时默认勾「邮件」，「实际发送给」始终显示真实地址 | `internal/report` `internal/api/reports.go` `cmd/secops/main.go` `web/index.html` | 单测 9 组（窗口/触发点/接收人/渲染脱敏/幂等/告警）+ 继承/迁移 9 组；dev-122 状态接口与浏览器实测预填、默认通道与继承，见 6.7.8 / 6.21.4 / 6.21.5 |
-| 告警渠道连通测试：管理台「测试邮件 / 测试 Webhook」用表单当前值（含未保存）真发一封测试信 / 真打一次 webhook，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应、HTTP 状态与响应片段；失败分 config/dns/connect_refused/timeout/tls/auth/recipient_rejected/sender_rejected/plaintext_refused/http/network/smtp；同通道 10 秒冷却，审计 `notify.test` 不记密码、webhook 只记 `scheme://host/…`；webhook 支持通用/企业微信/钉钉（关键词/加签）/飞书/Slack 五种格式 | `internal/report/probe.go` `internal/report/webhook.go` `internal/api/alertprobe.go` `web/index.html` | 单测用假 SMTP / httptest 覆盖成功、认证失败、收件人被拒、连接被拒、明文拒绝、webhook 各格式字段与平台 errcode；2026-12-12 dev-122 真实 SMTP 投递 + 本地桩逐一验证 5 种格式，见 6.21 / 6.21.6 |
+| 告警渠道连通测试：管理台「测试邮件 / 测试 Webhook」用表单当前值（含未保存）真发一封测试信 / 真打一次 webhook，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应、HTTP 状态与响应片段；失败分 config/dns/connect_refused/timeout/tls/auth/recipient_rejected/sender_rejected/plaintext_refused/http/network/smtp；同通道 10 秒冷却，审计 `notify.test` 不记密码、webhook 只记 `scheme://host/…`；webhook 支持通用/企业微信/钉钉（关键词/加签）/飞书/Slack 五种格式，通用格式也识别 errcode 等平台错误，并按 URL 域名预选格式 | `internal/report/probe.go` `internal/report/webhook.go` `internal/api/alertprobe.go` `web/index.html` | 单测用假 SMTP / httptest 覆盖成功、认证失败、收件人被拒、连接被拒、明文拒绝、webhook 各格式字段与平台 errcode；2026-12-12 dev-122 真实 SMTP 投递、本地桩逐一验证 5 种格式、真实企业微信地址复测 40058 与 wecom 成功，见 6.21 / 6.21.6 / 6.21.7 |
 | API（unix socket + `SO_PEERCRED` uid 白名单，fail-closed）+ Web 静态页 + 登录会话/Bearer 反代 | `internal/api` `cmd/secops/web.go` `web/index.html` | 认证登录已做端到端验证（6.12）；`secopsd` 常驻启动仍未验证（见 3.2 第 4 条） |
 | systemd 两个 unit（含硬化指令）、nft 参考规则集、fail2ban 上线纪律 | `deploy/` | 文本产物 |
 
@@ -1055,7 +1055,7 @@ Web 只监听 `127.0.0.1`，目的是让用户"在浏览器里把配置改完"�
 |---|---|---|
 | GET/POST | `/api/v1/settings/scan` | 查看/修改扫描计划 |
 | GET/POST | `/api/v1/settings/alert` | 查看/修改告警渠道与 SMTP/webhook |
-| POST | `/api/v1/settings/alert/test` | 连通测试：`{"kind":"mail"\|"webhook"}`，可用表单里未保存的值；webhook 另收 `webhook_format`/`webhook_keyword`/`webhook_secret`；10 秒冷却，失败分类（见 6.21） |
+| POST | `/api/v1/settings/alert/test` | 连通测试：`{"kind":"mail"\|"webhook"}`，可用表单里未保存的值；webhook 另收 `webhook_format`/`webhook_keyword`/`webhook_secret`，返回 `format` 与按域名推荐的 `suggested_format`；10 秒冷却，失败分类（见 6.21） |
 | GET/POST | `/api/v1/geo/settings` | 查看/修改 GeoIP 开关与数据源 |
 | GET | `/api/v1/geo/status` | 库文件、凭据状态、已生成集合（新增 `enabled/source/download_allowed`） |
 | POST | `/api/v1/intel/key` | 回填/更新情报源 key 或启停（已存在） |
@@ -1868,6 +1868,12 @@ httptest 覆盖 webhook 2xx 与 502 的分类、错误片段与目标脱敏；�
 
 - `通用 JSON（自建端点）`：`{"kind":"daily","window":…,"subject":"…","markdown":"…","sent_at":"…"}`
   （测试时多一个 `"test":true`），与旧版本完全一致，已有自建端点不用改。
+  响应体里的 `errcode`/`errno`/`code` 非 0、`ok`/`success` 为 false、`error` 非空时，
+  同样判为拒收——地址填成群机器人却选通用格式时不会再误报"连通"。
+- **格式会按 URL 域名自动预选**：`qyapi.weixin.qq.com` → 企业微信、`oapi.dingtalk.com` → 钉钉、
+  `open.feishu.cn`/`open.larksuite.com` → 飞书、`hooks.slack.com` → Slack。
+  手选了与域名不符的格式时，点「测试 Webhook」先弹提示确认，不直接报错；
+  已保存的地址与格式不一致时在告警卡片顶部给出改选建议。
 - `企业微信群机器人`：`{"msgtype":"text","text":{"content":"…"}}`。
 - `钉钉群机器人`：`{"msgtype":"text","text":{"content":"…"}}`。
   - 关键词模式：正文必须含安全设置里的词，**默认 `secops`**（报告标题自带）；不会命中时程序自动把关键词补在正文最前面。
@@ -1896,6 +1902,32 @@ httptest 覆盖 webhook 2xx 与 502 的分类、错误片段与目标脱敏；�
   不出现密钥明文；审计里 `grep SECtestsecret` 为 0 条。
 - `make check` 全绿；单测逐格式断言字段名（`msgtype`/`msg_type`/`text`/`content.text`）、
   关键词补全、加签算法与平台 errcode 解析。
+
+### 6.21.7 通用格式也识别平台错误 + 按域名预选（2026-12-12 追加）
+
+**现场**：真实企业微信群机器人地址配好了，但格式仍是「通用 JSON」。测试显示
+「连通 · HTTP 200 · 5324 ms · 响应 {"errcode":40058,"errmsg":"Warning: wrong json format…"}」——
+HTTP 200 掩盖了平台拒收。
+
+**修复**：
+- `WebhookAPIError` 对通用格式也解析 `errcode`/`errno`/`code` 非 0、`ok`/`success` 为 false、
+  `error` 非空；只有响应里没有任何错误字段（或不是 JSON）时才按 HTTP 状态判连通。
+  真实告警投递（`SendWebhook`）与「测试 Webhook」共用该判断，平台拒收不再当成功。
+- `SuggestWebhookFormat` 按域名推荐格式：企业微信 / 钉钉 / 飞书（含 `open.larksuite.com`）/ Slack；
+  探测结果与 `GET /api/v1/settings/alert` 都回 `suggested_format`，
+  前端在 URL 填完后自动预选，手选与域名不符时点测试先弹确认提示，
+  已保存地址与格式不一致时在卡片顶部提示改选。
+- 单测：通用格式 errcode 非 0 / errno / code / ok=false / success=false / error 对象判失败，
+  `code=0`、`ok=true`、无错误字段、非 JSON、空响应判成功；四种域名识别与未知域名；
+  通用格式被 errcode 拒收时探测与 `SendWebhook` 都返回错误。
+
+**dev-122 用真实企业微信地址复测**（临时实例 + 临时账号，验证后已停实例、删账号文件）：
+
+- `generic`：HTTP 200 + `errcode=40058` → 接口返回 `ok:false`、`error_kind:"http"`、
+  `suggested_format:"wecom"`，错误里带平台原文，不再显示「连通」。
+- `wecom`：同一地址返回 `errcode=0`，203 ms，真发出一条测试消息。
+- 已把该地址的保存格式从 `generic` 改为 `wecom`（域名与格式一致，避免继续失败）。
+- `make check` 全绿（gofmt / vet / `go test -race`）。
 
 ---
 

@@ -205,10 +205,34 @@ func DingTalkSignedURL(raw, secret string, ts time.Time) (string, error) {
 	return u.String(), nil
 }
 
+// SuggestWebhookFormat 按 URL 域名猜目标平台；猜不出返回空串。
+//
+// 只做提示与预选，不强制：用户可能用反代域名转发到群机器人，最终以手选格式为准。
+func SuggestWebhookFormat(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "qyapi.weixin.qq.com":
+		return WebhookWeCom
+	case "oapi.dingtalk.com":
+		return WebhookDingTalk
+	case "open.feishu.cn", "open.larksuite.com":
+		return WebhookFeishu
+	case "hooks.slack.com":
+		return WebhookSlack
+	}
+	return ""
+}
+
 // WebhookAPIError 解析平台响应里的业务错误码（HTTP 200 也可能被拒收）。
 //
 //	errCode 字段：企业微信/钉钉 {"errcode":310000,"errmsg":"..."}
 //	飞书：{"code":19021,"msg":"..."} 或旧版 {"StatusCode":...,"StatusMessage":...}
+//	通用端点：errcode/errno/code 非 0、ok/success=false、error 非空都算拒收；
+//	结构里没有任何错误字段（或响应不是 JSON）时才认为成功。
 func WebhookAPIError(format string, body []byte) string {
 	switch format {
 	case WebhookWeCom, WebhookDingTalk:
@@ -216,8 +240,11 @@ func WebhookAPIError(format string, body []byte) string {
 			Errcode int    `json:"errcode"`
 			Errmsg  string `json:"errmsg"`
 		}
-		if json.Unmarshal(body, &r) == nil && r.Errcode != 0 {
-			return fmt.Sprintf("errcode=%d %s", r.Errcode, strings.TrimSpace(r.Errmsg))
+		if json.Unmarshal(body, &r) == nil {
+			if r.Errcode != 0 {
+				return fmt.Sprintf("errcode=%d %s", r.Errcode, strings.TrimSpace(r.Errmsg))
+			}
+			return ""
 		}
 	case WebhookFeishu:
 		var r struct {
@@ -233,7 +260,59 @@ func WebhookAPIError(format string, body []byte) string {
 			if r.StatusCode != 0 {
 				return fmt.Sprintf("StatusCode=%d %s", r.StatusCode, strings.TrimSpace(r.StatusMessage))
 			}
+			return ""
+		}
+	}
+	return genericWebhookError(body)
+}
+
+// genericWebhookError 兼容自建端点的常见返回约定。
+//
+// 没有这些字段时返回空串：宁可相信 HTTP 2xx，也不把正常响应误判成失败。
+func genericWebhookError(body []byte) string {
+	var m map[string]any
+	if len(body) == 0 || json.Unmarshal(body, &m) != nil || len(m) == 0 {
+		return ""
+	}
+	detail := ""
+	for _, k := range []string{"errmsg", "message", "msg", "error"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			detail = " " + strings.TrimSpace(s)
+			break
+		}
+	}
+	for _, k := range []string{"errcode", "errno", "code"} {
+		v, ok := m[k]
+		if !ok || webhookZero(v) {
+			continue
+		}
+		return fmt.Sprintf("%s=%v%s", k, v, detail)
+	}
+	for _, k := range []string{"ok", "success"} {
+		if b, ok := m[k].(bool); ok && !b {
+			return fmt.Sprintf("%s=false%s", k, detail)
+		}
+	}
+	if e, ok := m["error"]; ok && e != nil {
+		switch e.(type) {
+		case map[string]any, []any:
+			return fmt.Sprintf("error=%v", e)
 		}
 	}
 	return ""
+}
+
+// webhookZero 判断错误码字段是否为 0（数字或数字字符串）；非数字字符串按"未设置"处理。
+func webhookZero(v any) bool {
+	switch t := v.(type) {
+	case float64:
+		return t == 0
+	case json.Number:
+		f, err := t.Float64()
+		return err == nil && f == 0
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		return err == nil && f == 0
+	}
+	return false
 }
