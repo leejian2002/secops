@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"secops/internal/rdns"
@@ -79,15 +80,22 @@ func cmdRDNS(args []string) int {
 	fs := flag.NewFlagSet("rdns", flag.ContinueOnError)
 	ua := fs.String("ua", "", "UA；用于判断\"声称\"与\"验证\"是否一致")
 	timeout := fs.Duration("timeout", 2*time.Second, "解析超时")
+	// 支持 `rdns <ip> --ua X`：flag 包遇到位置参数就停止解析，先把 IP 摘出来。
+	var pos []string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		pos, args = args[:1], args[1:]
+	}
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	rest := fs.Args()
-	if len(rest) != 1 {
+	if len(pos) == 0 && fs.NArg() == 1 {
+		pos = fs.Args()
+	}
+	if len(pos) != 1 {
 		fmt.Fprintln(os.Stderr, "用法: secops rdns <ip> [--ua UA] [--timeout 2s]")
 		return 2
 	}
-	vd := rdns.New(nil, *timeout).Verify(context.Background(), rest[0])
+	vd := rdns.New(nil, *timeout).Verify(context.Background(), pos[0])
 	printJSON(map[string]any{"verdict": vd, "trust": vd.Trust(*ua)})
 	return 0
 }
