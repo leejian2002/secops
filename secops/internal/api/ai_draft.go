@@ -156,7 +156,9 @@ func (s *Server) createAIDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请至少选择一个日志源")
 		return
 	}
-	dry := ""
+	// 干跑默认用第一个日志源：与 CLI 的 `--log` 语义一致。
+	// 否则会退回模型写的 log_path（可能是空文件），导致"命中 0 条"误拒。
+	dry := paths[0]
 	if strings.TrimSpace(req.DryRunLog) != "" {
 		p, err := validateAILogPath(req.DryRunLog)
 		if err != nil {

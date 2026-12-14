@@ -90,6 +90,9 @@ func TestAIDraftGenerateAsyncAndList(t *testing.T) {
 	gateCalls := 0
 	s.aiDryRun = func(logPath, filterFile string) (f2b.DryRunResult, error) {
 		gateCalls++
+		if logPath != "/var/log/nginx/access.log" {
+			t.Errorf("干跑应默认使用第一个日志源，实际 %s", logPath)
+		}
 		b, _ := os.ReadFile(filterFile)
 		if !strings.Contains(string(b), "failregex = ^<HOST>") {
 			t.Errorf("干跑 filter 内容错误:\n%s", b)
