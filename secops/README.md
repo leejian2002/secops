@@ -118,7 +118,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错）；管理台 Geo 卡片可编辑模式/粒度/国家，保存即按当前库生成并回显前缀数与策略引用条数 | `internal/geo` `internal/api/geo_build.go` `web/index.html` | 单测覆盖；2026-12-11 dev-122 用真库（75 MB）生成 CN 19,783 个前缀，界面点验通过（见 6.8.4） |
 | fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17） |
-| AI 规则工厂：**四种协议**（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Gemini Generate Content，各自真实路径/鉴权/请求体/响应解析）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/请求路径/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖四种协议的请求构造与响应解析、成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4） |
+| AI 规则工厂：**四种协议**（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Gemini Generate Content，各自真实路径/鉴权/请求体/响应解析）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/请求路径/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖四种协议的请求构造与响应解析、成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4）；**2026-12-14 dev-122 用 `spark-x2.6` 真机跑通"生成 → 影子期 → 发布 → 清理"全链路**（见 6.28 / 6.29 / 6.30） |
 | 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
 | 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
 | 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
@@ -136,9 +136,11 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 1. **端口白名单的作用域边界**（FR-14 已补齐，见 6.3）：端口白名单只作用于**宿主 input**，
    容器内部的"端口→来源"限制由 `docker` 段 + `deny_ports` 覆盖，不支持"容器 A 的 8080 只给容器 B"这种东西向策略。
 2. **AI 规则工厂的验证边界**：生成、严格校验、干跑、影子期、人工确认、Web 配置与「测试连接」
-   已实现（见 6.16）；**真实厂商调用已于 2026-12-11 用 `spark-x2.6` 实测通过（正常，6196 ms）**，
-   但 `approve`/`promote` 的真机写盘与长期影子期命中率仍未验证；日志聚类（自动按模板抽取）
-   仍未实现，当前由人指定采样日志文件。
+   已实现（见 6.16）；**真实厂商调用已于 2026-12-11 用 `spark-x2.6` 实测通过（正常，6196 ms）**；
+   **2026-12-14 已在 dev-122 真机跑通 `approve`（dummy 影子期）→ `promote`（nftables-multiport 真封禁）
+   → 清理**（见 6.30）。日志聚类采样已实现（见 6.28），Web 生成入口已实现（见 6.29）。
+   仍未验证：长期影子期命中率/误封率、非 nginx 日志源的真实规则质量、promote 后外部源 IP 的
+   实际丢包效果（只有 nft 集合与规则证据）。
 3. **举报站**：**确认放弃**，不实现举报/审核/申诉/备案等任何 UGC 能力；独立 PRD（`../恶意IP举报站-PRD.md`）
    仅作为决策记录保留。产品内只保留"本机已收集条目"的只读查看与导出（见 6.8.8）。
 4. **端到端启动验证缺口**：`secopsd`/`secops web` 的 **systemd 常驻启动**、SMTP 成功发信仍未做真机验证
@@ -2340,6 +2342,219 @@ detail 含类型、2xx/3xx/4xx/5xx 计数、4xx 占比、窗口起止、CV/样�
   仅验证按钮存在与调用路径未改（`policyEntry('allow', ...)`，仍走 60 秒确认）。
 - CDN/反代未还原真实 IP 时，聚合同样看到回源地址（与 6.24 `real_ip` 警告同一前提）。
 - CLI 读取的状态文件是 0600，非 root 用户会拿不到事件/运行态（提示读失败，不静默为空）。
+
+---
+
+## 6.28 日志聚类采样：不再"取前 200 行裸样本"（2026-12-14）
+
+目标：旧实现把日志前 N 行直接塞进 prompt，真实 access log 里同一条扫描会刷满预算，
+模型看不到低频但关键的形态（比如同一 IP 换了路径、换状态码）。
+
+### 6.28.1 流水线：脱敏 → 模板化 → 归并 → topN → 代表行
+
+顺序不可换（先脱敏再聚类），任何进入模板/代表行的内容都已不含真实 IP、邮箱、令牌。
+
+- **脱敏**（`internal/rulefactory/sanitize.go`）：每行先截断 500 字节；JWT → `<JWT>`、
+  邮箱 → `user@example.com`、`Authorization:` → `<MASKED>`、
+  `token/api_key/secret/password/session =` 值 → `<MASKED>`、UUID → `<UUID>`、
+  ≥32 位长 token → `<TOKEN>`；IP 用 `netip` 校验后替换成文档保留地址
+  （`198.51.100.7`、`203.0.113.7`、`2001:db8::7` 等），`1.2.3.4:443` 保留端口。
+- **模板化**（`internal/rulefactory/cluster.go`）：nginx/apache 时间戳、ISO8601、syslog 时间、
+  UUID、URL、**文件系统绝对路径**（只认 `/var /usr /etc /home ...` 这类根，
+  刻意不吃 `/wp-login.php` 这类请求路径——那是规则的关键信号）、十六进制、base64、
+  >40 字符 token、纯数字 → 占位符。
+- **归并**：同模板成簇，按频次降序（同频按首次出现顺序，结果可复现）；
+  簇统计含 `count`、来源分布（多日志源时 `name×次数`）、首次/最近时间、
+  不同 IP 数与最高频占比（**只记占比，不记地址**，仍能看出"单 IP 刷 vs 多 IP 分散"）。
+- **取用**：默认 top 40 簇（上限 100），每簇 1..3 条"字段最完整"代表行
+  （字段数优先、行长次之）；代表行总数默认 200、上限 300，每行 ≤500 字节；
+  预算不够放整簇时只放能放下的部分，不浪费剩余行。
+- **多源合并**：多个日志文件一起聚类，每簇标注来源与出现次数；一次最多 8 个来源。
+
+### 6.28.2 prompt 与审计
+
+- prompt 头部写事实：`共 N 行，M 个簇，以下按频次取 top K（代表行 X 条）`，
+  并列出参与聚类的来源与建议日志路径；簇块给 `出现次数 · 来源 · 首次/最近 · 来源 IP 数（最高频占%）`。
+- 审计 `ai.draft` 记 `total_lines / sample_lines / clusters / clusters_picked / sample_sha256`
+  （样本正文哈希），**不记原始行**；草案 JSON 也只存簇模板与计数。
+- CLI 与 Web 共用同一套采样：`secops ai draft --lines 200 --top 40`、Web 表单的
+  `max_lines` / `top_clusters`。
+
+### 6.28.3 已验证（2026-12-14）
+
+- 单测：`TestTemplateLine`、`TestBuildSampleGroupsByTemplate`、`TestBuildSampleBudgetAndTopN`、
+  `TestBuildSampleMultiSource`、`TestBuildSampleMasksBeforeClustering`、`TestDescribeSampleHeader`。
+- dev-122 真机（34 行合成 access log：24 条 `203.0.113.9` 的 404 探测 + 10 条 `198.51.100.20` 的 200）：
+  聚类 `共 34 行 / 8 簇 / 取 top 8 簇`，代表行 24 条；prompt 里只见脱敏地址
+  （`198.51.100.7` 等），真实 `203.0.113.9` 不出现在 prompt 与审计中。
+
+### 6.28.4 边界（如实记录）
+
+- 模板化是启发式：路径只认常见系统根目录，hex/base64/token 的判定按长度与字符集，
+  极端格式（JSON 行、多行堆栈）会被并成一簇或少见形态被截掉。
+- 预算按"行数 + 每行字节"控制，不按 token 计；长 UA 的 200 行仍可能吃掉较多 token。
+- 簇的"首次/最近"依赖能解析出时间戳；无法解析时间的日志只统计次数与来源。
+
+---
+
+## 6.29 管理台草案入口：选日志源 → 异步生成 → 双确认（2026-12-14）
+
+目标：把 AI 规则工厂从"只能在服务器上敲 CLI"接到管理台，同时保持"生成只落草案、
+两次人工确认、永不自动 apply"。
+
+### 6.29.1 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/ai/drafts` | 列表（轻量字段：状态/规则名/命中数/模型/token/聚类统计）；带 `?id=` 返回单条完整记录 |
+| `POST` | `/api/v1/ai/drafts` | 异步生成，`202` 返回 job；body：`log_sources[]`（≤8）、`hint`（≤2000）、`max_lines`、`top_clusters`、`dry_run_log` |
+| `GET` | `/api/v1/ai/drafts/status?id=` | 异步任务状态（不带 id 返回最近一个） |
+| `POST` | `/api/v1/ai/drafts/approve` | `{"id":..., "confirm":true}`，写 filter.d/jail.d，`banaction=dummy` |
+| `POST` | `/api/v1/ai/drafts/promote` | `{"id":..., "confirm":true}`，切 `nftables-multiport`，**发布前再干跑复核** |
+
+### 6.29.2 安全边界
+
+- 全部路由走 `s.auth`（unix socket + `SO_PEERCRED` uid 白名单），不监听网络端口。
+- 日志路径只接受 `/var/log/` 下规范化绝对路径；每个文件只读末尾（总量 4 MiB 按来源均分，
+  单文件至少 64 KiB），截断事实写进记录 warning；**干跑仍在完整日志上由 fail2ban-regex 执行**。
+- 同一时刻只允许一个生成任务（409）；模型/Key 未配置时直接 400。
+- 审计：`ai.draft`（生成/拒绝）、`ai.approve`、`ai.promote`，只记来源名、模型、耗时、
+  聚类统计、样本哈希与拒绝原因；**不记 key、不记原始日志行**。
+- 与 6.16 的纪律一致：不调用 `secops fw apply`，不直接执行 nft。
+
+### 6.29.3 界面
+
+- 配置 →「AI 模型接入」下方新增「AI 规则草案（生成 → 干跑 → 通过 → 发布）」：
+  选日志源（从 scanwatch 的日志路径里列，也可手填 `/var/log/...`）、可选提示、预算两项、
+  「生成草案」按钮带进行中态与轮询。
+- 详情：状态、模型/耗时/token、采样与聚类统计、干跑 `matched/missed` 与样本、
+  filter/jail 文本、风险提示（"不会自动生效"）、两个按钮（通过/发布）。
+- 两次确认都是浏览器 `confirm()` + 服务端 `confirm=true` 双保险。
+
+### 6.29.4 已验证 / 未验证
+
+- 已验证：单测 `TestAIDraftValidation`、`TestAIDraftGenerateAsyncAndList`、
+  `TestAIDraftConfirmGuards`、`TestAIDraftStatusAndPathValidation`、`TestReadLogTail`
+  （异步任务、列表/详情、confirm 缺失拒绝、日志路径校验、末尾读取截断）。
+- 未验证：本批真机链路用 CLI 走同一条 `rulefactory.Generate/Approve/Promote`
+  （见 6.30），**没有在浏览器里重新点一遍生成/通过/发布**；页面交互沿用上一轮实现。
+
+---
+
+## 6.30 真机端到端：spark-x2.6 生成 → 影子期 → 发布 → 清理（dev-122，2026-12-14）
+
+线索：用已保存的星火 `spark-x2.6`（OpenAI 兼容，`https://maas-api.cn-huabei-1.xf-yun.com/v2`，
+key 存 `runtime-settings.json` 0600）把整条链路跑完，并确认 dummy 不封、promote 才封。
+
+### 6.30.1 生成
+
+测试日志 `/var/log/nginx/access.secops-ai.log`（combined 格式，24 条 `203.0.113.9` 对
+`/wp-login.php`、`/wp-admin/`、`/.env`、`/phpmyadmin/`、`/xmlrpc.php` 的 404 探测，
+10 条 `198.51.100.20` 的正常 200）：
+
+```text
+草案 ID : 20261214T134948Z-85ecd11b
+状态    : pending
+规则名  : secops-ai-nginx-probe
+模型    : spark-x2.6 @ maas-api.cn-huabei-1.xf-yun.com
+采样    : 24 行（sha256 …）
+聚类    : 共 34 行 / 8 簇 / 取 top 8 簇
+干跑    : matched=24 missed=10 passed=true
+耗时    21126 ms，tokens 4853
+```
+
+第二次（日志已追加到 50 行）同样 `pending`：`共 50 行 / 18 簇`、`matched=33 missed=17`、
+34401 ms、8846 tokens。
+
+### 6.30.2 approve（dummy 影子期）
+
+```text
+状态    : shadow
+已安装  : /etc/fail2ban/filter.d/secops-ai-nginx-probe.conf（254 B）
+已安装  : /etc/fail2ban/jail.d/secops-ai-nginx-probe.local（412 B）
+jail    : backend = polling · banaction = dummy · maxretry=3 findtime=600 bantime=1800 port=http,https
+fail2ban-client -t → OK: configuration test is successful
+```
+
+追加 3 条 `203.0.113.9` 探测后：
+
+```text
+Currently failed: 4   Total failed: 7
+Currently banned: 5   Banned IP list: 203.0.113.9 203.0.113.10 203.0.113.11 203.0.113.12 203.0.113.13
+nft list table inet f2b-table → Error: No such file or directory   # 影子期没有任何 nft 对象
+```
+
+即：fail2ban 自己记账"已封"，但系统里没有新增任何封禁规则。
+
+### 6.30.3 promote（真正封禁）
+
+```text
+状态    : live
+jail    : backend = polling · banaction = nftables-multiport
+get secops-ai-nginx-probe actions → nftables-multiport
+```
+
+```nft
+table inet f2b-table {
+	set addr-set-secops-ai-nginx-probe {
+		type ipv4_addr
+		elements = { 203.0.113.9, 203.0.113.10, 203.0.113.11,
+			     203.0.113.12, 203.0.113.13, 203.0.113.14 }
+	}
+	chain f2b-chain {
+		type filter hook input priority filter - 1; policy accept;
+		tcp dport { 80, 443 } ip saddr @addr-set-secops-ai-nginx-probe reject with icmp port-unreachable
+	}
+}
+```
+
+追加 3 条 `203.0.113.14` 探测 → `Ban 203.0.113.14`，该地址即时出现在上面的集合里。
+
+### 6.30.4 本轮排查中修掉的 4 个问题
+
+1. **CLI 参数顺序**：`secops ai approve <id> --yes` 报"多余参数: [--yes]"——
+   Go `flag` 遇到位置参数即停止解析，而提示语正是这个顺序。改为先分离 flags 再解析
+   （`splitFlags`），两种顺序都能用。
+2. **jail 读不到文件日志**：Debian 的 `jail.d/defaults-debian.conf` 把全局 `backend = systemd`，
+   jail 里的 `logpath` 完全不生效（日志行只从 journal 读，而 nginx access log 不在 journal），
+   表现为"规则匹配 0 条、永不封禁"。AI 工厂渲染的 jail 现在显式写 `backend = polling`
+   （`f2b.Params.Backend`，取值白名单校验；内置模板留空保持原行为）。
+3. **`fail2ban-client reload` 后 jail 没有 action**：切换 `dummy → nftables-multiport` 后
+   `get <jail> actions` 为空、`Ban` 只记账不落 nft（**静默失效**，最危险的一种）。
+   实测 `systemctl restart fail2ban` 才恢复正常；现改为 `f2b.Apply` 在需要 reload 时优先
+   `fail2ban-client restart <jail>`（只重启本 jail，并把当前封禁恢复到 nft），
+   新建 jail（尚未运行时 restart 会报 UnknownJail）才回退为整体 `reload`。
+4. **模型输出的可复现模板**：spark 反复给出不合规的 `datepattern`（缺 `{DATE}`），
+   另外两个真机约束只有试过才知道：`datepattern` 里写 `%d/%b/%Y` 会让 `fail2ban-regex`
+   以 `InterpolationSyntaxError` 崩溃（`%` 需转义），failregex 里 `-{1,2}` 会让整条规则
+   被静默丢弃（`Failregex: 0 total`）。固定用 `datepattern = {DATE}` +
+   `^<HOST> - - \[\] "…"`（官方 nginx-botsearch 同款）后，34/34 行都能解析出时间、24 条命中。
+   调 prompt 的建议是：把"可复现取值"当 hint 传给模型，而不是放宽校验。
+
+### 6.30.5 清理与还原（验证后立刻做）
+
+- `fail2ban-client stop secops-ai-nginx-probe` → 删除 `filter.d/jail.d` 两个文件 →
+  `systemctl restart fail2ban`：jail 列表回到 3 个（`nginx-botsearch / nginx-http-auth / sshd`），
+  `inet f2b-table` 自动消失。
+- 删除测试日志 `/var/log/nginx/access.secops-ai.log`、`/tmp/ai-e2e`、
+  `/var/lib/secops/ai-drafts/*`（16 条测试草案）。
+- `config.json` 的 `ai` 段还原为出厂默认（`enabled=false`、`models=[]`、`model=""`、
+  `timeout_seconds=30`、`max_tokens=1024`）；`runtime-settings.json` 里已保存的星火
+  协议/Base URL/key/模型保留，用户重新打开开关即可再用。
+- 全程未调用 `secops fw apply`，`inet secops` 表内容未变（对比 nft dump 只有 docker 计数器变化）；
+  未动 ufw、未接管默认策略。
+
+### 6.30.6 未验证 / 边界（如实记录）
+
+- **实际丢包未从外部源验证**：只拿到 nft 集合与 `reject` 规则证据，没有从 `203.0.113.0/24`
+  实际发包；也没有验证 80/443 之外的端口（`port=http,https` 决定只封这两个）。
+- **长期影子期未跑**：影子期只跑了两次合成追加（分钟级），命中率/误封率与 30 分钟量级
+  的真实流量未观察。
+- 只验证了 nginx 单行 combined 日志；sshd/mysql/postfix 等日志源的规则质量未测。
+- promote 的 `restart <jail>` 会让该 jail 短暂重建（实测毫秒级），但重启瞬间的日志行是否会漏计未测。
+- 环境问题（非本批代码）：`/var/lib/secops/web/users.json` 曾被 root 运行的 CLI 建成
+  root:root 0600，导致 `secops-web` 以 `secops` 用户启动时报 permission denied——
+  本轮手工 `chown secops:secops` 修复，**写账号时应落成服务用户属主**这一处代码待修。
 
 ---
 
