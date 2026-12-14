@@ -93,6 +93,14 @@ func cmdWeb(args []string) int {
 		*usersFile = cfg.Web.UsersFile
 	}
 
+	// 账号文件自检：属主应跟随目录（正常由 systemd StateDirectory 建成 secops）。
+	// root 启动时直接纠正；非 root 且属主不对时给出可执行命令后退出，
+	// 不带着坏属主反复重启（unit 里另有 StartLimitBurst 兜底）。
+	if note, err := auth.EnsureUsersFile(*usersFile, os.Geteuid(), os.Getegid(), os.Chown); err != nil {
+		return die(fmt.Errorf("账号文件自检失败: %w", err))
+	} else if note != "" {
+		fmt.Fprintln(os.Stderr, note)
+	}
 	users, err := auth.OpenStore(*usersFile)
 	if err != nil {
 		return die(fmt.Errorf("读取账号文件失败: %w", err))

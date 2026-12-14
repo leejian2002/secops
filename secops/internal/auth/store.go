@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"secops/internal/own"
 )
 
 // ErrAlreadyInitialized 表示已经存在账号，首次初始化只能做一次。
@@ -234,26 +236,7 @@ func (s *Store) save(d *fileData) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".web-users-*.tmp")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, s.path)
+	// 属主跟随目录（internal/own）：root 运行的 CLI 写账号也不会留下 root:root，
+	// 否则以 User=secops 运行的 secops-web 重启后读不到（真实故障）。
+	return own.WriteFileAtomic(s.path, append(b, '\n'), 0o600)
 }

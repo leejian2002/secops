@@ -3,11 +3,15 @@ Description=secops 管理面（静态页 + 反代 /api 到 unix socket）
 After=secopsd.service
 Requires=secopsd.service
 # 只监听回环，对外暴露交给 nginx/caddy + mTLS
+# 账号文件属主/权限自检失败时进程会直接退出；限制重启次数，
+# 避免"起不来 → 3 秒后重试"无限刷日志（journal 里保留最后一条可执行修复命令）。
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/secops web --config /etc/secops/config.json
-Restart=always
+Restart=on-failure
 RestartSec=3
 # 用专用非 root 用户；该 uid 必须同时在 config 的 api.allow_uids 里，
 # 否则反代连守护进程会被 SO_PEERCRED 拒绝（fail-closed）
