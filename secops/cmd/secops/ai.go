@@ -5,11 +5,35 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"secops/internal/llm"
 	"secops/internal/rulefactory"
 )
+
+// stringList 支持重复 flag 与逗号分隔，便于一次给多个日志文件/来源。
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			*s = append(*s, p)
+		}
+	}
+	return nil
+}
+
+func firstNonEmpty(list []string, fallback string) string {
+	for _, v := range list {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return fallback
+}
 
 // ---------- ai 规则工厂 ----------
 
@@ -37,17 +61,19 @@ func cmdAI(args []string) int {
 
 func aiDraft(args []string) int {
 	fs, cp, root := newFS("ai draft")
-	source := fs.String("log-source", "", "日志来源（如 nginx/sshd）")
-	logPath := fs.String("log", "", "采样日志文件（只用于本地脱敏与干跑）")
-	dryLog := fs.String("dry-run-log", "", "干跑用的真实日志；默认与 --log 相同")
+	var logs, sources stringList
+	fs.Var(&logs, "log", "采样日志文件（可重复，多文件合并聚类）")
+	fs.Var(&sources, "log-source", "日志来源标签（可重复，与 --log 按顺序对应）")
+	dryLog := fs.String("dry-run-log", "", "干跑用的真实日志；默认取第一个 --log")
 	hint := fs.String("hint", "", "给模型的额外提示")
-	lines := fs.Int("lines", rulefactory.DefaultSampleLines, "采样行数上限（最大 300）")
+	lines := fs.Int("lines", rulefactory.DefaultSampleLines, "代表行总预算（最大 300）")
+	top := fs.Int("top", rulefactory.DefaultTopClusters, "取频次最高的前 N 簇（最大 100）")
 	asJSON := fs.Bool("json", false, "输出完整 JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *source == "" || *logPath == "" {
-		fmt.Fprintln(os.Stderr, "必须指定 --log-source 与 --log")
+	if len(logs) == 0 {
+		fmt.Fprintln(os.Stderr, "必须至少指定一个 --log")
 		return 2
 	}
 	b, err := loadBase(*cp, *root)
@@ -69,27 +95,36 @@ func aiDraft(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	raw, err := readLimitedFile(*logPath, 4<<20)
-	if err != nil {
-		return die(err)
+	in := rulefactory.Input{Hint: *hint, DryRunLogPath: *dryLog, LogPath: logs[0]}
+	totalBytes := 0
+	for i, p := range logs {
+		raw, err := readLimitedFile(p, 4<<20)
+		if err != nil {
+			return die(err)
+		}
+		totalBytes += len(raw)
+		name := ""
+		if i < len(sources) {
+			name = sources[i]
+		}
+		in.Sources = append(in.Sources, rulefactory.Source{Name: name, Path: p, Log: raw})
 	}
-	gateLog := *dryLog
-	if gateLog == "" {
-		gateLog = *logPath
+	if totalBytes > 4<<20 {
+		return die(fmt.Errorf("采样日志合计超过 4 MiB（%d 字节），请先截取样本", totalBytes))
 	}
+	if in.DryRunLogPath == "" {
+		in.DryRunLogPath = logs[0]
+	}
+	// 单源兼容字段：prompt 与旧记录仍会用到来源名/路径。
+	in.LogSource = firstNonEmpty(sources, logs[0])
 	rec, genErr := rulefactory.Generate(context.Background(), rulefactory.Options{
-		Client:   client,
-		Audit:    b.lg,
-		StateDir: b.p.StateDir,
-		Actor:    "cli",
-		MaxLines: *lines,
-	}, rulefactory.Input{
-		LogSource:     *source,
-		LogPath:       *logPath,
-		Hint:          *hint,
-		Log:           raw,
-		DryRunLogPath: gateLog,
-	})
+		Client:      client,
+		Audit:       b.lg,
+		StateDir:    b.p.StateDir,
+		Actor:       "cli",
+		MaxLines:    *lines,
+		TopClusters: *top,
+	}, in)
 	if rec.ID != "" {
 		if *asJSON {
 			printJSON(rec)
@@ -264,6 +299,9 @@ func printDraft(r rulefactory.Record) {
 	}
 	if r.SampleLines > 0 {
 		fmt.Printf("采样    : %d 行（sha256 %s）\n", r.SampleLines, shortHash(r.SampleSHA256))
+	}
+	if r.TotalLines > 0 {
+		fmt.Printf("聚类    : 共 %d 行 / %d 簇 / 取 top %d 簇\n", r.TotalLines, r.ClusterTotal, r.ClusterPicked)
 	}
 	fmt.Printf("干跑    : matched=%d missed=%d passed=%v\n", r.Gate.Matched, r.Gate.Missed, r.Gate.Passed)
 	if r.Gate.Error != "" {

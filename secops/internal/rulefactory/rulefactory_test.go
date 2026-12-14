@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -285,6 +286,78 @@ func TestGenerateTimeout(t *testing.T) {
 	}, Input{LogSource: "nginx", LogPath: "/var/log/nginx/access.log", Log: []byte("x")})
 	if err == nil || !strings.Contains(err.Error(), "超时") {
 		t.Fatalf("超时应返回明确错误，实际 %v", err)
+	}
+}
+
+// TestGenerateClusterPromptAndAudit 验证生成链路使用聚类样本：
+// prompt 头部有统计、记录里有簇统计、审计只记计数与哈希（不记原始行）。
+func TestGenerateClusterPromptAndAudit(t *testing.T) {
+	body, _ := json.Marshal(validDraft())
+	var gotPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		gotPrompt = string(raw)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + jsonString(string(body)) + `}}]}`))
+	}))
+	defer srv.Close()
+	client, err := llm.New(srv.URL, "stub", "key", time.Second, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	lg, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nginx := strings.Join([]string{
+		`1.2.3.4 - - "GET /wp-login.php HTTP/1.1" 404 12`,
+		`2.2.2.2 - - "GET /wp-login.php HTTP/1.1" 404 12`,
+		`3.3.3.3 - - "GET /index.html HTTP/1.1" 200 1024`,
+	}, "\n")
+	sshd := `Failed password for root from 5.5.5.5 port 40000 ssh2`
+	rec, err := Generate(context.Background(), Options{
+		Client: client, Audit: lg, StateDir: dir, Actor: "test",
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 2, Missed: 2}, nil
+		},
+	}, Input{
+		Hint: "只匹配探测",
+		Sources: []Source{
+			{Name: "nginx", Path: "/var/log/nginx/access.log", Log: []byte(nginx)},
+			{Name: "sshd", Path: "/var/log/secure", Log: []byte(sshd)},
+		},
+		DryRunLogPath: "/tmp/sample.log",
+	})
+	if err != nil {
+		t.Fatalf("生成失败: %v", err)
+	}
+	if rec.TotalLines != 4 || rec.ClusterTotal != 3 || rec.ClusterPicked != 3 {
+		t.Fatalf("聚类统计未落记录: total=%d clusters=%d picked=%d", rec.TotalLines, rec.ClusterTotal, rec.ClusterPicked)
+	}
+	if len(rec.Clusters) != 3 || len(rec.Clusters[0].Template) == 0 {
+		t.Fatalf("记录缺少簇摘要: %+v", rec.Clusters)
+	}
+	for _, want := range []string{"共 4 行，3 个簇", "以下按频次取 top 3", "来源 nginx", "来源 sshd", "198.51.100.7"} {
+		if !strings.Contains(gotPrompt, want) {
+			t.Fatalf("prompt 缺少 %q:\n%s", want, gotPrompt)
+		}
+	}
+	for _, bad := range []string{"1.2.3.4", "5.5.5.5"} {
+		if strings.Contains(gotPrompt, bad) {
+			t.Fatalf("prompt 泄露真实 IP %q", bad)
+		}
+	}
+	auditBytes, _ := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	auditText := string(auditBytes)
+	for _, want := range []string{`"total_lines"`, `"clusters"`, `"clusters_picked"`, rec.ID} {
+		if !strings.Contains(auditText, want) {
+			t.Fatalf("审计缺少 %q:\n%s", want, auditText)
+		}
+	}
+	for _, bad := range []string{"1.2.3.4", "5.5.5.5", "wp-login"} {
+		if strings.Contains(auditText, bad) {
+			t.Fatalf("审计不应记录原始行内容 %q:\n%s", bad, auditText)
+		}
 	}
 }
 

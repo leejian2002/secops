@@ -55,6 +55,8 @@ func sanitizeLine(line string) string {
 	line = reAuth.ReplaceAllString(line, "$1<MASKED>")
 	line = reSecret.ReplaceAllString(line, "$1$2<MASKED>$4")
 	line = sanitizeIPs(line)
+	// UUID 若先被 reToken 吃掉会变成笼统的 <TOKEN>；先单独标注，便于模型识别。
+	line = tplUUID.ReplaceAllString(line, "<UUID>")
 	line = reToken.ReplaceAllString(line, "<TOKEN>")
 	return line
 }

@@ -27,8 +27,10 @@ type Options struct {
 	Now      func() time.Time
 	// DryRun 默认 f2b.DryRun（真实 fail2ban-regex）；测试可替换为桩。
 	DryRun func(logPath, filterFile string) (f2b.DryRunResult, error)
-	// MaxLines 是采样日志行数上限，0 = 200。
+	// MaxLines 是代表行总预算，0 = 200（上限 300）。
 	MaxLines int
+	// TopClusters 是取频次最高的前 N 簇，0 = 40（上限 100）。
+	TopClusters int
 }
 
 // Input 是一次生成请求。
@@ -37,8 +39,37 @@ type Input struct {
 	LogPath   string
 	Hint      string
 	Log       []byte
+	// Sources 是多日志源（非空时优先）；用于跨文件/跨来源合并聚类。
+	Sources []Source
 	// DryRunLogPath 是干跑用的真实日志；为空时回退 Draft.LogPath。
 	DryRunLogPath string
+}
+
+// sources 归一化成待聚类来源列表。
+func (in Input) sources() []Source {
+	if len(in.Sources) > 0 {
+		out := make([]Source, 0, len(in.Sources))
+		for _, s := range in.Sources {
+			if strings.TrimSpace(s.Name) == "" && strings.TrimSpace(s.Path) == "" && len(s.Log) == 0 {
+				continue
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	if strings.TrimSpace(in.LogSource) == "" && len(in.Log) == 0 {
+		return nil
+	}
+	return []Source{{Name: in.LogSource, Path: in.LogPath, Log: in.Log}}
+}
+
+// totalLogBytes 返回所有来源的原始字节数，用于统一 4 MiB 上限。
+func totalLogBytes(sources []Source) int {
+	n := 0
+	for _, s := range sources {
+		n += len(s.Log)
+	}
+	return n
 }
 
 // RejectedError 表示草案被安全闸门拒绝（不是基础设施故障）。
@@ -84,24 +115,29 @@ func Generate(ctx context.Context, opt Options, in Input) (Record, error) {
 		Model:     opt.Client.Model(),
 		DryRunLog: in.DryRunLogPath,
 	}
-	if len(in.Log) > maxLogInputBytes {
-		rec.Status = StatusRejected
-		rec.Error = fmt.Sprintf("采样日志超过 %d MiB，拒绝", maxLogInputBytes>>20)
-		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
-	}
-	if strings.TrimSpace(in.LogSource) == "" {
+	sources := in.sources()
+	if len(sources) == 0 {
 		rec.Status = StatusRejected
 		rec.Error = "缺少日志来源（--log-source）"
 		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
 	}
-	sample, n := SanitizeLog(string(in.Log), opt.MaxLines)
-	if n == 0 {
+	if total := totalLogBytes(sources); total > maxLogInputBytes {
+		rec.Status = StatusRejected
+		rec.Error = fmt.Sprintf("采样日志超过 %d MiB，拒绝", maxLogInputBytes>>20)
+		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
+	}
+	sample := BuildSample(sources, SampleOptions{MaxLines: opt.MaxLines, TopClusters: opt.TopClusters})
+	if sample.TotalLines == 0 {
 		rec.Status = StatusRejected
 		rec.Error = "采样日志为空（脱敏后无有效行）"
 		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
 	}
-	rec.SampleLines = n
-	rec.SampleSHA256 = sha256Hex(sample)
+	rec.TotalLines = sample.TotalLines
+	rec.SampleLines = sample.UsedLines
+	rec.ClusterTotal = sample.ClusterTotal
+	rec.ClusterPicked = sample.PickedClusters
+	rec.Clusters = sample.Summaries
+	rec.SampleSHA256 = sha256Hex(sample.Text)
 
 	system, user := buildPrompt(in, sample)
 	res, err := opt.Client.Complete(ctx, system, user)
@@ -315,16 +351,19 @@ func (o Options) auditNamed(rec Record, actor, action, result string) {
 		return
 	}
 	detail := map[string]any{
-		"name":          rec.Draft.Name,
-		"kind":          rec.Draft.Kind,
-		"provider":      rec.Provider,
-		"model":         rec.Model,
-		"duration_ms":   rec.DurationMS,
-		"sample_lines":  rec.SampleLines,
-		"sample_sha256": rec.SampleSHA256,
-		"gate_matched":  rec.Gate.Matched,
-		"gate_missed":   rec.Gate.Missed,
-		"status":        rec.Status,
+		"name":            rec.Draft.Name,
+		"kind":            rec.Draft.Kind,
+		"provider":        rec.Provider,
+		"model":           rec.Model,
+		"duration_ms":     rec.DurationMS,
+		"total_lines":     rec.TotalLines,
+		"sample_lines":    rec.SampleLines,
+		"clusters":        rec.ClusterTotal,
+		"clusters_picked": rec.ClusterPicked,
+		"sample_sha256":   rec.SampleSHA256,
+		"gate_matched":    rec.Gate.Matched,
+		"gate_missed":     rec.Gate.Missed,
+		"status":          rec.Status,
 	}
 	if rec.Error != "" {
 		detail["error"] = truncateText(rec.Error, 500)

@@ -1,6 +1,10 @@
 package rulefactory
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 const systemPrompt = `你是 secops 的 fail2ban 规则工厂，只能输出一个 JSON 对象。
 不要输出 Markdown 代码块、解释文字、注释或多个对象；无法满足约束时输出 {"error":"原因"}。
@@ -28,20 +32,59 @@ const systemPrompt = `你是 secops 的 fail2ban 规则工厂，只能输出一�
 5. 日志样本已脱敏：IP 已被替换为保留地址。不要把样本里的具体 IP/邮箱/令牌写死，必须用 <HOST>。
 6. log_path 必须是 /var/log/ 下、已规范化的绝对路径。
 7. maxretry 1..100；findtime 10..86400 秒；bantime 60..31536000 秒；port 只允许小写字母数字/_,.-。
-8. 不要输出 nft 命令、shell 命令、flush/delete/apply 等任何会直接改动系统的内容。`
+8. 不要输出 nft 命令、shell 命令、flush/delete/apply 等任何会直接改动系统的内容。
 
-func buildPrompt(in Input, sample string) (string, string) {
+样本说明：日志已按"模板聚类"抽样——同一形态的行会归为一簇，按出现频次从高到低给出，
+每簇附 1~3 条字段最完整的代表行（已脱敏）。高频簇代表主要流量，低频簇可能是更精准的攻击特征。`
+
+func buildPrompt(in Input, sample SampleResult) (string, string) {
 	hint := in.Hint
 	if hint == "" {
 		hint = "（无额外提示，请仅依据日志样本推断）"
 	}
-	user := fmt.Sprintf(`日志来源：%s
-建议日志路径：%s
+	user := fmt.Sprintf(`%s
+%s
 额外提示：%s
 
-脱敏后的日志样本（每行已截断到 500 字节，IP 已替换为文档保留地址）：
+样本正文（已脱敏；每行 ≤500 字节；IP 已替换为文档保留地址）：
 %s
 
-请输出符合 system 约束的单个 JSON 对象。`, in.LogSource, in.LogPath, hint, sample)
+请输出符合 system 约束的单个 JSON 对象。`, describeSources(in), describeSample(sample), hint, sample.Text)
 	return systemPrompt, user
+}
+
+// describeSources 列出本次参与聚类的日志来源与建议路径。
+func describeSources(in Input) string {
+	sources := in.sources()
+	if len(sources) == 0 {
+		return "日志来源：（未提供）\n建议日志路径：（未提供）"
+	}
+	names := make([]string, 0, len(sources))
+	paths := make([]string, 0, len(sources))
+	seen := map[string]bool{}
+	for _, s := range sources {
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			name = sourceName(s)
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+		if p := strings.TrimSpace(s.Path); p != "" {
+			paths = append(paths, name+"="+p)
+		}
+	}
+	sort.Strings(paths)
+	pathText := strings.Join(paths, "，")
+	if pathText == "" {
+		pathText = "（未提供，请从样本推断 /var/log/ 下的路径）"
+	}
+	return "日志来源：" + strings.Join(names, "，") + "\n建议日志路径：" + pathText
+}
+
+// describeSample 输出聚类统计头部，让模型知道样本覆盖了多少行/簇。
+func describeSample(s SampleResult) string {
+	return fmt.Sprintf("共 %d 行，%d 个簇，以下按频次取 top %d（代表行 %d 条）",
+		s.TotalLines, s.ClusterTotal, s.PickedClusters, s.UsedLines)
 }

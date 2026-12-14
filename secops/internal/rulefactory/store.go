@@ -40,8 +40,13 @@ type Record struct {
 	Provider     string `json:"provider"` // endpoint host，绝不存完整 URL/key
 	Model        string `json:"model"`
 	DurationMS   int64  `json:"duration_ms"`
+	TotalLines   int    `json:"total_lines,omitempty"`
 	SampleLines  int    `json:"sample_lines"`
 	SampleSHA256 string `json:"sample_sha256"`
+	// 聚类统计：只保留脱敏模板与计数，不保留原始行。
+	ClusterTotal  int              `json:"cluster_total,omitempty"`
+	ClusterPicked int              `json:"cluster_picked,omitempty"`
+	Clusters      []ClusterSummary `json:"clusters,omitempty"`
 
 	Draft      Draft  `json:"draft"`
 	FilterText string `json:"filter_text,omitempty"`
