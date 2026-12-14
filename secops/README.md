@@ -2558,6 +2558,83 @@ table inet f2b-table {
 
 ---
 
+## 6.31 管理台账号文件属主错配：按目录落主 + 启动自检（2026-12-14）
+
+### 6.31.1 根因（dev-122 实际故障）
+
+- `secops-web` 以 `User=secops`（uid 997）运行，账号库默认在
+  `/var/lib/secops/web/users.json`；`/var/lib/secops` 由 install.sh 建为 `root:secops 0750`。
+- root 运行的 CLI / 手工 `secops web` 走 `auth.Store.save` 时用 `os.CreateTemp` + `rename`，
+  **属主跟随调用者 uid**，于是文件变成 `root:root 0600`。
+- 之后 `secops-web` 启动 `os.ReadFile` 直接 `permission denied`，而 unit 是
+  `Restart=always`：每 3 秒重启一次，journal 被同一行错误刷满。
+- `StateDirectory=secops/web` 只负责目录本身（`0700`）；实测**不会**把已存在的
+  root 属主文件改回来，所以问题会一直存在。
+
+### 6.31.2 修复
+
+1. **写文件按目录属主落盘**（新增 `internal/own`）
+   - `own.WriteFileAtomic`：目录内写临时文件 → `chmod` → `chown` 到**所在目录属主** →
+     `fsync` → `rename`；chown 是尽力而为，非 root 且无权限时保留默认属主。
+   - `auth.Store.save` 改用它，所以 root 写账号文件也会落成 `secops:secops 0600`，
+     不再是 `root:root`。目录不存在时仍按既有模型 `MkdirAll(0700)`。
+   - 非 Linux 平台没有属主概念，`own.Owner` 返回 -1，相关检查自动跳过（只校权限位）。
+2. **启动自检 + 可执行提示**（`auth.EnsureUsersFile`，`cmdWeb` 在 `OpenStore` 之前调用）
+   - 以 **root** 启动：无条件把文件 `chown` 到目录属主并收回 `0600`（幂等），
+     有改动时 stderr 打一行：
+     `已纠正账号文件属主/权限：… → 997:993 0600（跟随目录 …）`。
+   - 以 **非 root** 启动且文件属主不是自己：**不绕过**，直接报错并给出可直接粘贴的命令：
+     `sudo chown 997:993 …/users.json && sudo chmod 600 …/users.json`；
+     进程退出码 1，由 systemd 判失败。
+   - 目录不存在：非 root 给 `sudo install -d -m 0700 -o secops -g secops …`；
+     目录不可访问给 `sudo chown -R secops:secops … && sudo chmod 700 …`；
+     目录属主是 `root:root` 而进程是 root 时无法判断该给哪个服务用户，也直接报错给命令。
+3. **不无限重启**（`deploy/systemd/secops-web.service`）
+   - `Restart=always` → `Restart=on-failure`，并加 `StartLimitIntervalSec=60` /
+     `StartLimitBurst=3`：连续失败 3 次后 unit 停在 `failed`，journal 保留最后一条
+     修复命令，不再每 3 秒刷一次。
+4. **同类文件排查结论**（本批只改 users.json，其余不需要改）
+   | 文件 | 写入方 | 读取方 | 结论 |
+   |---|---|---|---|
+   | `web/users.json` | root CLI / secops web | secops web | **跨用户写**，本批修复 |
+   | `/etc/secops/web.token` | root `token-init` | secops web | 已是 `root:secops 0640`，组读可行 |
+   | `runtime-settings.json` | root daemon（经 API 保存） | root daemon | 单写者，无错配 |
+   | `audit.jsonl` / `state.db` / `pending.json` | root daemon/CLI | root daemon/CLI | 单写者，无错配（web 只反代 API） |
+   | `scanwatch-*.json`、`intel-feeds.json`、`report-*.json` | root daemon | root daemon | 单写者，无错配 |
+
+### 6.31.3 已验证（dev-122，2026-12-14）
+
+- **root 跑 CLI 初始化**：`sudo secops web --listen 127.0.0.1:18443` 后 `POST /api/v1/auth/setup`
+  → 落盘 `-rw------- 997 993 … users.json`（secops:secops 0600），不再是 `0 0`。
+- **启动 + 登录**：`systemctl start secops-web` → `active`；`POST /api/v1/auth/login` 返回
+  `http=200`（带 csrf_token），`/healthz` 200。
+- **root 自动纠正**：手工把文件改回 `root:root 0644`，再以 root 启动一次，stderr 输出
+  `已纠正账号文件属主/权限：/var/lib/secops/web/users.json → 997:993 0600（跟随目录 /var/lib/secops/web）`，
+  `ls -ln` 确认已变回 `997 993 0600`。
+- **不能纠正时提示清晰**：把文件改回 `root:root` 后用 systemd（secops 用户）启动，journal：
+  `错误: 账号文件自检失败: 账号文件 … 属主是 uid 0，当前进程 uid 997 无法读写；修复：sudo chown 997:993 … && sudo chmod 600 …`；
+  连续 3 次后出现 `Start request repeated too quickly` → `failed`，**不再无限重启**。
+- **目录属主被改坏**：`chown -R root:root /var/lib/secops/web` 后启动，
+  systemd `StateDirectory` 会把目录属主纠正回 secops，服务正常起来（所以真正需要防的是文件级错配）。
+- 验证后已还原现网 `users.json`（`997:993 0600`）、目录 `700 secops:secops`，服务 `active`。
+- `make check` 全绿（新增 `TestWriteFileAtomic`、`TestWriteFileAtomicReplaces`、
+  `TestChownToDirOwnerSameOwner`、`TestOwnerOfCurrentDir`、
+  `TestEnsureUsersFileMissingDir/MissingFileDirWritable/NonRootOwnerMismatch/NonRootFixesMode/
+  RootCorrectsOwner/RootChownFails`、`TestStoreSaveMode`）。
+
+### 6.31.4 未验证 / 边界（如实记录）
+
+- 属主纠正需要 root；非 root 进程只能报错退出，不会尝试 setuid/chown 绕过。
+- 非 Linux 平台没有属主语义，自检只校 `0600`；Windows 上相关用例跳过。
+- 只在 Debian 12（systemd 252）上验证了 `StateDirectory` 与文件属主的关系；
+  RHEL/SUSE 的 systemd 版本行为未测。
+- 账号文件的并发写（多个 root CLI 同时改密）仍沿用进程内互斥 + rename，跨进程未加锁；
+  web 侧写入是单实例，暂不受影响。
+- 目录属主本身是 `root:root` 且不由 systemd 托管时无法自动纠正，启动会直接失败并给命令；
+  这是有意为之（宁可起不来，也不带着读不到账号库的状态空跑）。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
