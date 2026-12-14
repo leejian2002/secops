@@ -2013,6 +2013,90 @@ HTTP 200 掩盖了平台拒收。
 
 ---
 
+## 6.24 漏扫/爬虫识别加固 A 批：指纹、名单、ignoreip、影子期（2026-12-14）
+
+### 6.24.1 先修掉的坑
+
+- `nginx-secops-scan` 的注释列了 `.sql/.bak/.old/.swp/.zip/.tar.gz`，正则里**一个都没有**；
+  `/.git/` 只匹配 `config`，扫描器最常探的 `HEAD`、`index`、`logs/` 全部漏掉。
+- `nginx-secops-badbot` 的 UA 正则大小写敏感，且把 `python-requests`、`Go-http-client`
+  也纳入真封——监控探针常用这两个 UA，真封起来先死的是自己的探针。
+- nginx 的 `$secops_badbot` map 与 fail2ban filter 各维护一份，map 缺 `Go-http-client`，
+  两边必然漂移。
+- 所有模板都没有 `ignoreip`，等于沿用 fail2ban 默认的 `127.0.0.1/8`：内网探针、跳板机、网关
+  都在封禁射程内。
+- 部署文档把 `action_mwl` 当成"影子期只记录不封"，**它照样真封**（只是多写 log、发邮件）。
+- `deploy/fail2ban/filter.d/*.conf` 与 `internal/f2b.Filters()` 是两份硬编码，没有任何约束；
+  dryrun 在装机那份上做，管理台写的却是另一份。
+- 文档没提两个"封了也不知道封了谁/为什么没生效"的坑：CDN 回源 IP、iptables legacy 后端。
+
+### 6.24.2 本次改动
+
+**指纹（A1/A2）**
+- 扩展名指纹补全：`.sql/.bak/.old/.swp/.zip/.tar.gz`，仍只匹配 4xx/5xx——正常 200 的
+  `.zip` 下载、404 的 `report.pdf` 都不会命中。
+- `.git` 从 `config` 扩到 `config|HEAD|index|logs/`。
+
+**UA 名单（A3）**
+- `failregex` 加 `(?i)`，`Nuclei`/`Xray`/`WPScan` 等大小写变体一并命中。
+- 名单与 `deploy/nginx/secops-anti-scan.conf` 的 `$secops_badbot` map 对齐，map 补
+  `Go-http-client`；`python-requests`/`Go-http-client` 只留在 map 做观测，**不进封禁规则**。
+  两边名单由单测强制一致（方向、大小写都校验）。
+
+**ignoreip（A4）**
+- `f2b.Params` 新增 `IgnoreIP`，jail 模板渲染 `ignoreip = ...`；默认
+  `127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10`
+  （回环 + 私网），渲染时为空也回落到默认值。
+- 校验逐个 token 必须是 IP 或 CIDR，挡住把 `;`、换行带进 jail 配置的注入写法。
+- CLI `f2b render --ignoreip`、API `ignoreip`、管理台启用 `nginx-secops-badbot` 时强制弹窗填写；
+  该模板**不预填**默认值，空着启用直接 400，避免"显式确认"形同虚设。
+
+**影子期（A5）**
+- 新增 `--shadow`（CLI）/`shadow`（API）/「影子期」勾选（管理台），落盘为
+  `banaction = dummy`——这才是只记录不封；部署文档同步改正，并写明观察 24h 后再换回
+  `nftables-multiport`。
+
+**一致性（A6）**
+- 新单测逐字节比对 `deploy/fail2ban/filter.d/*.conf` 与 `Filters()`，并检查没有只存在于
+  一边的文件。
+
+**real_ip 与 iptables 后端（A7/A8）**
+- `f2b.DetectRealIP` 扫描 `/etc/nginx/{nginx.conf,conf.d,sites-enabled}`，判断
+  `set_real_ip_from`/`real_ip_header` 是否成对配置；管理台 fail2ban 区在"有 nginx 但没配"
+  时显示黄条：站点前面有 CDN 时，fail2ban 看到的是回源 IP，一按阈值封的是整个 CDN。
+- `fw.Probe` 新增 `iptables_kind`（legacy/nft），legacy 时给出"`nftables-multiport` 的规则在
+  nft 表 `f2b-*`，`iptables -L -n` 看不到、要用 `nft list ruleset`，且与 `inet secops` 互不覆盖"
+  的警告；legacy 且没有 `nft` 命令时升级为"该 banaction 会静默失效"。
+- 顺手修 CLI：Go 的 `flag` 遇到第一个位置参数就停止解析，文档里
+  `f2b render <模板名> --out F` 实际一直报用法错误；现在模板名放在 flag 前后都能用。
+
+### 6.24.3 已验证（dev-122，2026-12-14）
+
+- `make check` 全绿（gofmt / vet / `go test -race ./...`）。
+- `fail2ban-regex`（dev-122 为 Fail2Ban v1.0.2）在按 `log_format secops` 手写的样本上回放：
+  - scan：9 行命中 6（`/.env`、`/.git/HEAD`、`/.git/logs/HEAD`、`db.sql`、`site.tar.gz`、
+    `index.php.swp`），3 行不命中（200 的 API、404 的 `report.pdf`、200 的 `data.zip`）；
+  - badbot：4 行命中 1（`Nuclei/v3.0`），`python-requests`、`Go-http-client`、正常 200 均不命中；
+  - trap：2 行命中 1。
+- `secops f2b render`：默认 ignoreip 正确；`--shadow` 输出 `banaction = dummy`；
+  `--ignoreip '127.0.0.1/8 ::1 10.8.0.0/16'` 原样落盘；非法值 `1.2.3.4; rm -rf /` 退出码 1。
+- `secops f2b filter --all --dir` 与 `deploy/fail2ban/filter.d` 逐字节一致；
+  `deploy/install.sh` 铺到 `/etc/fail2ban/filter.d` 后再 diff 仍一致。
+- 管理台（临时实例 + 临时账号，验证后实例与账号已删除）：
+  - `/api/v1/f2b/status` 返回 `real_ip: {checked:true, configured:false, ...}` 并带 CDN 警告；
+  - badbot `dry_run` 不带 ignoreip → 400，错误信息直接给出建议值；
+  - 带 `ignoreip` + `shadow` 的预览为 `banaction = dummy` + 自定义 ignoreip。
+- 真机 apply：影子期启用 `nginx-secops-scan` → `fail2ban-client -t` OK、`reload` 成功、
+  `Jail list` 出现该 jail；停用后从 `Jail list` 消失。测试临时创建的
+  `/var/log/nginx/access.secops.log` 与临时实例均已还原。
+
+**未验证 / 边界**：未在真实 CDN 后面跑过；`real_ip` 只做"有没有这两条指令"的静态检测，
+不校验网段是否写对；legacy 分支只按 `iptables --version` 文本判断（dev-122 为
+`iptables v1.8.10 (nf_tables)`，未触发该警告）。B 批（unban、dryrun 闸门、fail2ban.log 命中展示）
+与 C 批（access log 流式聚合、rDNS 正反查）另开章节。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -2024,6 +2108,7 @@ go test ./internal/distro ./internal/fw -v   # 发行版家族映射、nftables 
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
 go test ./internal/av -v                     # 隔离-还原往返、系统路径保护、安装计划、增量游标、告警通道
 go test ./internal/f2b -v                    # 11 个 jail 模板、自建 filter、一键安装计划（六家族）、失败诊断
+                                            # 含 filter 与 deploy 一致性、ignoreip 校验、UA 名单对齐、real_ip 检测
 go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
 go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/Next
 go test ./internal/audit -v                  # 哈希链篡改检测
