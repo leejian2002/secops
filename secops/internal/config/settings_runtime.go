@@ -70,13 +70,31 @@ type AISettings struct {
 	DefaultModel *string   `json:"default_model,omitempty"`
 }
 
+// ScanWatchSettings 是可疑扫描识别（scanwatch）的覆盖项。
+//
+// 与扫描计划同一层：改的是"下一轮轮询用什么参数"，不碰策略、不进 60 秒确认窗口。
+type ScanWatchSettings struct {
+	Enabled         *bool     `json:"enabled,omitempty"`
+	Logs            *[]string `json:"logs,omitempty"`
+	LogFormat       *string   `json:"log_format,omitempty"`
+	PollSeconds     *int      `json:"poll_seconds,omitempty"`
+	WindowSeconds   *int      `json:"window_seconds,omitempty"`
+	MinRequests     *int      `json:"min_requests,omitempty"`
+	ErrorRatio      *float64  `json:"error_ratio,omitempty"`
+	RhythmCV        *float64  `json:"rhythm_cv,omitempty"`
+	CooldownMinutes *int      `json:"cooldown_minutes,omitempty"`
+	RDNS            *bool     `json:"rdns,omitempty"`
+	ReadGzip        *bool     `json:"read_gzip,omitempty"`
+}
+
 // RuntimeSettings 是 runtime-settings.json 的内容。
 type RuntimeSettings struct {
-	Version int           `json:"version"`
-	Scan    ScanSettings  `json:"scan"`
-	Alert   AlertSettings `json:"alert"`
-	Geo     GeoSettings   `json:"geo"`
-	AI      AISettings    `json:"ai"`
+	Version   int               `json:"version"`
+	Scan      ScanSettings      `json:"scan"`
+	Alert     AlertSettings     `json:"alert"`
+	Geo       GeoSettings       `json:"geo"`
+	AI        AISettings        `json:"ai"`
+	ScanWatch ScanWatchSettings `json:"scanwatch"`
 }
 
 // RuntimeSettingsPath 返回运行期设置文件路径（放在数据目录，0600）。
@@ -255,6 +273,41 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if ai.Key != nil {
 		c.AI.KeyRuntime = *ai.Key
+	}
+
+	sw := r.ScanWatch
+	if sw.Enabled != nil {
+		c.ScanWatch.Enabled = *sw.Enabled
+	}
+	if sw.Logs != nil {
+		c.ScanWatch.Logs = append([]string(nil), (*sw.Logs)...)
+	}
+	if sw.LogFormat != nil {
+		c.ScanWatch.LogFormat = *sw.LogFormat
+	}
+	if sw.PollSeconds != nil {
+		c.ScanWatch.PollSeconds = *sw.PollSeconds
+	}
+	if sw.WindowSeconds != nil {
+		c.ScanWatch.WindowSeconds = *sw.WindowSeconds
+	}
+	if sw.MinRequests != nil {
+		c.ScanWatch.MinRequests = *sw.MinRequests
+	}
+	if sw.ErrorRatio != nil {
+		c.ScanWatch.ErrorRatio = *sw.ErrorRatio
+	}
+	if sw.RhythmCV != nil {
+		c.ScanWatch.RhythmCV = *sw.RhythmCV
+	}
+	if sw.CooldownMinutes != nil {
+		c.ScanWatch.CooldownMinutes = *sw.CooldownMinutes
+	}
+	if sw.RDNS != nil {
+		c.ScanWatch.RDNS = *sw.RDNS
+	}
+	if sw.ReadGzip != nil {
+		c.ScanWatch.ReadGzip = *sw.ReadGzip
 	}
 	return nil
 }

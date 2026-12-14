@@ -28,6 +28,7 @@ import (
 	"secops/internal/reconcile"
 	"secops/internal/report"
 	"secops/internal/rollback"
+	"secops/internal/scanwatch"
 	"secops/internal/store"
 	"secops/internal/suggest"
 )
@@ -114,8 +115,11 @@ func usage() {
                                 单次扫描并处置；命中后按配置即时告警
   av list | av restore ID [--force] | av purge ID --yes
   f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F\n  f2b unban <jail> <ip> --yes
+  scanwatch status | scanwatch list [-n N]
+                                常驻识别（secopsd 内）的运行态与近期可疑 IP；
+                                与 daemon 共用 scanwatch-*.json，不另存一份状态
   scanwatch [--log L] [--follow] [--rdns]
-                                从 access log 识别疑似扫描/机器节奏，只输出事件（不封禁）
+                                手工回放 access log 识别疑似扫描/机器节奏（只输出事件，不封禁）
   rdns <ip> [--ua UA]           爬虫 rDNS 正反查（verified/mismatch/unknown）
   ai draft --log-source S --log F [--hint T] [--lines N]
                                 生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）
@@ -1465,6 +1469,9 @@ func cmdDaemon(args []string) int {
 	// 实时监控与定时调度并行：inotify 负责"落地即检"，没装 inotify-tools 时
 	// 会把原因写进状态与审计，不会静默不监控。
 	go av.WatchRealtime(b.cfg, b.p, b.lg, nil)
+	// 可疑扫描识别：常驻读 nginx access log，只产出事件（审计 + 告警），
+	// 不写防火墙。开关/阈值在管理台可改，所以始终启动循环（未启用时空转）。
+	go scanwatch.Watch(b.cfg, b.p, b.lg, nil)
 
 	fmt.Printf("secops daemon 监听 unix://%s\n", b.cfg.APISocket)
 	if err := srv.Serve(); err != nil {

@@ -2219,11 +2219,127 @@ secops scanwatch --log ... --follow --rdns     # 事件附带 rdns 结论与 tru
   （offset 持久化保证"不重复读"，不保证"跨进程窗口"）。
 - 尚未接入 daemon、告警通道与管理台页面；事件只写 stdout（每行一个 JSON）。
   需要常驻时先用 systemd/supervisor 跑 `--follow`，输出接日志采集。
+  （**6.27 已接入**：随 secopsd 常驻、审计 + 告警通道 + 管理台面板，并补上跨进程窗口与 `.gz`。）
 - 只支持 nginx `log_format secops` 或 combined 单行格式；`*.gz` 归档日志不读。
 - rDNS 需要出站 DNS：dev-122 出站 DNS 受限，实测降级为 `unknown`（不阻塞、不报错）；
   真实爬虫验证路径由本地真实 DNS 与单测覆盖。
 - CDN/反代未还原真实 IP 时，这里聚合同样看到回源地址（与 6.24 的 `real_ip` 警告同一前提）。
 - mismatch 目前只标注，不参与阈值调整；"是否据此放宽/收紧"留给后续批次。
+
+---
+
+## 6.27 漏扫/爬虫识别 C 批转常驻：scanwatch 进 secopsd（2026-12-14）
+
+目标：把 6.26 的 CLI MVP 接成**随 secopsd 启动的常驻机制**。红线不变：
+只读日志、只产出可疑事件与审计/告警，**不写防火墙、不调 fail2ban、不接管默认策略**。
+
+### 6.27.1 配置：`config.json` 默认值 + 运行期覆盖
+
+`config.json` 新增 `scanwatch` 段（出厂默认值，老配置文件缺失时按零值补齐）：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 常驻采集开关。默认关：被扫是常态，先让人确认日志路径再开 |
+| `logs` | `["/var/log/nginx/access.secops.log"]` | 日志源，可多个（最多 8 个，必须绝对路径、去重） |
+| `log_format` | `secops` | 只作声明（`secops`/`combined`），两种共用同一解析器 |
+| `poll_seconds` | `10` | 增量读取间隔（1..120） |
+| `window_seconds` | `300` | 滑窗长度（30..3600） |
+| `min_requests` | `30` | 窗口内请求总量下限（严格大于） |
+| `error_ratio` | `0.8` | 4xx+5xx 占比下限（严格大于，(0.05, 1]） |
+| `rhythm_cv` | `0.25` | 请求间隔变异系数上限（(0, 1]） |
+| `cooldown_minutes` | `30` | 同 IP 同类事件静默期（1..1440） |
+| `rdns` | `false` | 事件 IP 做正反查（只标注 trust） |
+| `read_gzip` | `false` | 顺带读取已轮转的 `<log>.N.gz` |
+
+管理台保存只写数据目录的 `runtime-settings.json`（0600），不改 `config.json`；
+daemon 每轮从内存配置取参数，**保存后最多一个轮询间隔生效**，不需要重启。
+阈值/日志源变化时，watcher 用内存快照重建——改配置不会清空当前窗口统计。
+
+### 6.27.2 常驻与跨进程状态
+
+`secopsd` 启动即拉起 `scanwatch.Watch`（未启用时 10 秒空转，等管理台打开开关）。
+
+数据目录下四个文件（都含原始 IP，固定 0600）：
+
+| 文件 | 写入方 | 内容 |
+|---|---|---|
+| `scanwatch-state.json` | daemon | 滑窗快照（每 IP 样本 + 静默期时间戳），有事件立刻写，否则每 60 秒 |
+| `scanwatch-events.json` | daemon | 近期事件环形缓冲（最近 300 条 + 累计计数） |
+| `scanwatch-ignored.json` | 管理台/CLI | 忽略名单，daemon 每轮重读，点完立刻生效 |
+| `scanwatch-status.json` | daemon | 每个日志源的 offset/大小/行数/错误、在册 IP 数、累计解析与跳过行数 |
+
+- **offset 续读**：每个日志源一份 `scanwatch-offset-<sha1>.json`，多日志源互不干扰；
+  truncate（文件变小）与 rename（inode 变化）都从头读，只取完整行。
+- **跨进程窗口**：重启后 `Restore` 快照，窗口内的请求量与静默期都续上，
+  不会因为升级/重启把正在扫描的 IP 归零重报。
+- **`.gz`**：`read_gzip=true` 时扫描 `<log>.N.gz`（只认 `<log>.` + 数字开头 + `.gz`），
+  用"大小+mtime"标记已读版本，每轮最多 3 个文件、每个最多解压 8 MiB；
+  读失败或半写不标记，下一轮重试，不阻塞主日志。
+
+### 6.27.3 事件 → 审计 + 告警 + 抑制
+
+每条事件写审计 `scanwatch.detect`，**Target 与 IP 一律脱敏到网段**（`203.0.113.0/24`），
+detail 含类型、2xx/3xx/4xx/5xx 计数、4xx 占比、窗口起止、CV/样本数、UA（截断 120 字）、trust。
+
+告警沿用既有通道（`av.AlertChannels` 选 webhook/mail，`report.Deliver` 发送）：
+一轮事件合成一条，主题 `[secops] 可疑扫描告警：<host> 检出 N 个来源`，正文含
+"只通报、未写防火墙、加白要走 60 秒确认"的说明与逐条表格。审计 `scanwatch.alert` 记录结果：
+**发送失败只记 error 审计，不重试、不影响采集**；没有配置通道时记 `skip` 并说明原因。
+
+抑制：同 IP 同类型 30 分钟静默期（跨重启保留）；忽略名单只影响本机告警，不改任何策略。
+
+### 6.27.4 管理台与 CLI
+
+- **概览 → 需要处理**：新增「近期可疑 IP（scanwatch）」，每行显示时间、类型
+  （疑似扫描/机器节奏）、请求量、4xx/5xx 占比、CV、rDNS 三态（verified/mismatch/unknown/未开启），
+  右侧「忽略 / 恢复」与「加白名单」。**加白名单走既有 `/api/v1/fw/policy/entries`，
+  照旧进入 60 秒确认窗口，页面不直接执行 nft。**
+- **配置 → 扫描与防护 → 可疑扫描**：采集（开关/多日志路径/`.gz`/rDNS/轮询）与阈值两组表单、
+  保存按钮、运行态（每个日志源 offset、读了多少行、错误）、忽略名单列表；
+  另有三条"开了却没效果"的提示：没有告警通道、daemon 未在采集、日志路径不存在。
+- **CLI**（与 daemon 共用上述落盘文件，不另存一份状态）：
+  ```bash
+  sudo secops scanwatch status          # 配置 + 运行态 + 各源进度 + 事件总数/忽略数
+  sudo secops scanwatch list -n 20      # 最近事件（含脱敏 IP、CV、trust、ignored）
+  sudo secops scanwatch list --all      # 连已忽略的一起看
+  ```
+  手工回放仍是 `secops scanwatch --log ... [--follow]`（行为与 6.26 一致）。
+
+### 6.27.5 已验证（dev-122，2026-12-14）
+
+- `make check` 全绿（新增 `TestStateSnapshotRestore`、`TestCooldownSurvivesRestart`、
+  `TestTailerRotatedGzip`、`TestEventStoreRingAndIgnore`、`TestOffsetPathDistinct`、
+  `TestScanWatchDefaults/Validation`、`TestRuntimeSettingsScanWatchApply`）。
+- 端到端（真 secopsd + 合成 access log，TEST-NET-3 地址）：
+  - 35 行 1 秒间隔、6 条 200 + 29 条 404：第 9 行产出 `rhythm`（CV=0），
+    第 31 行产出 `scan`（31 条里 25 条 4xx，占比 80.6%）；三个 IP 各 2 条，共 6 条事件；
+  - 审计出现 6 条 `scanwatch.detect`（Target=`203.0.113.0/24`）与 2 条 `scanwatch.alert ok`；
+    本地 webhook 桩收到 2 条告警（Markdown 表格、IP 脱敏、含"未写防火墙"提示）；
+  - `secops scanwatch status/list` 显示的 offset（4269 字节）与事件列表和面板一致；
+  - **重启续读**：追加 3 行 → `systemctl restart secopsd` → offset 直接到文件末尾、
+    只解析这 3 行，`tracked_ips=3`（窗口恢复）、事件仍为 6 条（静默期跨重启生效）；
+  - **多日志源**：第二个日志源 35 行 → 单独产出 `rhythm`+`scan`，两个 offset 文件互不影响；
+  - **`.gz`**：写入 `access.secops.log.1.gz`（35 行）→ 产出 `rhythm`+`scan` 且只消费一次；
+  - **忽略名单**：POST 忽略后事件标记 `ignored=true`，取消后恢复；
+  - **管理台**：浏览器登录实测「需要处理 → 近期可疑 IP」列出 6 条待处理
+    （如 `疑似扫描 · 203.0.113.88 · 请求 31 · 4xx/5xx 87%`），每条有「忽略/加白名单」；
+    配置页「可疑扫描」显示"采集中"、日志路径与开关均正确回填。
+- 验证后已还原：临时管理台账号、`runtime-settings.json`、测试日志、`scanwatch-*.json`
+  全部清理，开关回到 `false`；未对任何策略/防火墙表做改动。
+
+### 6.27.6 未验证 / 边界（如实记录）
+
+- **规模未压测**：`.gz` 只验证了 35 行小文件；真实 nginx 每天数百 MB、轮转多个
+  `access.log.N.gz` 的积压场景未验证（每轮 3 文件 / 8 MiB 的上限就是为防积压卡轮询）。
+- **多日志源只测了 2 个合成文件**，未在"多个站点 + 不同轮转策略"下长期运行。
+- **rDNS 真实爬虫未复测**：dev-122 出站 DNS 受限，仍只有 6.26 的本地真实 DNS 结论；
+  面板上的 `rDNS 未开启` 即本批未打开 `rdns`。
+- 只支持 nginx 单行文本格式（`secops`/`combined`）；Apache、JSON 行、多行日志不支持。
+- 窗口快照上限沿用 5 万 IP；在此量级下 `scanwatch-state.json` 的大小与写盘耗时未实测。
+- "加白名单"按钮复用的既有策略接口未在本批重新点击验证（避免动线上表），
+  仅验证按钮存在与调用路径未改（`policyEntry('allow', ...)`，仍走 60 秒确认）。
+- CDN/反代未还原真实 IP 时，聚合同样看到回源地址（与 6.24 `real_ip` 警告同一前提）。
+- CLI 读取的状态文件是 0600，非 root 用户会拿不到事件/运行态（提示读失败，不静默为空）。
 
 ---
 
@@ -2240,6 +2356,7 @@ go test ./internal/av -v                     # 隔离-还原往返、系统路�
 go test ./internal/f2b -v                    # 11 个 jail 模板、自建 filter、一键安装计划（六家族）、失败诊断
                                             # 含 filter 与 deploy 一致性、ignoreip 校验、UA 名单对齐、real_ip 检测
 go test ./internal/scanwatch -v              # 滑窗阈值/节奏 CV、offset 持久化、日志轮转、半行拼接
+                                            # 含跨重启窗口/静默期快照、轮转 .gz 去重、事件环与忽略名单
 go test ./internal/rdns -v                   # PTR 白名单+正查、伪造 PTR、超时降级、负缓存、UA 声明
 go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
 go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/Next

@@ -8,12 +8,151 @@ import (
 	"strings"
 	"time"
 
+	"secops/internal/av"
+	"secops/internal/f2b"
 	"secops/internal/rdns"
 	"secops/internal/scanwatch"
 )
 
-// cmdScanWatch 是 C 批 MVP 的入口：只读 access log、只输出可疑事件，不改防火墙。
+// cmdScanWatch 有两个入口：
+//
+//	status / list  查看 secopsd 常驻识别的运行态与近期可疑 IP（读同一批落盘文件）；
+//	其它参数       手工回放一份 access log（C 批 MVP 行为：只输出事件，不写防火墙）。
 func cmdScanWatch(args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "status":
+			return scanWatchStatus(args[1:])
+		case "list":
+			return scanWatchList(args[1:])
+		case "run":
+			args = args[1:]
+		}
+	}
+	return scanWatchReplay(args)
+}
+
+// scanWatchStatus 打印配置 + daemon 写下的运行态；两者来自同一份文件，不另算。
+func scanWatchStatus(args []string) int {
+	fs, cp, root := newFS("scanwatch status")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	b, err := loadBase(*cp, *root)
+	if err != nil {
+		return die(err)
+	}
+	sw := b.cfg.ScanWatch
+	stateDir := b.p.StateDir
+
+	st, stErr := scanwatch.LoadStatus(scanwatch.StatusPath(stateDir))
+	store, evErr := scanwatch.LoadEventStore(scanwatch.EventStorePath(stateDir))
+	ign, igErr := scanwatch.LoadIgnoreList(scanwatch.IgnoreListPath(stateDir))
+
+	out := map[string]any{
+		"enabled":          sw.Enabled,
+		"logs":             sw.Logs,
+		"log_format":       sw.LogFormat,
+		"poll_seconds":     sw.PollSeconds,
+		"window_seconds":   sw.WindowSeconds,
+		"min_requests":     sw.MinRequests,
+		"error_ratio":      sw.ErrorRatio,
+		"rhythm_cv":        sw.RhythmCV,
+		"cooldown_minutes": sw.CooldownMinutes,
+		"rdns":             sw.RDNS,
+		"read_gzip":        sw.ReadGzip,
+		"alert_channels":   av.AlertChannels(b.cfg),
+		"paths": map[string]string{
+			"status": scanwatch.StatusPath(stateDir),
+			"events": scanwatch.EventStorePath(stateDir),
+			"window": scanwatch.StateFilePath(stateDir),
+			"ignore": scanwatch.IgnoreListPath(stateDir),
+		},
+	}
+	if stErr != nil {
+		out["status_error"] = stErr.Error()
+	} else {
+		out["status"] = st
+		// daemon 状态文件比配置旧很多时，说明 secopsd 没在跑（或刚被打开）。
+		if !st.UpdatedAt.IsZero() {
+			out["status_age_seconds"] = int(time.Since(st.UpdatedAt).Seconds())
+		}
+	}
+	if evErr != nil {
+		out["events_error"] = evErr.Error()
+	} else {
+		out["events_total"] = store.Total
+		out["events_kept"] = len(store.Events)
+	}
+	if igErr != nil {
+		out["ignore_error"] = igErr.Error()
+	} else {
+		out["ignored"] = len(ign.IPs)
+	}
+	printJSON(out)
+	if sw.Enabled && (stErr != nil || st == nil || !st.Enabled) {
+		fmt.Fprintln(os.Stderr, "提示: 配置已开启，但 daemon 运行态显示未采集——确认 secopsd 在运行，且日志路径存在")
+		return 1
+	}
+	return 0
+}
+
+// scanWatchList 打印近期可疑事件（新的在前）；ignored 标记来自忽略名单。
+func scanWatchList(args []string) int {
+	fs, cp, root := newFS("scanwatch list")
+	n := fs.Int("n", 20, "显示最近 N 条（1..300）")
+	all := fs.Bool("all", false, "包含已忽略的 IP")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *n < 1 {
+		*n = 20
+	}
+	if *n > 300 {
+		*n = 300
+	}
+	b, err := loadBase(*cp, *root)
+	if err != nil {
+		return die(err)
+	}
+	store, err := scanwatch.LoadEventStore(scanwatch.EventStorePath(b.p.StateDir))
+	if err != nil {
+		return die(err)
+	}
+	ign, err := scanwatch.LoadIgnoreList(scanwatch.IgnoreListPath(b.p.StateDir))
+	if err != nil {
+		return die(err)
+	}
+	type row struct {
+		DetectedAt time.Time `json:"detected_at"`
+		Kind       string    `json:"kind"`
+		IP         string    `json:"ip"`
+		IPMasked   string    `json:"ip_masked"`
+		Total      int       `json:"total"`
+		ErrorRatio float64   `json:"error_ratio"`
+		CV         *float64  `json:"interval_cv,omitempty"`
+		Trust      string    `json:"trust,omitempty"`
+		WindowEnd  time.Time `json:"window_end"`
+		Ignored    bool      `json:"ignored"`
+	}
+	rows := []row{}
+	for _, rec := range store.Recent(*n) {
+		ig := ign.Contains(rec.IP)
+		if ig && !*all {
+			continue
+		}
+		rows = append(rows, row{
+			DetectedAt: rec.DetectedAt, Kind: rec.Kind, IP: rec.IP,
+			IPMasked: f2b.MaskIP(rec.IP), Total: rec.Total, ErrorRatio: rec.ErrorRatio,
+			CV: rec.CV, Trust: rec.Trust, WindowEnd: rec.WindowEnd, Ignored: ig,
+		})
+	}
+	printJSON(map[string]any{"total_detected": store.Total, "shown": len(rows), "events": rows})
+	return 0
+}
+
+// scanWatchReplay 是手工回放：只读日志、只输出事件，不改防火墙。
+func scanWatchReplay(args []string) int {
 	fs := flag.NewFlagSet("scanwatch", flag.ContinueOnError)
 	logPath := fs.String("log", "/var/log/nginx/access.secops.log", "access log 路径（log_format secops）")
 	statePath := fs.String("state", "", "offset 状态文件；为空时用 <log>.secops-offset.json")

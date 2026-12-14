@@ -210,6 +210,14 @@
     <h2>需要处理 <span id="readiness-count" class="meta"></span></h2>
     <div id="readiness" class="readiness">加载中…</div>
     <p class="msg" style="margin:10px 0 0">这里只列需要你决定或补齐的项；配置在「配置」页签，报告与记录在「记录」页签。</p>
+    <h3 style="font-size:13px;color:var(--muted);margin:18px 0 6px">
+      近期可疑 IP（scanwatch） <span id="sw-summary" class="meta"></span>
+    </h3>
+    <div id="sw-events" class="readiness">加载中…</div>
+    <p class="msg" style="margin:8px 0 0">
+      只列"看起来像扫描"的来源（窗口内请求量 + 4xx/5xx 占比 + 请求间隔 CV，rDNS 只做标注）。
+      <b>忽略</b>只是让本机不再对这个 IP 告警；<b>加白名单</b>走防火墙策略接口并进入 60 秒确认窗口，页面不直接执行 nft。
+    </p>
   </section>
 <section class="wide" id="sec-suggestions">
     <h2>容器暴露面建议 <span id="sugcount" class="meta"></span></h2>
@@ -449,6 +457,47 @@
       写入 <code>jail.d/&lt;name&gt;.local</code>（自建 filter 同时写 <code>filter.d</code>）后执行
       <code>fail2ban-client -t</code> 校验，失败会自动恢复原文件；不会覆盖发行版自带 filter。
       预览只渲染不落盘。
+    </p>
+  </section>
+<section class="wide" id="sec-scanwatch">
+    <h2>可疑扫描（scanwatch）<span id="swstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>采集</h3>
+        <label><input type="checkbox" id="sw-enabled"> 随 secopsd 常驻读取 access log</label>
+        <label>日志路径（逗号/换行分隔，最多 8 个；需用 log_format secops 或 combined）</label>
+        <textarea id="sw-logs" rows="2" placeholder="/var/log/nginx/access.secops.log"></textarea>
+        <label><input type="checkbox" id="sw-gzip"> 同时读取已轮转的 &lt;log&gt;.N.gz（logrotate 压缩段）</label>
+        <label><input type="checkbox" id="sw-rdns"> 对事件 IP 做 rDNS 正反查（只标注 trust，不封禁）</label>
+        <label>轮询间隔（秒，1..120）</label>
+        <input type="text" id="sw-poll" placeholder="10">
+      </div>
+      <div class="rptcard">
+        <h3>判定阈值</h3>
+        <label>滑窗（秒，30..3600）</label>
+        <input type="text" id="sw-window" placeholder="300">
+        <label>窗口内请求总量下限（严格大于）</label>
+        <input type="text" id="sw-minreq" placeholder="30">
+        <label>4xx+5xx 占比下限（严格大于，0..1）</label>
+        <input type="text" id="sw-ratio" placeholder="0.8">
+        <label>请求间隔 CV 上限（越小越像机器）</label>
+        <input type="text" id="sw-cv" placeholder="0.25">
+        <label>同 IP 同类事件静默期（分钟）</label>
+        <input type="text" id="sw-cooldown" placeholder="30">
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="sw-save">保存 scanwatch 配置</button>
+      <button id="sw-refresh">刷新状态</button>
+      <span id="sw-msg" class="msg"></span>
+    </div>
+    <div id="sw-status" class="msg" style="margin-top:8px"></div>
+    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">忽略名单（只影响 scanwatch 告警）</h3>
+    <div id="sw-ignored" class="iplist">（空）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      写数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>，保存后下一轮轮询（最多一个间隔）生效。
+      <b>本模块只产出事件</b>：审计 <code>scanwatch.detect</code> + 既有告警通道（webhook/mail），不写 nft、不调 fail2ban。
+      滑窗状态定期落 <code>scanwatch-state.json</code>，secopsd 重启后 offset 与窗口都会续上；同 IP 同类事件在静默期内只报一次。
     </p>
   </section>
   </div>
@@ -3363,6 +3412,156 @@ async function exportEntries(format) {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
+// ---------- 可疑扫描（scanwatch） ----------
+// 页面只渲染 secopsd 写下的 scanwatch-*.json，不在这里算滑窗。
+// 「忽略」只改本机告警噪音；「加白名单」复用 policyEntry（60 秒确认窗口）。
+async function loadScanWatch() {
+  const r = await api('/api/v1/scanwatch?n=20');
+  $('sw-enabled').checked = !!r.enabled;
+  $('sw-logs').value = (r.logs || []).join('\n');
+  $('sw-gzip').checked = !!r.read_gzip;
+  $('sw-rdns').checked = !!r.rdns;
+  $('sw-poll').value = r.poll_seconds;
+  $('sw-window').value = r.window_seconds;
+  $('sw-minreq').value = r.min_requests;
+  $('sw-ratio').value = r.error_ratio;
+  $('sw-cv').value = r.rhythm_cv;
+  $('sw-cooldown').value = r.cooldown_minutes;
+  renderScanWatchStatus(r);
+  renderScanWatchEvents(r);
+}
+
+function renderScanWatchStatus(r) {
+  const st = r.status || {};
+  const parts = [];
+  if (!r.enabled) {
+    parts.push('未启用：打开上面的开关并保存后，secopsd 会开始读取日志');
+  } else if (!st.enabled) {
+    parts.push('secopsd 尚未开始采集（刚保存时最多等一个轮询间隔；长期如此请确认 secopsd 在运行）');
+  } else {
+    parts.push('采集中：轮询 ' + (st.poll_seconds || r.poll_seconds) + ' 秒，已解析 ' +
+      (st.parsed_lines || 0) + ' 行，跳过 ' + (st.unparsed_lines || 0) + ' 行，在册 IP ' +
+      (st.tracked_ips || 0) + ' 个');
+  }
+  parts.push('累计检出 ' + (r.total_detected || 0) + ' 条；告警通道 ' +
+    ((r.alert_channels || []).join('、') || '未配置'));
+  const lines = [parts.join('；')];
+  (st.sources || []).forEach(function (s) {
+    lines.push('· ' + s.path + '：offset ' + s.offset + ' / ' + s.size +
+      (s.lines ? '，已读 ' + s.lines + ' 行' : '') +
+      (s.rotated_lines ? '（含 .gz ' + s.rotated_lines + ' 行）' : '') +
+      (s.last_error ? '，错误：' + s.last_error : ''));
+  });
+  (r.warnings || []).forEach(function (w) { lines.push('提示：' + w); });
+  const el = $('sw-status');
+  el.textContent = lines.join('\n');
+  el.style.whiteSpace = 'pre-line';
+  el.className = 'msg ' + (!r.enabled ? '' : ((r.warnings || []).length ? 'warn' : 'ok'));
+  $('swstate').textContent = r.enabled ? (st.enabled ? '　采集中' : '　等待 daemon') : '　未启用';
+
+  const box = $('sw-ignored');
+  box.innerHTML = '';
+  const ig = r.ignored || [];
+  if (!ig.length) { box.textContent = '（空）'; return; }
+  ig.forEach(function (ip) {
+    const row = document.createElement('div');
+    row.className = 'pitem';
+    const code = document.createElement('code');
+    code.textContent = ip;
+    const btn = document.createElement('button');
+    btn.textContent = '取消忽略';
+    btn.onclick = function () { scanWatchIgnore(ip, false); };
+    row.appendChild(code); row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+function renderScanWatchEvents(r) {
+  const box = $('sw-events');
+  if (!box) return;
+  const evs = r.events || [];
+  const pending = evs.filter(function (e) { return !e.ignored; });
+  const summary = $('sw-summary');
+  summary.textContent = pending.length ? '· ' + pending.length + ' 条待处理' : '';
+  box.innerHTML = '';
+  if (!evs.length) {
+    box.textContent = r.enabled
+      ? '暂无：日志里出现明显扫描特征（大量 4xx 或固定节拍请求）时会出现在这里'
+      : '未启用 scanwatch（在「配置 → 扫描与防护 → 可疑扫描」打开）';
+    return;
+  }
+  evs.forEach(function (ev) {
+    const row = document.createElement('div');
+    row.className = 'ready-item ' + (ev.ignored ? '' : 'warn');
+    const main = document.createElement('div');
+    main.className = 'ready-main';
+    const b = document.createElement('b');
+    b.textContent = (ev.kind === 'rhythm' ? '机器节奏' : '疑似扫描') + ' · ' + ev.ip;
+    const span = document.createElement('span');
+    span.className = 'ready-text';
+    const when = ev.detected_at ? new Date(ev.detected_at).toLocaleString() : '';
+    const cv = (ev.interval_cv === 0 || ev.interval_cv) ? Number(ev.interval_cv).toFixed(3) : '-';
+    span.textContent = when + ' · 请求 ' + ev.total +
+      ' · 4xx/5xx ' + Math.round((ev.error_ratio || 0) * 100) + '%' +
+      ' · CV ' + cv + ' · rDNS ' + (ev.trust || '未开启') +
+      (ev.ignored ? ' · 已忽略' : '');
+    main.appendChild(b); main.appendChild(span);
+    const acts = document.createElement('div');
+    acts.style.cssText = 'display:flex;gap:6px;flex:none';
+    const ig = document.createElement('button');
+    ig.textContent = ev.ignored ? '恢复' : '忽略';
+    ig.onclick = function () { scanWatchIgnore(ev.ip, !ev.ignored); };
+    const wl = document.createElement('button');
+    wl.textContent = '加白名单';
+    wl.onclick = function () { policyEntry('allow', [ev.ip], []); };
+    acts.appendChild(ig); acts.appendChild(wl);
+    row.appendChild(main); row.appendChild(acts);
+    box.appendChild(row);
+  });
+}
+
+async function scanWatchIgnore(ip, on) {
+  try {
+    await api('/api/v1/scanwatch/ignore', { method: 'POST', json: true,
+      body: JSON.stringify({ ip: ip, ignore: on }) });
+    setMsg('sw-msg', (on ? '已忽略 ' : '已恢复 ') + ip + '（只影响本机告警，不动防火墙）', 'ok');
+    await loadScanWatch();
+  } catch (e) {
+    setMsg('sw-msg', '操作失败：' + e.message, 'bad');
+  }
+}
+
+function swNum(id, def, parse) {
+  const v = parse($(id).value);
+  return isNaN(v) ? def : v;
+}
+
+$('sw-save').onclick = () => withBusy($('sw-save'), '保存中…', async () => {
+  const logs = $('sw-logs').value.split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+  const body = {
+    enabled: $('sw-enabled').checked,
+    logs: logs,
+    read_gzip: $('sw-gzip').checked,
+    rdns: $('sw-rdns').checked,
+    poll_seconds: swNum('sw-poll', 10, parseInt),
+    window_seconds: swNum('sw-window', 300, parseInt),
+    min_requests: swNum('sw-minreq', 30, parseInt),
+    error_ratio: swNum('sw-ratio', 0.8, parseFloat),
+    rhythm_cv: swNum('sw-cv', 0.25, parseFloat),
+    cooldown_minutes: swNum('sw-cooldown', 30, parseInt),
+  };
+  try {
+    const r = await api('/api/v1/scanwatch/settings', { method: 'POST', json: true, body: JSON.stringify(body) });
+    setMsg('sw-msg', '已保存：下一轮轮询（最多一个间隔）生效', 'ok');
+    renderScanWatchStatus(r.settings);
+    renderScanWatchEvents(r.settings);
+  } catch (e) {
+    setMsg('sw-msg', '保存失败：' + e.message, 'bad');
+  }
+});
+$('sw-refresh').onclick = () => withBusy($('sw-refresh'), '刷新中…', () => loadScanWatch())
+  .catch(e => setMsg('sw-msg', '刷新失败：' + e.message, 'bad'));
+
 async function loadAll() {
   try {
     await loadStatus();
@@ -3377,6 +3576,7 @@ async function loadAll() {
     await loadIntel().catch(() => { $('intelfeeds').textContent = '情报源加载失败（daemon 未启动？）'; });
     await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });
     await loadF2B().catch(() => { $('f2btemplates').textContent = 'fail2ban 状态加载失败（daemon 未启动？）'; });
+    await loadScanWatch().catch(() => { $('sw-events').textContent = 'scanwatch 状态加载失败（daemon 未启动？）'; });
     await loadPeers().catch(() => { $('peertable').textContent = '管理入口加载失败（daemon 未启动？）'; });
     await loadEntries().catch(() => { $('iptable').textContent = '本地恶意 IP 加载失败（daemon 未启动？）'; });
     await loadPolicy().catch(e => { $('polmeta').textContent = '策略加载失败：' + e.message; });
