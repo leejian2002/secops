@@ -6,8 +6,10 @@
 package f2b
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -199,10 +201,14 @@ func Templates() map[string]Params {
 	// ignoreip 默认落到"本机 + 私网"，避免启用即误封内网探针；
 	// badbot 例外：它按 UA 封禁、误封代价高，必须由使用者显式确认放行清单（见 Validate）。
 	for name, p := range m {
-		if RequiresIgnoreIP(name) || p.IgnoreIP != "" {
-			continue
+		// 所有模板都显式指定 nftables：不写时 fail2ban 会按发行版默认走 iptables，
+		// 在一台机器上出现"一部分规则在 nft、一部分在 iptables"的排查地狱。
+		if p.Action == "" {
+			p.Action = "nftables-multiport"
 		}
-		p.IgnoreIP = DefaultIgnoreIP
+		if !RequiresIgnoreIP(name) && p.IgnoreIP == "" {
+			p.IgnoreIP = DefaultIgnoreIP
+		}
 		m[name] = p
 	}
 	return m
@@ -621,4 +627,151 @@ func DetectRealIP(roots ...string) RealIPInfo {
 	}
 	info.Configured = info.SetRealIP && info.RealIPHead
 	return info
+}
+
+// DefaultLogPath 是 fail2ban 的日志路径（Debian/Ubuntu 与 RHEL 系一致）。
+const DefaultLogPath = "/var/log/fail2ban.log"
+
+// BanEvent 是一次封禁命中（时间 / jail / 已脱敏 IP）。
+//
+// 刻意不返回原始日志行：管理台可能被非安全团队访问，整行会带出内网地址与端口。
+type BanEvent struct {
+	Time string `json:"time"`
+	Jail string `json:"jail"`
+	IP   string `json:"ip"`
+}
+
+var banLineRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \S+ \[\d+\]: NOTICE\s+\[([^\]]+)\] (?:Restore )?Ban (\S+)`)
+
+// RecentBans 读 fail2ban.log 末尾，返回最近 limit 次封禁（IP 已脱敏）。
+func RecentBans(path string, limit int) ([]BanEvent, error) {
+	if path == "" {
+		path = DefaultLogPath
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	b, err := tailBytes(path, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	var out []BanEvent
+	for _, line := range strings.Split(string(b), "\n") {
+		m := banLineRe.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		out = append(out, BanEvent{Time: m[1], Jail: m[2], IP: MaskIP(m[3])})
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+// MaskIP 把 IP 脱敏成"网段可见、主机不可见"的形式。
+func MaskIP(ip string) string {
+	p := net.ParseIP(strings.TrimSpace(ip))
+	if p == nil {
+		return "***"
+	}
+	if v4 := p.To4(); v4 != nil {
+		return fmt.Sprintf("%d.%d.%d.x", v4[0], v4[1], v4[2])
+	}
+	parts := strings.Split(p.String(), ":")
+	if len(parts) >= 2 {
+		return parts[0] + ":" + parts[1] + ":****"
+	}
+	return "****"
+}
+
+// Unban 解封一个 IP：走 fail2ban-client set <jail> unbanip。
+func Unban(jail, ip string) (string, error) {
+	jail = strings.TrimSpace(jail)
+	ip = strings.TrimSpace(ip)
+	if !nameRe.MatchString(jail) {
+		return "", fmt.Errorf("jail 名非法: %q", jail)
+	}
+	if net.ParseIP(ip) == nil {
+		return "", fmt.Errorf("IP 非法: %q", ip)
+	}
+	return client("set", jail, "unbanip", ip)
+}
+
+// NftTables 列出 nft 里属于 fail2ban 的表（f2b-*），用于装后/启用后自检。
+//
+// 注意：表只在真正发生封禁后才出现，空列表不等于配置错误。
+func NftTables() ([]string, error) {
+	out, err := exec.Command("nft", "list", "tables").CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("nft list tables 失败: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	var ts []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "table ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if strings.HasPrefix(fields[len(fields)-1], "f2b-") {
+			ts = append(ts, line)
+		}
+	}
+	return ts, nil
+}
+
+// DryRunTail 与 DryRun 相同，但只回放日志末尾 maxBytes（默认 2MiB）。
+//
+// 大 access.log 整份回放要跑几分钟，而"规则能不能匹配"只看最近一段就够；
+// 启用前的闸门不该把管理台卡死。
+func DryRunTail(logPath, filter string, maxBytes int64) (DryRunResult, error) {
+	if maxBytes <= 0 {
+		maxBytes = 2 << 20
+	}
+	tmp, err := os.CreateTemp("", "secops-f2b-tail-*.log")
+	if err != nil {
+		return DryRunResult{}, err
+	}
+	name := tmp.Name()
+	tmp.Close()
+	defer os.Remove(name)
+	if err := copyTail(logPath, name, maxBytes); err != nil {
+		return DryRunResult{}, err
+	}
+	return DryRun(name, filter)
+}
+
+func copyTail(src, dst string, maxBytes int64) error {
+	b, err := tailBytes(src, maxBytes)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o600)
+}
+
+// tailBytes 读文件末尾 maxBytes；被截断时丢掉不完整的首行。
+func tailBytes(path string, maxBytes int64) ([]byte, error) {
+	in, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	st, err := in.Stat()
+	if err != nil {
+		return nil, err
+	}
+	start := int64(0)
+	if st.Size() > maxBytes {
+		start = st.Size() - maxBytes
+	}
+	if _, err := in.Seek(start, io.SeekStart); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(in)
+	if start > 0 {
+		if _, err := br.ReadString('\n'); err != nil && err != io.EOF {
+			return nil, err
+		}
+	}
+	return io.ReadAll(br)
 }

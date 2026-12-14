@@ -431,6 +431,8 @@
       <div id="f2bjails" style="color:var(--muted);font-size:12.5px">（未加载）</div>
       <div class="row"><button id="f2b-refresh">刷新</button></div>
     </div>
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">最近命中（来自 fail2ban.log，IP 已脱敏）</h3>
+    <div id="f2b-recent" style="color:var(--muted);font-size:12.5px">（未加载）</div>
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">内置 jail 模板</h3>
     <div id="f2b-warn" class="msg warn" style="display:none;margin:6px 0 8px;white-space:pre-line"></div>
     <div class="row" style="margin:0 0 8px">
@@ -2934,7 +2936,13 @@ function renderF2BTemplates(v) {
           body: JSON.stringify({ name: p.name, enabled: cur, dry_run: true }) });
         const pre = $('f2bpreview');
         pre.style.display = 'block';
-        pre.textContent = (r.result.warnings || []).join('\n') +
+        let head = '';
+        if (r.regex) {
+          head = '回放命中 ' + r.regex.matched + ' 条（未命中 ' + r.regex.missed + ' 条）——命中 0 条时启用会被拒绝\n';
+        } else if (r.regex_error) {
+          head = '回放失败：' + r.regex_error + '\n';
+        }
+        pre.textContent = head + (r.result.warnings || []).join('\n') +
           (r.result.warnings && r.result.warnings.length ? '\n\n' : '') + r.result.rendered;
       } catch (e) { alert('预览失败：' + e.message); }
     };
@@ -3025,6 +3033,7 @@ function f2bInstallDoneMessage(j, secs) {
   parts.push('服务' + (res.service_active ? '运行中' : '未运行'));
   parts.push('配置自检' + (res.config_tested ? '通过' : '未通过'));
   if (res.base_filter_present) parts.push('自带 filter 就位');
+  if ((res.f2b_nft_tables || []).length) parts.push('已存在 f2b-* nft 表 ' + res.f2b_nft_tables.length + ' 个');
   if ((res.missing_filters || []).length) {
     parts.push('自建 filter 待写入 ' + res.missing_filters.length + ' 个（启用模板时写入）');
   }
@@ -3107,6 +3116,7 @@ async function loadF2B() {
   }
   const box = $('f2bjails');
   box.innerHTML = '';
+  renderF2BRecent(r);
   if (!r.available) {
     box.textContent = '未找到 fail2ban-client：先点上面的「一键安装 fail2ban」（CLI 也有 f2b 模板与 dryrun 命令）';
     renderF2BTemplates(r);
@@ -3122,13 +3132,58 @@ async function loadF2B() {
   t.appendChild(head);
   for (const j of r.jails) {
     const tr = document.createElement('tr');
-    for (const v of [j.name, String(j.failed || 0), String(j.banned || 0), (j.banned_ips || []).join(', ')]) {
+    for (const v of [j.name, String(j.failed || 0), String(j.banned || 0)]) {
       const td = document.createElement('td'); td.textContent = v; tr.appendChild(td);
     }
+    const ipCell = document.createElement('td');
+    const ips = j.banned_ips || [];
+    if (!ips.length) ipCell.textContent = '（无）';
+    ips.forEach(ip => {
+      const b = document.createElement('button');
+      b.textContent = ip + ' 解封';
+      b.onclick = async () => {
+        if (!confirm('解封 ' + ip + '（jail ' + j.name + '）？会立即生效并写审计。')) return;
+        try {
+          await api('/api/v1/f2b/unban', { method: 'POST', json: true,
+            body: JSON.stringify({ jail: j.name, ip, confirm: true }) });
+          await loadF2B();
+        } catch (e) { alert('解封失败：' + e.message); }
+      };
+      ipCell.appendChild(b);
+      ipCell.appendChild(document.createTextNode(' '));
+    });
+    tr.appendChild(ipCell);
     t.appendChild(tr);
   }
   box.appendChild(f2bTableWrap(t));
   renderF2BTemplates(r);
+}
+
+// 最近命中：只展示时间 / jail / 脱敏 IP，原始日志行不落到页面。
+function renderF2BRecent(r) {
+  const box = $('f2b-recent');
+  box.innerHTML = '';
+  const rows = r.recent_bans || [];
+  if (r.recent_bans_error) {
+    box.textContent = '读不到 fail2ban.log：' + r.recent_bans_error;
+    return;
+  }
+  if (!rows.length) { box.textContent = '最近没有封禁命中（或日志已轮转）'; return; }
+  const t = document.createElement('table');
+  t.className = 'iptable f2btable';
+  const head = document.createElement('tr');
+  for (const h of ['时间', 'jail', 'IP（脱敏）']) {
+    const th = document.createElement('th'); th.textContent = h; head.appendChild(th);
+  }
+  t.appendChild(head);
+  rows.slice().reverse().forEach(e => {
+    const tr = document.createElement('tr');
+    for (const v of [e.time, e.jail, e.ip]) {
+      const td = document.createElement('td'); td.textContent = v; tr.appendChild(td);
+    }
+    t.appendChild(tr);
+  });
+  box.appendChild(f2bTableWrap(t));
 }
 
 $('f2b-refresh').onclick = () => withBusy($('f2b-refresh'), '刷新中…', () => loadF2B()).catch(e => alert('加载失败：' + e.message));

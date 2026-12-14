@@ -53,6 +53,10 @@ type f2bStatusView struct {
 	RealIP f2b.RealIPInfo `json:"real_ip"`
 	// Warnings 是"照默认配置上线会出事"的提示，页面必须原样展示。
 	Warnings []string `json:"warnings,omitempty"`
+	// RecentBans 是 fail2ban.log 末尾的封禁命中（IP 已脱敏）。
+	RecentBans      []f2b.BanEvent `json:"recent_bans"`
+	RecentBansError string         `json:"recent_bans_error,omitempty"`
+	NftTables       []string       `json:"f2b_nft_tables,omitempty"`
 
 	ServiceActive  bool       `json:"service_active"`
 	InstallRunning *jobState  `json:"install_running,omitempty"`
@@ -109,6 +113,16 @@ func (s *Server) f2bStatusView() f2bStatusView {
 			v.Warnings = append(v.Warnings,
 				"legacy iptables 且没有 nft 命令：nftables-multiport 会静默失效，请改用 iptables-multiport 或先装 nftables")
 		}
+	}
+
+	v.RecentBans = []f2b.BanEvent{}
+	if bans, err := f2b.RecentBans(s.Cfg.F2B.LogPath, 20); err == nil {
+		v.RecentBans = bans
+	} else {
+		v.RecentBansError = err.Error()
+	}
+	if ts, err := f2b.NftTables(); err == nil {
+		v.NftTables = ts
 	}
 
 	names := make([]string, 0)
@@ -239,7 +253,14 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dry_run": true, "result": res})
+		// 预览同时给出"在真实日志上回放能命中几条"：命中 0 的规则上线只会白跑。
+		out := map[string]any{"ok": true, "dry_run": true, "result": res}
+		if dr, derr := s.dryRunJail(p); derr != nil {
+			out["regex_error"] = derr.Error()
+		} else {
+			out["regex"] = dr
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	if !req.Confirm {
@@ -253,6 +274,25 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	if !f2b.Available() {
 		writeErr(w, http.StatusBadRequest, "未找到 fail2ban-client（先安装 fail2ban）")
 		return
+	}
+	if p.Enabled {
+		// 启用前的硬闸门：在最近一段真实日志上回放，命中 0 条说明规则与日志格式
+		// 根本不匹配（或日志路径写错），上线只会白跑，直接拒绝。
+		dr, err := s.dryRunJail(p)
+		if err != nil {
+			s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
+				Detail: map[string]any{"enabled": true, "stage": "dryrun", "error": err.Error()}})
+			writeErr(w, http.StatusBadRequest,
+				"启用前回放失败，拒绝启用（确认日志存在且 fail2ban-regex 能读）："+err.Error())
+			return
+		}
+		if dr.Matched == 0 {
+			s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
+				Detail: map[string]any{"enabled": true, "stage": "dryrun", "matched": 0, "missed": dr.Missed}})
+			writeErr(w, http.StatusBadRequest,
+				"启用前回放命中 0 条：规则与日志格式不匹配（或最近没有该行为），拒绝启用；确认后重试")
+			return
+		}
 	}
 
 	res, err := f2b.Apply(p, f2b.ApplyOptions{
@@ -274,8 +314,74 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
 
-// ---------- 一键安装 ----------
+// dryRunJail 用 fail2ban-regex 在日志末尾回放规则，统计命中条数。
+//
+// 自建 filter 在预览阶段还没落到 filter.d，先写临时文件再回放；
+// 发行版自带 filter 直接用 filter.d 里的文件。
+func (s *Server) dryRunJail(p f2b.Params) (f2b.DryRunResult, error) {
+	arg := filepath.Join(s.Cfg.F2B.FilterDir, p.Filter+".conf")
+	cleanup := func() {}
+	if text, ok := f2b.Filters()[p.Filter]; ok {
+		tmp, err := os.CreateTemp("", "secops-f2b-filter-*.conf")
+		if err != nil {
+			return f2b.DryRunResult{}, err
+		}
+		arg = tmp.Name()
+		if _, err := tmp.WriteString(text); err != nil {
+			tmp.Close()
+			os.Remove(arg)
+			return f2b.DryRunResult{}, err
+		}
+		tmp.Close()
+		cleanup = func() { os.Remove(arg) }
+	}
+	defer cleanup()
+	return f2b.DryRunTail(p.LogPath, arg, 0)
+}
 
+type f2bUnbanReq struct {
+	Jail    string `json:"jail"`
+	IP      string `json:"ip"`
+	Confirm bool   `json:"confirm"`
+}
+
+// handleF2BUnban 解封单个 IP：立即改变防火墙状态，必须 confirm 并写审计。
+func (s *Server) handleF2BUnban(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+		return
+	}
+	var req f2bUnbanReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	jail := strings.TrimSpace(req.Jail)
+	ip := strings.TrimSpace(req.IP)
+	if !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "解封会立即改变防火墙状态，需要 confirm=true")
+		return
+	}
+	if !f2b.Available() {
+		writeErr(w, http.StatusBadRequest, "未找到 fail2ban-client（先安装 fail2ban）")
+		return
+	}
+	out, err := f2b.Unban(jail, ip)
+	result := "ok"
+	detail := map[string]any{"jail": jail}
+	if err != nil {
+		result = "error"
+		detail["error"] = err.Error()
+	}
+	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.unban", Target: ip, Result: result, Detail: detail})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "jail": jail, "ip": ip, "output": strings.TrimSpace(out)})
+}
+
+// ---------- 一键安装 ----------
 type f2bInstallReq struct {
 	Confirm bool   `json:"confirm"`
 	DryRun  bool   `json:"dry_run"`
@@ -350,6 +456,7 @@ func (s *Server) handleF2BInstall(w http.ResponseWriter, r *http.Request) {
 			"family": plan.Family, "distro": plan.Distro.ID, "version": res.Version,
 			"available": res.Available, "service_active": res.ServiceActive,
 			"config_tested": res.ConfigTested, "base_filter_present": res.BaseFilterPresent,
+			"f2b_nft_tables": res.NftTables,
 		}
 		result := "ok"
 		if res.Error != "" {

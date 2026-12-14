@@ -167,6 +167,8 @@ type Config struct {
 		Enabled   bool   `json:"enabled"`
 		JailDir   string `json:"jail_dir"`
 		FilterDir string `json:"filter_dir"`
+		// LogPath 是 fail2ban 运行日志；管理台"最近命中"读它（只展示脱敏后的 IP）。
+		LogPath string `json:"log_path,omitempty"`
 	} `json:"f2b"`
 
 	// AI 是 AI 规则工厂的模型接入配置。
@@ -285,6 +287,7 @@ func Default() *Config {
 	c.F2B.Enabled = true
 	c.F2B.JailDir = "/etc/fail2ban/jail.d"
 	c.F2B.FilterDir = "/etc/fail2ban/filter.d"
+	c.F2B.LogPath = "/var/log/fail2ban.log"
 	// AI 规则工厂默认关闭；协议默认 OpenAI Chat Completions，Base URL 留空时
 	// 由协议补厂商默认（OpenAI 为 https://api.openai.com/v1，星火为
 	// https://maas-api.cn-huabei-1.xf-yun.com/v2）。模型名需按账号实际开通的版本填。

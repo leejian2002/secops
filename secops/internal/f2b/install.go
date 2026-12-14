@@ -146,8 +146,10 @@ type InstallResult struct {
 	FilterDir         string       `json:"filter_dir,omitempty"`
 	BaseFilterPresent bool         `json:"base_filter_present"`
 	MissingFilters    []string     `json:"missing_filters,omitempty"`
-	Notes             []string     `json:"notes,omitempty"`
-	Error             string       `json:"error,omitempty"`
+	// NftTables 是 nft 里已经存在的 f2b-* 表；为空只说明还没有产生封禁。
+	NftTables []string `json:"f2b_nft_tables,omitempty"`
+	Notes     []string `json:"notes,omitempty"`
+	Error     string   `json:"error,omitempty"`
 }
 
 func clampInstallOutput(s string) string {
@@ -232,6 +234,12 @@ func Install(plan InstallPlan, opt InstallOptions) InstallResult {
 		}
 		res.FilterDir = dir
 		res.BaseFilterPresent, res.MissingFilters = FilterStatus(dir)
+		if ts, err := NftTables(); err == nil {
+			res.NftTables = ts
+			if len(ts) == 0 {
+				res.Notes = append(res.Notes, "nft 里还没有 f2b-* 表：说明尚未发生封禁（首次封禁时自动创建），不是安装失败")
+			}
+		}
 	}
 	if !res.Available {
 		res.Error = "安装命令已执行完，但仍找不到 fail2ban-client；请检查上面的步骤输出（源里可能没有该包）"

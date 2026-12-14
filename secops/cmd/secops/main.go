@@ -109,7 +109,7 @@ func usage() {
   av scan --path P [--dry-run] [--no-alert] [--action A] [--simulate SIG]
                                 单次扫描并处置；命中后按配置即时告警
   av list | av restore ID [--force] | av purge ID --yes
-  f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F
+  f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F\n  f2b unban <jail> <ip> --yes
   ai draft --log-source S --log F [--hint T] [--lines N]
                                 生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）
   ai list | ai show ID           查看草案与干跑结果
@@ -1124,7 +1124,7 @@ func takeFlagAndPositional(fs *flag.FlagSet, args []string) (string, []string, e
 
 func cmdF2B(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: secops f2b list|status|render|filter|dryrun")
+		fmt.Fprintln(os.Stderr, "用法: secops f2b list|status|render|filter|dryrun|unban")
 		return 2
 	}
 	switch args[0] {
@@ -1144,6 +1144,8 @@ func cmdF2B(args []string) int {
 		return f2bFilter(args[1:])
 	case "dryrun":
 		return f2bDryRun(args[1:])
+	case "unban":
+		return f2bUnban(args[1:])
 	default:
 		return 2
 	}
@@ -1271,6 +1273,42 @@ func f2bDryRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "结论: 命中 0 条，规则与日志格式不匹配，禁止上线（fail2ban 官方也建议先干跑）")
 		return 3
 	}
+	return 0
+}
+
+// f2bUnban 解封单个 IP：fail2ban-client set <jail> unbanip <ip>
+func f2bUnban(args []string) int {
+	fs := flag.NewFlagSet("f2b unban", flag.ContinueOnError)
+	jail := fs.String("jail", "", "jail 名")
+	ip := fs.String("ip", "", "要解封的 IP")
+	yes := fs.Bool("yes", false, "确认执行；不加只打印将执行的命令")
+	// 支持 `f2b unban <jail> <ip> --yes`：flag 包遇到位置参数会停止解析，先摘出来。
+	var pos []string
+	if len(args) >= 2 && !strings.HasPrefix(args[0], "-") && !strings.HasPrefix(args[1], "-") {
+		pos, args = args[:2], args[2:]
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *jail == "" && len(pos) > 0 {
+		*jail = pos[0]
+	}
+	if *ip == "" && len(pos) > 1 {
+		*ip = pos[1]
+	}
+	if *jail == "" || *ip == "" {
+		fmt.Fprintln(os.Stderr, "用法: secops f2b unban <jail> <ip> [--yes]")
+		return 2
+	}
+	if !*yes {
+		fmt.Printf("将执行: fail2ban-client set %s unbanip %s\n确认无误后加 --yes 重试\n", *jail, *ip)
+		return 0
+	}
+	out, err := f2b.Unban(*jail, *ip)
+	if err != nil {
+		return die(err)
+	}
+	fmt.Print(out)
 	return 0
 }
 

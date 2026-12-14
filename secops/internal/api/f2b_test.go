@@ -79,6 +79,17 @@ func TestF2BInstallDryRunPlan(t *testing.T) {
 	}
 }
 
+func TestF2BUnbanRequiresConfirm(t *testing.T) {
+	s := newSettingsTestServer(t)
+	rec := postJSON(t, s.handleF2BUnban, `{"jail":"sshd","ip":"203.0.113.9"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("解封缺少 confirm 应 400，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "confirm") {
+		t.Fatalf("错误信息应说明需要 confirm：%s", rec.Body.String())
+	}
+}
+
 func TestF2BInstallStatusEmpty(t *testing.T) {
 	s := newSettingsTestServer(t)
 	rec := getJSON(t, s.handleF2BInstallStatus, "/api/v1/f2b/install/status")

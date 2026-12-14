@@ -2,6 +2,7 @@ package f2b
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -491,5 +492,115 @@ func TestDetectRealIP(t *testing.T) {
 	info = DetectRealIP(empty)
 	if info.Checked || info.Configured {
 		t.Errorf("空目录不应判定为已配置: %+v", info)
+	}
+}
+
+// B11：所有模板显式 nftables，避免同一台机器上规则分散在 nft 与 iptables 两处。
+func TestAllTemplatesUseNftablesBanAction(t *testing.T) {
+	for name, p := range Templates() {
+		if p.Action != "nftables-multiport" {
+			t.Errorf("%s 的 banaction=%q，应显式指定 nftables-multiport", name, p.Action)
+		}
+	}
+}
+
+func TestMaskIP(t *testing.T) {
+	cases := map[string]string{
+		"203.0.113.9":        "203.0.113.x",
+		"2001:db8::1":        "2001:db8:****",
+		"2001:db8:1:2:3:4::": "2001:db8:****",
+		"not-an-ip":          "***",
+	}
+	for in, want := range cases {
+		if got := MaskIP(in); got != want {
+			t.Errorf("MaskIP(%q)=%q，期望 %q", in, got, want)
+		}
+	}
+}
+
+// B10：解封参数先校验，非法值不能进 fail2ban-client 命令行。
+func TestUnbanRejectsInvalidInput(t *testing.T) {
+	if _, err := Unban("sshd]; rm -rf /", "203.0.113.9"); err == nil {
+		t.Error("非法 jail 名应被拒")
+	}
+	if _, err := Unban("sshd", "203.0.113.9; reboot"); err == nil {
+		t.Error("非法 IP 应被拒")
+	}
+}
+
+// B12：解析 fail2ban.log 的封禁命中，IP 必须脱敏。
+func TestRecentBansParseAndMask(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fail2ban.log")
+	content := `2026-12-14 10:00:00,123 fail2ban.actions [1]: NOTICE  [sshd] Ban 203.0.113.9
+2026-12-14 10:00:01,123 fail2ban.actions [1]: NOTICE  [sshd] Restore Ban 203.0.113.10
+2026-12-14 10:00:02,123 fail2ban.actions [1]: NOTICE  [sshd] Unban 203.0.113.9
+随机噪声行
+2026-12-14 10:00:03,123 fail2ban.actions [1]: NOTICE  [nginx-secops-trap] Ban 2001:db8::1
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bans, err := RecentBans(path, 10)
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if len(bans) != 3 {
+		t.Fatalf("应解析出 3 条命中（Unban 与噪声行不算），实际 %d: %+v", len(bans), bans)
+	}
+	if bans[0].Jail != "sshd" || bans[0].IP != "203.0.113.x" {
+		t.Errorf("首条解析错误: %+v", bans[0])
+	}
+	if bans[2].IP != "2001:db8:****" {
+		t.Errorf("IPv6 脱敏错误: %+v", bans[2])
+	}
+	if strings.Contains(bans[0].IP, "203.0.113.9") {
+		t.Errorf("原始 IP 未脱敏: %+v", bans[0])
+	}
+
+	tail, err := RecentBans(path, 2)
+	if err != nil || len(tail) != 2 || tail[1].Jail != "nginx-secops-trap" {
+		t.Errorf("limit 生效错误: %+v, %v", tail, err)
+	}
+}
+
+func TestTailBytesDropsPartialFirstLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.log")
+	if err := os.WriteFile(path, []byte("aaaa\nbbbb\ncccc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := tailBytes(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "cccc\n" {
+		t.Errorf("tailBytes 应丢掉被截断的首行，得到 %q", string(b))
+	}
+	b, err = tailBytes(path, 1024)
+	if err != nil || string(b) != "aaaa\nbbbb\ncccc\n" {
+		t.Errorf("小文件应整份返回: %q, %v", string(b), err)
+	}
+}
+
+// DryRunTail 需要 fail2ban-regex；本机没装时跳过（CI/dev-122 上会真跑）。
+func TestDryRunTailIfAvailable(t *testing.T) {
+	if _, err := exec.LookPath("fail2ban-regex"); err != nil {
+		t.Skip("本机没有 fail2ban-regex")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "access.log")
+	line := `203.0.113.9 - - [14/Dec/2026:10:00:00 +0800] "GET /.env HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-` + "\n"
+	if err := os.WriteFile(logPath, []byte(line+line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	filter := filepath.Join(dir, "f.conf")
+	if err := os.WriteFile(filter, []byte(Filters()["nginx-secops-scan"]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := DryRunTail(logPath, filter, 0)
+	if err != nil {
+		t.Fatalf("DryRunTail 失败: %v", err)
+	}
+	if res.Matched != 2 {
+		t.Errorf("应命中 2 条，实际 %d", res.Matched)
 	}
 }
