@@ -70,6 +70,10 @@ func run(args []string) int {
 		return cmdAV(args[1:])
 	case "f2b":
 		return cmdF2B(args[1:])
+	case "scanwatch":
+		return cmdScanWatch(args[1:])
+	case "rdns":
+		return cmdRDNS(args[1:])
 	case "ai":
 		return cmdAI(args[1:])
 	case "audit":
@@ -110,6 +114,9 @@ func usage() {
                                 单次扫描并处置；命中后按配置即时告警
   av list | av restore ID [--force] | av purge ID --yes
   f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F\n  f2b unban <jail> <ip> --yes
+  scanwatch [--log L] [--follow] [--rdns]
+                                从 access log 识别疑似扫描/机器节奏，只输出事件（不封禁）
+  rdns <ip> [--ua UA]           爬虫 rDNS 正反查（verified/mismatch/unknown）
   ai draft --log-source S --log F [--hint T] [--lines N]
                                 生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）
   ai list | ai show ID           查看草案与干跑结果
