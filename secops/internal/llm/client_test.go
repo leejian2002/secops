@@ -420,6 +420,43 @@ func TestProbeAllowsEmptyContent(t *testing.T) {
 	}
 }
 
+// TestSparkThinkingDisabled 验证 spark-* 推理模型会显式关闭 thinking，
+// 避免长 prompt 下正文为空；普通 OpenAI 兼容模型不带该字段。
+func TestSparkThinkingDisabled(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{"spark-x2.6", true},
+		{"gpt-4o-mini", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			var gotBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&gotBody)
+				_, _ = w.Write([]byte(`{"model":"` + tc.model + `","choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}`))
+			}))
+			defer srv.Close()
+			c, err := NewClient(Options{Protocol: "openai", BaseURL: srv.URL + "/v1", Model: tc.model, Key: "k", Timeout: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Complete(context.Background(), "s", "u"); err != nil {
+				t.Fatal(err)
+			}
+			th, ok := gotBody["thinking"].(map[string]any)
+			if tc.want {
+				if !ok || th["type"] != "disabled" {
+					t.Fatalf("spark 模型应发送 thinking.type=disabled: %#v", gotBody)
+				}
+			} else if ok {
+				t.Fatalf("普通模型不应发送 thinking 字段: %#v", gotBody)
+			}
+		})
+	}
+}
+
 func TestNormalizeProtocolAliases(t *testing.T) {
 	for _, legacy := range []string{"", "openai", "spark", "custom"} {
 		if p, err := NormalizeProtocol(legacy); err != nil || p != ProtocolChat {

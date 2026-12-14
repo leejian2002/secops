@@ -409,12 +409,17 @@ func (c *Client) buildRequest(system, user string, maxTokens int) (requestEnvelo
 	return requestEnvelope{}, fmt.Errorf("%w: 不支持的协议 %q", ErrBadEndpoint, c.protocol)
 }
 
+type chatThinking struct {
+	Type string `json:"type"`
+}
+
 type chatRequest struct {
-	Model       string    `json:"model"`
-	Messages    []Message `json:"messages"`
-	MaxTokens   int       `json:"max_tokens,omitempty"`
-	Temperature float64   `json:"temperature,omitempty"`
-	Stream      bool      `json:"stream"`
+	Model       string        `json:"model"`
+	Messages    []Message     `json:"messages"`
+	MaxTokens   int           `json:"max_tokens,omitempty"`
+	Temperature float64       `json:"temperature,omitempty"`
+	Stream      bool          `json:"stream"`
+	Thinking    *chatThinking `json:"thinking,omitempty"`
 }
 
 func (c *Client) buildChat(system, user string, maxTokens int) requestEnvelope {
@@ -423,9 +428,16 @@ func (c *Client) buildChat(system, user string, maxTokens int) requestEnvelope {
 		msgs = append(msgs, Message{Role: "system", Content: system})
 	}
 	msgs = append(msgs, Message{Role: "user", Content: user})
+	req := chatRequest{Model: c.model, Messages: msgs, MaxTokens: maxTokens, Temperature: c.temperature, Stream: false}
+	// 星火 x 系列是推理模型：默认把输出额度花在 reasoning_content 上，
+	// 长 prompt 下常常正文为空（finish_reason=length）。规则生成必须拿到 JSON 正文，
+	// 因此对该系列显式关闭 thinking；其他 OpenAI 兼容模型不受影响。
+	if strings.HasPrefix(strings.ToLower(c.model), "spark-") {
+		req.Thinking = &chatThinking{Type: "disabled"}
+	}
 	return requestEnvelope{
 		url:  c.endpoint,
-		body: chatRequest{Model: c.model, Messages: msgs, MaxTokens: maxTokens, Temperature: c.temperature, Stream: false},
+		body: req,
 		headers: map[string]string{
 			"Authorization": "Bearer " + c.key,
 		},
