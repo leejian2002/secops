@@ -21,6 +21,7 @@ import (
 	"secops/internal/av"
 	"secops/internal/config"
 	"secops/internal/docker"
+	"secops/internal/f2b"
 	"secops/internal/fw"
 	"secops/internal/policy"
 	"secops/internal/rollback"
@@ -48,6 +49,9 @@ type Server struct {
 	// alertTestMu / alertTestAt 限流「告警渠道连通测试」，避免连点刷对方 SMTP/群
 	alertTestMu sync.Mutex
 	alertTestAt map[string]time.Time
+	// aiReadLog / aiDryRun 仅供测试注入（生产为 nil，走真实读文件与 fail2ban-regex）。
+	aiReadLog func(string, int64) ([]byte, bool, error)
+	aiDryRun  func(logPath, filterFile string) (f2b.DryRunResult, error)
 }
 
 // New 构造服务。
@@ -196,6 +200,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/settings/alert/test", s.auth(s.handleAlertTest))
 	mux.HandleFunc("/api/v1/ai/settings", s.auth(s.handleAISettings))
 	mux.HandleFunc("/api/v1/ai/test", s.auth(s.handleAITest))
+	mux.HandleFunc("/api/v1/ai/drafts", s.auth(s.handleAIDrafts))
+	mux.HandleFunc("/api/v1/ai/drafts/status", s.auth(s.handleAIDraftStatus))
+	mux.HandleFunc("/api/v1/ai/drafts/approve", s.auth(s.handleAIDraftApprove))
+	mux.HandleFunc("/api/v1/ai/drafts/promote", s.auth(s.handleAIDraftPromote))
 	mux.HandleFunc("/api/v1/reports", s.auth(s.handleReports))
 	mux.HandleFunc("/api/v1/reports/plan", s.auth(s.handleReportPlan))
 	mux.HandleFunc("/api/v1/reports/run", s.auth(s.handleReportRun))

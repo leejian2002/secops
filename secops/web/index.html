@@ -617,6 +617,34 @@
       保存后配置变更进审计，只记协议 / Base URL 主机名 / 请求路径 / 模型，不记 Key。
       「测试连接」只发一句“你好”（非流式、限制长度），不落库、不写业务数据；它只验证当前填写的上游是否可达。
     </p>
+    <h3 style="font-size:13px;margin:18px 0 8px">AI 规则草案（生成 → 干跑 → 通过 → 发布）</h3>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>生成草案</h3>
+        <label>日志源（来自 scanwatch 配置，可多选；也可在下面手填）</label>
+        <div id="aid-sources" class="msg" style="margin:4px 0 8px">（加载中…）</div>
+        <label>手填日志路径（逗号/换行分隔，必须在 /var/log/ 下）</label>
+        <textarea id="aid-manual" rows="2" placeholder="/var/log/nginx/access.log"></textarea>
+        <label>额外提示（可选，最多 2000 字符）</label>
+        <input type="text" id="aid-hint" placeholder="例如：只看 404 的 wp-login 探测">
+        <div class="row">
+          <button class="primary" id="aid-generate">生成草案</button>
+          <button id="aid-refresh">刷新列表</button>
+        </div>
+        <div class="row" style="margin-top:8px"><span id="aid-msg" class="msg"></span></div>
+      </div>
+      <div class="rptcard">
+        <h3>生成状态</h3>
+        <div id="aid-jobstate" class="msg">尚未生成</div>
+        <p style="color:var(--muted);margin:8px 0 0;font-size:12px">
+          生成走异步任务：读日志 → 脱敏后模板聚类采样 → 调模型 → fail2ban-regex 干跑（命中 0 条直接拒绝）。
+          只落草案，不会改动 fail2ban；「通过」进入 dummy 影子期，「发布」才会真正封禁，两者都要二次确认。
+        </p>
+      </div>
+    </div>
+    <h3 style="font-size:13px;margin:16px 0 8px">草案列表</h3>
+    <div id="aid-list" class="tablewrap" style="color:var(--muted)">（未加载）</div>
+    <div class="rptcard" id="aid-detail" style="display:none;margin-top:10px"></div>
   </section>
   </div>
 </details>
@@ -1780,6 +1808,12 @@ async function loadAISettings() {
   $('aistate').className = r.has_key ? 'ok' : 'warn';
   updateAIHint();
   refreshOverview();
+  loadAIDraftSources().catch(function () {});
+  loadAIDrafts().catch(function () {
+    const box = $('aid-list');
+    box.style.color = 'var(--muted)';
+    box.textContent = '草案列表加载失败（daemon 未启动？）';
+  });
 }
 
 $('ai-save').onclick = async () => {
@@ -1823,6 +1857,278 @@ $('ai-test').onclick = async () => {
   }
   btn.disabled = false;
 };
+
+// ---------- AI 规则草案：生成 → 干跑 → 通过 → 发布 ----------
+const AID_STATUS_LABEL = { pending: '待通过', shadow: '影子期', live: '已发布', rejected: '已拒绝' };
+let aidJobTimer = null;
+let aidCurrent = null;
+
+function aidStatusCls(st) {
+  if (st === 'pending') return 'warn';
+  if (st === 'shadow' || st === 'live') return 'ok';
+  if (st === 'rejected') return 'bad';
+  return '';
+}
+
+function aidKV(el, rows) {
+  el.className = 'kv';
+  el.textContent = '';
+  rows.forEach(function (row) {
+    const b = document.createElement('b'); b.textContent = row[0];
+    const v = document.createElement('div'); v.textContent = row[1];
+    if (row[2]) v.className = row[2];
+    el.appendChild(b); el.appendChild(v);
+  });
+}
+
+async function loadAIDraftSources() {
+  const box = $('aid-sources');
+  try {
+    const r = await api('/api/v1/scanwatch?n=1');
+    const logs = r.logs || [];
+    box.textContent = '';
+    if (!logs.length) { box.textContent = 'scanwatch 未配置日志路径，请使用下方手填'; return; }
+    logs.forEach(function (p) {
+      const lab = document.createElement('label');
+      lab.style.cssText = 'display:block;margin:2px 0';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.value = p; cb.checked = true;
+      cb.className = 'aid-src';
+      lab.appendChild(cb); lab.appendChild(document.createTextNode(' ' + p));
+      box.appendChild(lab);
+    });
+  } catch (e) {
+    box.textContent = 'scanwatch 日志源加载失败：' + e.message;
+  }
+}
+
+function aidSelectedSources() {
+  const out = [];
+  document.querySelectorAll('.aid-src').forEach(function (cb) {
+    if (cb.checked) out.push(cb.value);
+  });
+  splitLines($('aid-manual').value).forEach(function (p) {
+    if (out.indexOf(p) < 0) out.push(p);
+  });
+  return out;
+}
+
+async function loadAIDrafts() {
+  const r = await api('/api/v1/ai/drafts');
+  const box = $('aid-list');
+  box.textContent = '';
+  box.style.color = '';
+  const items = r.items || [];
+  if (!items.length) {
+    box.style.color = 'var(--muted)';
+    box.textContent = r.enabled ? '暂无草案：选日志源后点「生成草案」' : 'AI 未启用（config.json ai.enabled=true）';
+    return;
+  }
+  const t = document.createElement('table');
+  t.className = 'iptable f2btable';
+  const head = document.createElement('tr');
+  ['ID', '状态', '规则名', '干跑', '模型', '耗时/token', '创建时间', '操作'].forEach(function (h) {
+    const th = document.createElement('th');
+    th.textContent = h;
+    if (h === '操作') th.className = 'ops';
+    head.appendChild(th);
+  });
+  t.appendChild(head);
+  items.forEach(function (it) {
+    const tr = document.createElement('tr');
+    const gate = it.gate || {};
+    const model = (it.model || '-') + (it.provider ? ' @ ' + it.provider : '');
+    const used = it.total_tokens ? (it.total_tokens + ' token') : '未返回';
+    const cells = [
+      it.id, AID_STATUS_LABEL[it.status] || it.status, it.name || '-',
+      '命中 ' + (gate.matched || 0) + ' / 未命中 ' + (gate.missed || 0),
+      model, (it.duration_ms || 0) + ' ms · ' + used, fmtTime(it.created_at)
+    ];
+    cells.forEach(function (x, i) {
+      const td = document.createElement('td');
+      td.textContent = x;
+      if (i === 1) td.className = aidStatusCls(it.status);
+      tr.appendChild(td);
+    });
+    const ops = document.createElement('td');
+    ops.className = 'ops';
+    const view = document.createElement('button');
+    view.textContent = '查看';
+    view.onclick = function () { showAIDraft(it.id); };
+    ops.appendChild(view);
+    if (it.status === 'pending') {
+      const ok = document.createElement('button');
+      ok.textContent = '通过';
+      ok.onclick = function () { aidConfirmAction(it, 'approve'); };
+      ops.appendChild(ok);
+    } else if (it.status === 'shadow') {
+      const go = document.createElement('button');
+      go.textContent = '发布';
+      go.onclick = function () { aidConfirmAction(it, 'promote'); };
+      ops.appendChild(go);
+    }
+    tr.appendChild(ops);
+    t.appendChild(tr);
+  });
+  box.appendChild(t);
+}
+
+function showAIDraft(id, preload) {
+  const p = preload ? Promise.resolve({ record: preload }) : api('/api/v1/ai/drafts?id=' + encodeURIComponent(id));
+  p.then(function (r) { renderAIDraft(r.record); })
+    .catch(function (e) { setMsg('aid-msg', '详情加载失败：' + e.message, 'bad'); });
+}
+
+function renderAIDraft(rec) {
+  aidCurrent = rec;
+  const box = $('aid-detail');
+  box.style.display = '';
+  box.textContent = '';
+  const d = rec.draft || {};
+  const gate = rec.gate || {};
+
+  const h = document.createElement('h3');
+  h.textContent = '草案 ' + rec.id + ' · ' + (AID_STATUS_LABEL[rec.status] || rec.status);
+  box.appendChild(h);
+
+  const meta = document.createElement('div');
+  const tok = rec.total_tokens
+    ? ((rec.prompt_tokens || 0) + ' + ' + (rec.completion_tokens || 0) + ' = ' + rec.total_tokens)
+    : '上游未返回 usage';
+  aidKV(meta, [
+    ['规则名', d.name || '-'],
+    ['日志', (d.log_source || '-') + ' · ' + (d.log_path || '-')],
+    ['模型', (rec.model || '-') + (rec.provider ? ' @ ' + rec.provider : '') + ' · ' + (rec.duration_ms || 0) + ' ms'],
+    ['token', tok],
+    ['采样', '总 ' + (rec.total_lines || 0) + ' 行 / ' + (rec.cluster_total || 0) + ' 簇，取 top ' +
+      (rec.cluster_picked || 0) + '（' + (rec.sample_lines || 0) + ' 条代表行）'],
+    ['干跑', 'matched ' + (gate.matched || 0) + ' · missed ' + (gate.missed || 0) + (gate.passed ? '（通过）' : '（未通过）'),
+      gate.passed ? 'ok' : 'bad'],
+    ['jail', (d.jail ? ('重试 ' + d.jail.maxretry + ' / 窗口 ' + d.jail.findtime + 's / 封禁 ' + d.jail.bantime + 's' +
+      (d.jail.port ? ' / 端口 ' + d.jail.port : '')) : '-')]
+  ]);
+  box.appendChild(meta);
+
+  const risks = [];
+  (rec.warnings || []).forEach(function (w) { risks.push(w); });
+  risks.push('草案不会自动生效：通过 = dummy 影子期（只记录不封禁），发布 = nftables-multiport（真正封禁）');
+  risks.push('规则来自模型输出，请人工核对 failregex 与日志是否匹配；本工具不调用 fw apply');
+  const rk = document.createElement('div');
+  rk.className = 'msg warn';
+  rk.style.marginTop = '10px';
+  rk.textContent = '风险提示：' + risks.join('；');
+  box.appendChild(rk);
+
+  if (rec.error) {
+    const er = document.createElement('div');
+    er.className = 'msg bad';
+    er.style.marginTop = '6px';
+    er.textContent = '错误：' + rec.error;
+    box.appendChild(er);
+  }
+
+  function pre(title, text) {
+    if (!text) return;
+    const t = document.createElement('div');
+    t.style.cssText = 'font-size:12.5px;color:var(--muted);margin:10px 0 4px';
+    t.textContent = title;
+    const p = document.createElement('pre');
+    p.textContent = text;
+    box.appendChild(t); box.appendChild(p);
+  }
+  pre('filter（草案）', rec.filter_text);
+  pre('jail（影子期预览）', rec.jail_shadow);
+  pre('nft 侧说明（不会被执行）', rec.nft_preview);
+
+  const acts = document.createElement('div');
+  acts.className = 'row';
+  acts.style.marginTop = '10px';
+  if (rec.status === 'pending') {
+    const b = document.createElement('button');
+    b.className = 'primary';
+    b.textContent = '通过（dummy 影子期）';
+    b.onclick = function () { aidConfirmAction(rec, 'approve'); };
+    acts.appendChild(b);
+  } else if (rec.status === 'shadow') {
+    const b = document.createElement('button');
+    b.className = 'primary';
+    b.textContent = '发布（nftables-multiport）';
+    b.onclick = function () { aidConfirmAction(rec, 'promote'); };
+    acts.appendChild(b);
+  }
+  if (acts.children.length) box.appendChild(acts);
+}
+
+async function aidConfirmAction(rec, action) {
+  const approve = action === 'approve';
+  const first = approve
+    ? '通过草案 ' + rec.id + '？\n\n· 写入 fail2ban filter.d/jail.d，banaction=dummy（只记录、不封禁）\n· 不会调用 fw apply'
+    : '发布草案 ' + rec.id + '？\n\n· 切换为 banaction=nftables-multiport 并 reload fail2ban（真正封禁）\n· 发布前会再干跑复核一次';
+  if (!confirm(first)) return;
+  if (!confirm('二次确认：' + (approve ? '通过（影子期）' : '发布（正式封禁）') + ' ' + rec.id + '，确认执行？')) return;
+  try {
+    const r = await api('/api/v1/ai/drafts/' + action, {
+      method: 'POST', json: true, body: JSON.stringify({ id: rec.id, confirm: true })
+    });
+    setMsg('aid-msg', (approve ? '已通过（影子期）' : '已发布（正式封禁）') + '：' + r.record.id, 'ok');
+    renderAIDraft(r.record);
+    await loadAIDrafts();
+  } catch (e) {
+    setMsg('aid-msg', (approve ? '通过' : '发布') + '失败：' + e.message, 'bad');
+    loadAIDrafts().catch(function () {});
+  }
+}
+
+function pollAIDraftJob(id) {
+  if (aidJobTimer) { clearInterval(aidJobTimer); aidJobTimer = null; }
+  const st = $('aid-jobstate');
+  const tick = async function () {
+    try {
+      const r = await api('/api/v1/ai/drafts/status?id=' + encodeURIComponent(id));
+      const j = r.job;
+      if (!j) return;
+      if (j.status === 'running') {
+        st.textContent = '生成中：' + (j.progress || '调用模型…');
+        st.className = 'msg warn';
+        return;
+      }
+      if (aidJobTimer) { clearInterval(aidJobTimer); aidJobTimer = null; }
+      if (j.status === 'done' && j.result) {
+        const rec = j.result;
+        st.textContent = '已生成草案 ' + rec.id + '（' + (AID_STATUS_LABEL[rec.status] || rec.status) + '）';
+        st.className = 'msg ok';
+        renderAIDraft(rec);
+      } else {
+        st.textContent = '生成失败：' + (j.error || '未知错误');
+        st.className = 'msg bad';
+        if (j.result) renderAIDraft(j.result);
+      }
+      await loadAIDrafts().catch(function () {});
+    } catch (e) {
+      if (aidJobTimer) { clearInterval(aidJobTimer); aidJobTimer = null; }
+      st.textContent = '状态查询失败：' + e.message;
+      st.className = 'msg bad';
+    }
+  };
+  tick();
+  aidJobTimer = setInterval(tick, 1500);
+}
+
+$('aid-generate').onclick = () => withBusy($('aid-generate'), '提交中…', async () => {
+  const logs = aidSelectedSources();
+  if (!logs.length) { setMsg('aid-msg', '请至少选择一个日志源，或在下方手填 /var/log/ 下的路径', 'bad'); return; }
+  const r = await api('/api/v1/ai/drafts', {
+    method: 'POST', json: true,
+    body: JSON.stringify({ log_sources: logs, hint: $('aid-hint').value.trim() })
+  });
+  setMsg('aid-msg', '已提交后台生成（任务 ' + r.job.id + '）', 'ok');
+  $('aid-jobstate').textContent = '排队中…';
+  $('aid-jobstate').className = 'msg warn';
+  pollAIDraftJob(r.job.id);
+}).catch(e => setMsg('aid-msg', '生成失败：' + e.message, 'bad'));
+
+$('aid-refresh').onclick = () => withBusy($('aid-refresh'), '刷新中…', () => loadAIDrafts())
+  .catch(e => setMsg('aid-msg', '刷新失败：' + e.message, 'bad'));
 
 $('geo-save').onclick = async () => {  try {
     await api('/api/v1/geo/settings', { method: 'POST', json: true,

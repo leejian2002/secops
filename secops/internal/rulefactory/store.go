@@ -37,12 +37,16 @@ type Record struct {
 	Actor     string    `json:"actor"`
 	Status    string    `json:"status"`
 
-	Provider     string `json:"provider"` // endpoint host，绝不存完整 URL/key
-	Model        string `json:"model"`
-	DurationMS   int64  `json:"duration_ms"`
-	TotalLines   int    `json:"total_lines,omitempty"`
-	SampleLines  int    `json:"sample_lines"`
-	SampleSHA256 string `json:"sample_sha256"`
+	Provider   string `json:"provider"` // endpoint host，绝不存完整 URL/key
+	Model      string `json:"model"`
+	DurationMS int64  `json:"duration_ms"`
+	// token 用量（上游返回时才有；部分兼容服务不返回 usage）。
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
+	TotalTokens      int    `json:"total_tokens,omitempty"`
+	TotalLines       int    `json:"total_lines,omitempty"`
+	SampleLines      int    `json:"sample_lines"`
+	SampleSHA256     string `json:"sample_sha256"`
 	// 聚类统计：只保留脱敏模板与计数，不保留原始行。
 	ClusterTotal  int              `json:"cluster_total,omitempty"`
 	ClusterPicked int              `json:"cluster_picked,omitempty"`

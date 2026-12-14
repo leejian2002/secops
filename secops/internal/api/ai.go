@@ -29,6 +29,7 @@ import (
 )
 
 type aiSettingsView struct {
+	Enabled          bool     `json:"enabled"`
 	Protocol         string   `json:"protocol"`
 	BaseURL          string   `json:"base_url"`
 	BaseURLDefault   string   `json:"base_url_default"`
@@ -59,6 +60,7 @@ func aiKeySourceLabel(src string) string {
 
 func (s *Server) aiSettingsView() aiSettingsView {
 	v := aiSettingsView{
+		Enabled:        s.Cfg.AI.Enabled,
 		Protocol:       s.Cfg.AI.Protocol,
 		BaseURL:        s.Cfg.AI.BaseURL,
 		Models:         append([]string{}, s.Cfg.AI.Models...),

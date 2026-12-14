@@ -142,6 +142,9 @@ func Generate(ctx context.Context, opt Options, in Input) (Record, error) {
 	system, user := buildPrompt(in, sample)
 	res, err := opt.Client.Complete(ctx, system, user)
 	rec.DurationMS = res.Duration.Milliseconds()
+	rec.PromptTokens = res.Usage.PromptTokens
+	rec.CompletionTokens = res.Usage.CompletionTokens
+	rec.TotalTokens = res.Usage.TotalTokens
 	if err != nil {
 		rec.Status = StatusRejected
 		rec.Error = "模型调用失败: " + err.Error()
@@ -200,7 +203,7 @@ func Approve(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 	if rec.Status != StatusPending {
 		return rec, fmt.Errorf("草案状态为 %s，只有 pending 才能 approve", rec.Status)
 	}
-	if err := recheckGate(opt, &rec); err != nil {
+	if err := recheckGate(opt, &rec, "ai.approve"); err != nil {
 		return rec, err
 	}
 	if actor == "" {
@@ -246,6 +249,10 @@ func Promote(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 	if rec.Status != StatusShadow {
 		return rec, fmt.Errorf("草案状态为 %s，只有 shadow 才能 promote", rec.Status)
 	}
+	// promote 前必须再干跑一次：日志可能轮转/格式变化，也可能有人改过草案文件。
+	if err := recheckGate(opt, &rec, "ai.promote"); err != nil {
+		return rec, err
+	}
 	if actor == "" {
 		actor = opt.actor()
 	}
@@ -281,7 +288,7 @@ func Promote(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 	return rec, nil
 }
 
-func recheckGate(opt Options, rec *Record) error {
+func recheckGate(opt Options, rec *Record, action string) error {
 	if rec.DryRunLog == "" {
 		return fmt.Errorf("草案缺少干跑日志路径，拒绝在没有复核的情况下写入 fail2ban")
 	}
@@ -293,14 +300,14 @@ func recheckGate(opt Options, rec *Record) error {
 	if err != nil {
 		rec.Status = StatusRejected
 		rec.Error = "复核干跑失败: " + err.Error()
-		opt.auditNamed(*rec, opt.actor(), "ai.approve", "rejected")
+		opt.auditNamed(*rec, opt.actor(), action, "rejected")
 		_ = SaveRecord(opt.StateDir, *rec)
 		return fmt.Errorf("%s", rec.Error)
 	}
 	if gate.Matched == 0 {
 		rec.Status = StatusRejected
 		rec.Error = "复核干跑命中 0 条，拒绝写入"
-		opt.auditNamed(*rec, opt.actor(), "ai.approve", "rejected")
+		opt.auditNamed(*rec, opt.actor(), action, "rejected")
 		_ = SaveRecord(opt.StateDir, *rec)
 		return fmt.Errorf("%s", rec.Error)
 	}
