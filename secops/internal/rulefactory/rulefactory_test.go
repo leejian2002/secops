@@ -42,6 +42,22 @@ func TestParseValid(t *testing.T) {
 	}
 }
 
+func TestParseTrimsSurroundingWhitespace(t *testing.T) {
+	d := validDraft()
+	d.FailRegex = "  " + d.FailRegex + " \n"
+	d.DatePattern = " " + d.DatePattern + " "
+	d.LogPath = " " + d.LogPath + " "
+	b, _ := json.Marshal(d)
+	got, err := Parse(string(b))
+	if err != nil {
+		t.Fatalf("首尾空白应被规范化后通过: %v", err)
+	}
+	want := validDraft()
+	if got.FailRegex != want.FailRegex || got.DatePattern != want.DatePattern || got.LogPath != want.LogPath {
+		t.Fatalf("规范化结果不对: %+v", got)
+	}
+}
+
 func TestParseRejectsUnknownField(t *testing.T) {
 	b := []byte(`{
 		"kind":"fail2ban_filter","name":"secops-ai-x","log_source":"nginx",

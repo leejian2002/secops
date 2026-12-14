@@ -89,6 +89,14 @@ func Parse(raw string) (Draft, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return d, fmt.Errorf("模型输出包含多余内容（只接受单个 JSON 对象）")
 	}
+	// 模型常把 failregex/datepattern 写成带首尾空白的字符串（真机 spark-x2.6 复现）。
+	// 去首尾空白不改变匹配语义，且能恢复 ^ 锚定；内部换行/控制字符仍严格拒绝。
+	d.Name = strings.TrimSpace(d.Name)
+	d.LogSource = strings.TrimSpace(d.LogSource)
+	d.LogPath = strings.TrimSpace(d.LogPath)
+	d.FailRegex = strings.TrimSpace(d.FailRegex)
+	d.IgnoreRegex = strings.TrimSpace(d.IgnoreRegex)
+	d.DatePattern = strings.TrimSpace(d.DatePattern)
 	if err := d.Validate(); err != nil {
 		return d, err
 	}
