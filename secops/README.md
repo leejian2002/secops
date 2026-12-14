@@ -2158,6 +2158,75 @@ HTTP 200 掩盖了平台拒收。
 
 ---
 
+## 6.26 漏扫/爬虫识别 C 批 MVP：access log 聚合 + rDNS 正反查（2026-12-14）
+
+目标：把"疑似扫描/机器节奏"从 access log 里挖出来，并回答"这个自称爬虫的 IP 到底是不是"。
+本批**只产出事件与结论，不写防火墙、不调用 fail2ban**——封禁仍由 B 批的 jail 决定。
+
+### 6.26.1 C13：流式聚合器（`internal/scanwatch`）
+
+```bash
+secops scanwatch --log /var/log/nginx/access.secops.log --state /var/lib/secops/sw.offset.json
+secops scanwatch --log /var/log/nginx/access.secops.log --state ... --follow   # 常驻，5s 轮询
+```
+
+判定规则：
+- **疑似扫描**：5 分钟滑窗内同一 IP 请求总量 >30，且 4xx+5xx 占比 >80%；
+  事件带 2xx/3xx/4xx/5xx 计数与占比，便于人工复核（扫描器通常是 30 秒内几十个 404）。
+- **机器节奏**：相邻请求间隔的变异系数 CV ≤0.25（样本 ≥8）；同时输出分桶香农熵。
+  CV=0 表示完全等间隔，人不会这样点页面；但健康检查/监控探测也会命中，所以同样只产出事件。
+- 同 IP 同类型事件有 30 分钟静默期，避免刷屏；状态表上限 5 万 IP，超出淘汰最久未活动的。
+
+可靠性：
+- offset 持久化到 JSON 状态文件（原子写），重启不重复读；
+- 日志轮转两种都处理：文件变小（copytruncate）与 inode 变化（rename + 新建）都从头读；
+- 只取完整行，末尾半行留到下一轮拼接；单轮最多读 8 MiB，异常超长行直接丢弃；
+- 解析失败的行（多行日志、错误行）静默跳过，不中断。
+
+### 6.26.2 C14：rDNS 正反查（`internal/rdns`）
+
+```bash
+secops rdns 66.249.66.1 --ua "Googlebot/2.1"
+secops scanwatch --log ... --follow --rdns     # 事件附带 rdns 结论与 trust
+```
+
+算法：PTR 反查 → 必须命中官方后缀白名单（`.googlebot.com.`、`.google.com.`、
+`search.msn.com.`、`*.baidu.com.`）→ 再正查该 PTR，结果必须包含原 IP，才算 `verified`。
+近似域名（如 `evilgooglebot.com.`）不会因为字符串包含 `googlebot` 而通过。
+
+- 超时 2 秒；正向缓存 1 小时，失败/不匹配负缓存 5 分钟；缓存上限 4096 条。
+- 信任等级：`verified` / `mismatch`（UA 声称是爬虫但对不上）/ `unknown`。
+- **mismatch 只降权，不直接封禁**：UA 可伪造，善意爬虫也会触发阈值，策略留给上层。
+
+### 6.26.3 已验证（2026-12-14）
+
+- 单测（新增 `internal/scanwatch`、`internal/rdns`）：
+  - 阈值边界：31 条 404 触发、恰好 30 条不触发、4xx 占比低不触发；
+  - 滑窗修剪（10 分钟前的旧请求不会累计）、同类型事件静默期；
+  - 节奏：固定 500ms 间隔触发、人类式不规则间隔不触发；
+  - Tailer：增量读取、半行拼接、offset 持久化、truncate 与 rename 轮转；
+  - rDNS：真实 Googlebot 形态验证通过、伪造 PTR、近似域名不通过、超时降级、负缓存、UA 声明识别。
+- dev-122：40 行 1 秒间隔样本 → 先 `rhythm` 后 `scan`（总量到 31 时）；
+  同一命令再跑一次无输出（offset 生效）；追加 35 行后再次产出 `scan`；
+  `--rdns` 对 TEST-NET 地址反查失败时输出 `trust=unknown` 且退出码 0。
+- 本地真实 DNS：`66.249.66.1` + Googlebot UA → `verified`（PTR `crawl-66-249-66-1.googlebot.com.`，
+  正查含原 IP）；`8.8.8.8` + Googlebot UA → `mismatch`；`8.8.8.8` + 普通 UA → `unknown`。
+- `make check` 全绿。
+
+### 6.26.4 MVP 边界（明确不做/未做）
+
+- 聚合状态在内存：`--follow` 常驻时滑窗才连续；一次性运行只覆盖本次读到的日志段
+  （offset 持久化保证"不重复读"，不保证"跨进程窗口"）。
+- 尚未接入 daemon、告警通道与管理台页面；事件只写 stdout（每行一个 JSON）。
+  需要常驻时先用 systemd/supervisor 跑 `--follow`，输出接日志采集。
+- 只支持 nginx `log_format secops` 或 combined 单行格式；`*.gz` 归档日志不读。
+- rDNS 需要出站 DNS：dev-122 出站 DNS 受限，实测降级为 `unknown`（不阻塞、不报错）；
+  真实爬虫验证路径由本地真实 DNS 与单测覆盖。
+- CDN/反代未还原真实 IP 时，这里聚合同样看到回源地址（与 6.24 的 `real_ip` 警告同一前提）。
+- mismatch 目前只标注，不参与阈值调整；"是否据此放宽/收紧"留给后续批次。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -2170,6 +2239,8 @@ go test ./internal/docker -v                 # docker ps 端口映射解析、�
 go test ./internal/av -v                     # 隔离-还原往返、系统路径保护、安装计划、增量游标、告警通道
 go test ./internal/f2b -v                    # 11 个 jail 模板、自建 filter、一键安装计划（六家族）、失败诊断
                                             # 含 filter 与 deploy 一致性、ignoreip 校验、UA 名单对齐、real_ip 检测
+go test ./internal/scanwatch -v              # 滑窗阈值/节奏 CV、offset 持久化、日志轮转、半行拼接
+go test ./internal/rdns -v                   # PTR 白名单+正查、伪造 PTR、超时降级、负缓存、UA 声明
 go test ./internal/av -run 'TestPlanDue|TestCollectFiles|TestSendAlert' -v
 go test ./internal/scansched -v              # "HH:MM" / "SUN 03:00" 的 Latest/Next
 go test ./internal/audit -v                  # 哈希链篡改检测
