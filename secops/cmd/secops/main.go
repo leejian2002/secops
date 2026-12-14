@@ -1208,17 +1208,25 @@ func f2bRender(args []string) int {
 	out := fs.String("out", "", "写入文件；为空则打印")
 	ignoreIP := fs.String("ignoreip", "", "永不封禁的地址（空格分隔的 IP/CIDR；留空用本机+私网默认值）")
 	shadow := fs.Bool("shadow", false, "影子期：banaction=dummy，只记录不真封")
+	// Go 的 flag 包遇到第一个非 flag 参数就停止解析，而本命令习惯写成
+	// `f2b render <模板名> --out F`；先把模板名摘出来，两种顺序都支持。
+	name := ""
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name, args = args[0], args[1:]
+	}
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	rest := fs.Args()
-	if len(rest) != 1 {
-		fmt.Fprintln(os.Stderr, "用法: secops f2b render <模板名> [--out F] [--ignoreip '127.0.0.1/8 ::1 10.0.0.0/8'] [--shadow]")
-		return 2
+	if name == "" {
+		if fs.NArg() != 1 {
+			fmt.Fprintln(os.Stderr, "用法: secops f2b render <模板名> [--out F] [--ignoreip '127.0.0.1/8 ::1 10.0.0.0/8'] [--shadow]")
+			return 2
+		}
+		name = fs.Arg(0)
 	}
-	p, ok := f2b.Templates()[rest[0]]
+	p, ok := f2b.Templates()[name]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知模板 %q\n", rest[0])
+		fmt.Fprintf(os.Stderr, "未知模板 %q\n", name)
 		return 2
 	}
 	if *ignoreIP != "" {
