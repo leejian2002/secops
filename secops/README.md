@@ -2097,6 +2097,67 @@ HTTP 200 掩盖了平台拒收。
 
 ---
 
+## 6.25 漏扫/爬虫识别加固 B 批：启用闸门、解封、命中回放（2026-12-14）
+
+### 6.25.1 问题
+
+- 模板「启用」以前只写文件 + reload，不管规则在真实日志上有没有命中：命中 0 条的规则
+  上线后永远不封，却让人以为已经在防护。
+- 封禁只能看不能解：误封探针/爬虫要上服务器手敲 `fail2ban-client`。
+- `fail2ban.log` 里谁被什么时候封过没人能看见，管理台只有"当前封禁"列表。
+- 安装自检只说"服务在跑、`-t` 通过"，不确认封禁规则最终落到哪个表。
+- 11 个模板里只有 3 条自建规则显式写了 `nftables-multiport`，其余走发行版默认，
+  可能出现"一半规则在 nft、一半在 iptables"。
+
+### 6.25.2 改动
+
+**启用前闸门（B9）**
+- 启用（`enabled=true`）前用 `fail2ban-regex` 回放日志末尾 2 MiB（`f2b.DryRunTail`，
+  避免整份大日志把管理台卡几分钟）：命中 0 条 → 400 拒绝；回放失败（日志不存在/无权限）
+  也拒绝，并写审计（`stage=dryrun`）。
+- 预览（`dry_run`）同时返回 `regex: {matched, missed}`，页面预览框第一行显示回放命中数。
+- 回放用的自建 filter 先写 `/tmp` 临时文件、返回前删除，不落 `/etc/fail2ban`。
+
+**解封（B10）**
+- `POST /api/v1/f2b/unban {jail, ip, confirm}` → `fail2ban-client set <jail> unbanip <ip>`；
+  jail 名与 IP 都严格校验（挡命令行注入），审计写 `f2b.unban`。
+- CLI `secops f2b unban <jail> <ip> --yes`；不带 `--yes` 只打印将执行的命令。
+- 管理台「运行状态」里每个封禁 IP 变成「IP 解封」按钮，点击后自动刷新。
+
+**nft 表自检（B11）**
+- 11 个模板全部显式 `banaction = nftables-multiport`；安装结果新增 `f2b_nft_tables`
+  （`nft list tables` 里的 `f2b-*`），页面安装摘要显示个数。
+- 空列表只说明"还没有发生封禁"，安装结果里写成提示而不是失败。
+- 与 `inet secops` 的关系：fail2ban 用 `table inet f2b-table`，secops 用自己的 `inet secops`，
+  互不 flush、互不覆盖。
+
+**最近命中（B12）**
+- `f2b.RecentBans`：读 `fail2ban.log` 末尾 1 MiB，解析 `NOTICE [jail] Ban <ip>`
+  （含 `Restore Ban`），返回时间/jail/IP；IPv4 脱敏为 `a.b.c.x`，IPv6 只留前两段。
+- 页面新增「最近命中（IP 已脱敏）」表格；日志读不到只显示错误文案，不影响其他状态。
+- 新配置项 `f2b.log_path`（默认 `/var/log/fail2ban.log`）。
+
+### 6.25.3 已验证（dev-122，2026-12-14）
+
+- `make check` 全绿（gofmt / vet / `go test -race ./...`）。
+- 启用闸门：日志不存在时启用 `nginx-secops-scan` → 400 + 「启用前回放失败…no such file」；
+  写入 3 行样本（2 条命中）后预览返回 `matched=2, missed=1`，再启用 → `-t` 通过、reload 成功、
+  `Jail list` 出现；停用后消失。
+- 解封：手工 `fail2ban-client set sshd banip 203.0.113.250` 后调 API → 200，
+  `Banned IP list` 变空；CLI 不带 `--yes` 只打印命令。
+- 最近命中：真实 `fail2ban.log` 解析出 `{"time":"2026-12-14 15:10:22","jail":"sshd","ip":"203.0.113.x"}`；
+  `nft list tables` 检测到 `table inet f2b-table`。
+- 浏览器（临时实例 + 临时账号 + 本地隧道，验证后已停实例、删账号）：影子期勾选框可见；
+  「最近命中」两行均为 `203.0.113.x`；sshd 行的「203.0.113.251 解封」点击后封禁数 1→0、
+  按钮变「（无）」，无 JS 报错。
+- 期间发现并修复：`fail2ban.log` 前缀会用空格把模块名补齐（`fail2ban.actions        [3472]:`），
+  原正则写死单空格导致一条都解析不到；改为 `\s+` 并补了带真实空格的样本单测。
+
+**未验证 / 边界**：解封只对 `fail2ban-client` 可用的环境生效；`Restore Ban` 在服务重启后可能
+重复计入「最近命中」（按日志行计、不去重）；未在 firewalld 环境验证 nft 表自检。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash

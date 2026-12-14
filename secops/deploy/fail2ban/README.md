@@ -70,6 +70,8 @@ grep -rn 'set_real_ip_from\|real_ip_header' /etc/nginx/
 
 1. 先干跑：`secops f2b dryrun --log /var/log/auth.log --filter sshd`
    - 命中 0 条 → **禁止上线**（说明 filter 与日志格式不匹配，上线只会白跑）
+   - 管理台「启用」已内置同一道闸门：用 `fail2ban-regex` 回放日志末尾 2 MiB，命中 0 或
+     日志读不到都会直接拒绝，预览框会显示"回放命中 N 条"
 2. 只在 `jail.d/` 放 `.local` 文件，避免覆盖发行版自带的 `jail.conf`
 3. 先影子期（只记录不封）再真封：**影子期要用 `banaction = dummy`**
    （管理台勾「影子期」等价于它）。`action_mwl` 不是"只记录"——它照样会真封，
@@ -80,3 +82,18 @@ grep -rn 'set_real_ip_from\|real_ip_header' /etc/nginx/
 5. 排查"封了没生效"先确认 iptables 后端：`iptables --version` 输出 `legacy` 时，
    `nftables-multiport` 的规则在 nft 表 `f2b-*` 里，`iptables -L -n` 看不到，
    要用 `nft list ruleset` 查。它与 secops 自己的 `inet secops` 表互不覆盖。
+
+## 解封与命中复盘
+
+误封（探针、合作方爬虫）不必上服务器翻命令：
+
+```bash
+secops f2b status                              # 看各 jail 当前封禁
+secops f2b unban sshd 203.0.113.9 --yes        # 不带 --yes 只打印将执行的命令
+```
+
+管理台「运行状态」里每个封禁 IP 都能直接点「解封」，审计记 `f2b.unban`；
+「最近命中」表格从 `fail2ban.log` 末尾解析封禁记录（时间 / jail / 脱敏 IP），
+用来判断影子期是否真的在命中、以及要不要放宽阈值。
+
+`f2b.log_path` 可改（默认 `/var/log/fail2ban.log`）；日志被轮转后只显示当前文件里的记录。
