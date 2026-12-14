@@ -35,7 +35,11 @@ type Params struct {
 	// IgnoreIP 是永不封禁的地址（空格/逗号分隔的 IP 或 CIDR）。
 	// 留空时按 DefaultIgnoreIP 渲染（本机回环 + 私网），避免把内网探针/网关封掉。
 	IgnoreIP string `json:"ignoreip,omitempty"`
-	Enabled  bool   `json:"enabled"`
+	// Backend 是日志读取方式；留空沿用 fail2ban 全局默认。
+	// Debian/Ubuntu 的 defaults-debian.conf 会把默认设成 systemd，此时 logpath
+	// 完全不生效（只读 journal）。按文件日志生成的 jail 必须显式 backend=polling。
+	Backend string `json:"backend,omitempty"`
+	Enabled bool   `json:"enabled"`
 	// Desc 是给管理台看的一句用途说明：具体到"看哪份日志、命中什么行为"，
 	// 不写"安全防护"这类空话。不参与渲染，只随模板列表回显。
 	Desc string `json:"desc,omitempty"`
@@ -48,6 +52,9 @@ type Params struct {
 const DefaultIgnoreIP = "127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10"
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+// backendRe 限定 backend 取值（fail2ban 支持 auto/polling/systemd/pyinotify/gamin）。
+var backendRe = regexp.MustCompile(`^(auto|polling|systemd|pyinotify|gamin)$`)
 
 // RequiresIgnoreIP 标记"按 UA 封禁、误封代价高"的规则：必须由使用者显式确认放行清单。
 func RequiresIgnoreIP(name string) bool {
@@ -97,6 +104,10 @@ func (p Params) Validate() error {
 			return err
 		}
 	}
+	// backend 直接进 jail 配置的值位置，只允许 fail2ban 认识的几种取值。
+	if p.Backend != "" && !backendRe.MatchString(p.Backend) {
+		return fmt.Errorf("backend 非法（只允许 auto/polling/systemd/pyinotify/gamin）: %q", p.Backend)
+	}
 	if p.Enabled && RequiresIgnoreIP(p.Name) && strings.TrimSpace(p.IgnoreIP) == "" {
 		return fmt.Errorf("%s 按 UA 封禁、误封监控探针代价高：启用前必须显式设置 ignoreip（建议 %s）", p.Name, DefaultIgnoreIP)
 	}
@@ -112,6 +123,9 @@ logpath  = {{ .P.LogPath }}
 maxretry = {{ .P.MaxRetry }}
 findtime = {{ .P.FindTime }}
 bantime  = {{ .P.BanTime }}
+{{- if .P.Backend }}
+backend  = {{ .P.Backend }}
+{{- end }}
 {{- if .P.IgnoreIP }}
 ignoreip = {{ .P.IgnoreIP }}
 {{- end }}
@@ -522,7 +536,15 @@ func Apply(p Params, o ApplyOptions) (ApplyResult, error) {
 	if !o.Reload {
 		return res, nil
 	}
-	out, err = client("reload")
+	// 只重启这一个 jail：fail2ban 1.0.x 的 `reload` 在 banaction 变化时
+	// 会留下"没有 action"的 jail（实测 1.0.2：`get <jail> actions` 为空，
+	// 之后 Ban 只记账、nft 里没有地址，属于静默失效）。`restart <jail>`
+	// 会真正按新配置重建 action（含把当前封禁恢复到 nft）。
+	out, err = client("restart", p.Name)
+	if err != nil {
+		// 新建的 jail 还没在运行，restart 会报错；退回整体 reload。
+		out, err = client("reload")
+	}
 	if err != nil {
 		// 文件本身已通过 -t；reload 失败通常是服务没跑。保留文件，交给运维启动后生效。
 		res.Output = strings.TrimSpace(res.Output + "\n" + out)

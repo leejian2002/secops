@@ -377,6 +377,35 @@ func TestGenerateClusterPromptAndAudit(t *testing.T) {
 	}
 }
 
+// TestJailRenderShadowAndLive：影子期/正式期的 jail 预览必须与真实写入一致：
+// 影子期 dummy 不封禁、正式期 nftables-multiport，且都显式按文件读日志
+// （Debian 全局 backend=systemd 会忽略 logpath）。
+func TestJailRenderShadowAndLive(t *testing.T) {
+	d := validDraft()
+	shadow, err := RenderJail(d, BanActionShadow, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("影子期 jail 渲染失败: %v", err)
+	}
+	live, err := RenderJail(d, BanActionLive, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("正式期 jail 渲染失败: %v", err)
+	}
+	for _, c := range []struct {
+		text   string
+		action string
+	}{{shadow, BanActionShadow}, {live, BanActionLive}} {
+		if !strings.Contains(c.text, "banaction = "+c.action) {
+			t.Errorf("jail 未写入 banaction=%s:\n%s", c.action, c.text)
+		}
+		if !strings.Contains(c.text, "backend  = "+BanBackend) {
+			t.Errorf("jail 未显式设置 backend=%s（Debian 会忽略 logpath）:\n%s", BanBackend, c.text)
+		}
+		if !strings.Contains(c.text, "logpath  = "+d.LogPath) {
+			t.Errorf("jail 未写入 logpath:\n%s", c.text)
+		}
+	}
+}
+
 func generateWithServer(t *testing.T, url string) (Record, error) {
 	t.Helper()
 	client, err := llm.New(url, "stub", "key", time.Second, 256)

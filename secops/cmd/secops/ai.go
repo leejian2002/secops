@@ -224,13 +224,27 @@ func aiPromote(args []string) int {
 	return aiConfirm(args, "promote")
 }
 
+// splitFlags 允许 --yes 写在草案 ID 之后（flag 包遇到位置参数即停止解析，
+// 而提示语里给的是 "secops ai approve <id> --yes"）。
+func splitFlags(args []string) (flags, rest []string) {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return flags, rest
+}
+
 func aiConfirm(args []string, action string) int {
 	fs, cp, root := newFS("ai " + action)
 	yes := fs.Bool("yes", false, "确认执行（必须显式给出）")
-	if err := fs.Parse(args); err != nil {
+	flags, rest := splitFlags(args)
+	if err := fs.Parse(flags); err != nil {
 		return 2
 	}
-	id, err := oneID(fs.Args())
+	id, err := oneID(rest)
 	if err != nil {
 		return die(err)
 	}

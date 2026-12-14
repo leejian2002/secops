@@ -14,6 +14,12 @@ import (
 const (
 	BanActionShadow = "dummy"
 	BanActionLive   = "nftables-multiport"
+	// BanBackend 显式按文件读取日志。
+	//
+	// Debian/Ubuntu 的 defaults-debian.conf 把全局 backend 设成 systemd，
+	// 此时 jail 的 logpath 完全不生效（只读 journal），AI 工厂按文件日志生成的
+	// 规则会永远命中 0 条。这里固定 polling，保证 logpath 真的被读。
+	BanBackend = "polling"
 )
 
 // RenderFilter 渲染 fail2ban filter.d/<name>.conf 的内容。
@@ -41,7 +47,7 @@ func RenderJail(d Draft, banAction string, now time.Time) (string, error) {
 	return f2b.Render(f2b.Params{
 		Name: d.Name, Filter: d.Name, LogPath: d.LogPath,
 		MaxRetry: d.Jail.MaxRetry, FindTime: d.Jail.FindTime, BanTime: d.Jail.BanTime,
-		Port: d.Jail.Port, Action: banAction, Enabled: true,
+		Port: d.Jail.Port, Action: banAction, Backend: BanBackend, Enabled: true,
 	}, now.UTC().Format(time.RFC3339))
 }
 

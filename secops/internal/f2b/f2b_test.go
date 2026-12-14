@@ -465,6 +465,36 @@ func TestBadbotRequiresExplicitIgnoreIP(t *testing.T) {
 	}
 }
 
+// TestBackendRender：Debian 把全局 backend 设成 systemd 时 logpath 不生效，
+// 按文件日志生成的 jail 必须能显式写 backend=polling；非法取值必须拒绝。
+func TestBackendRender(t *testing.T) {
+	p := Templates()["nginx-secops-scan"]
+	p.Backend = ""
+	out, err := Render(p, "2026-12-14T00:00:00Z")
+	if err != nil {
+		t.Fatalf("Render 失败: %v", err)
+	}
+	if strings.Contains(out, "backend") {
+		t.Errorf("未设置 Backend 时不应渲染该行:\n%s", out)
+	}
+
+	p.Backend = "polling"
+	out, err = Render(p, "2026-12-14T00:00:00Z")
+	if err != nil {
+		t.Fatalf("Render 失败: %v", err)
+	}
+	if !strings.Contains(out, "backend  = polling") {
+		t.Errorf("未渲染 backend = polling:\n%s", out)
+	}
+
+	for _, bad := range []string{"systemd\n[sshd]", "polling; rm -rf /", "Polling"} {
+		p.Backend = bad
+		if err := p.Validate(); err == nil {
+			t.Errorf("非法 backend %q 应被拒", bad)
+		}
+	}
+}
+
 func TestDetectRealIP(t *testing.T) {
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "nginx.conf")

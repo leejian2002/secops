@@ -213,7 +213,7 @@ func Approve(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 		Name: rec.Draft.Name, Filter: rec.Draft.Name, LogPath: rec.Draft.LogPath,
 		MaxRetry: rec.Draft.Jail.MaxRetry, FindTime: rec.Draft.Jail.FindTime,
 		BanTime: rec.Draft.Jail.BanTime, Port: rec.Draft.Jail.Port,
-		Action: BanActionShadow, Enabled: true,
+		Action: BanActionShadow, Backend: BanBackend, Enabled: true,
 	}, f2b.ApplyOptions{
 		FilterDir:  cfg.F2B.FilterDir,
 		JailDir:    cfg.F2B.JailDir,
@@ -260,7 +260,7 @@ func Promote(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 		Name: rec.Draft.Name, Filter: rec.Draft.Name, LogPath: rec.Draft.LogPath,
 		MaxRetry: rec.Draft.Jail.MaxRetry, FindTime: rec.Draft.Jail.FindTime,
 		BanTime: rec.Draft.Jail.BanTime, Port: rec.Draft.Jail.Port,
-		Action: BanActionLive, Enabled: true,
+		Action: BanActionLive, Backend: BanBackend, Enabled: true,
 	}, f2b.ApplyOptions{
 		FilterDir:  cfg.F2B.FilterDir,
 		JailDir:    cfg.F2B.JailDir,

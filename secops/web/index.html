@@ -2063,7 +2063,7 @@ async function aidConfirmAction(rec, action) {
   const approve = action === 'approve';
   const first = approve
     ? '通过草案 ' + rec.id + '？\n\n· 写入 fail2ban filter.d/jail.d，banaction=dummy（只记录、不封禁）\n· 不会调用 fw apply'
-    : '发布草案 ' + rec.id + '？\n\n· 切换为 banaction=nftables-multiport 并 reload fail2ban（真正封禁）\n· 发布前会再干跑复核一次';
+    : '发布草案 ' + rec.id + '？\n\n· 切换为 banaction=nftables-multiport 并重启该 jail（真正封禁）\n· 发布前会再干跑复核一次';
   if (!confirm(first)) return;
   if (!confirm('二次确认：' + (approve ? '通过（影子期）' : '发布（正式封禁）') + ' ' + rec.id + '，确认执行？')) return;
   try {
