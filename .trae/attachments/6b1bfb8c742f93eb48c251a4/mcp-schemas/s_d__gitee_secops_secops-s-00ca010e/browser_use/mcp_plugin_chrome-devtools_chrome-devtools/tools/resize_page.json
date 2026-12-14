@@ -1,0 +1,28 @@
+{
+  "name": "resize_page",
+  "description": "Requests the specified page dimensions. Chrome may enforce a minimum window size, so the resulting page dimensions can differ from the requested values.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "width": {
+        "type": "integer",
+        "maximum": 9007199254740991,
+        "description": "Page width"
+      },
+      "height": {
+        "type": "integer",
+        "maximum": 9007199254740991,
+        "description": "Page height"
+      }
+    },
+    "required": [
+      "pageId",
+      "width",
+      "height"
+    ]
+  }
+}

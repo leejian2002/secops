@@ -369,9 +369,9 @@ func atoi(s string) int {
 
 // DryRunResult 是规则干跑的结果。
 type DryRunResult struct {
-	Matched int `json:"matched"`
-	Missed  int `json:"missed"`
-	Raw     string
+	Matched int    `json:"matched"`
+	Missed  int    `json:"missed"`
+	Raw     string `json:"raw,omitempty"`
 }
 
 // DryRun 用 fail2ban-regex 在真实日志上回放规则，统计命中。
@@ -641,7 +641,9 @@ type BanEvent struct {
 	IP   string `json:"ip"`
 }
 
-var banLineRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \S+ \[\d+\]: NOTICE\s+\[([^\]]+)\] (?:Restore )?Ban (\S+)`)
+// fail2ban 的日志前缀会用空格把模块名补齐（"fail2ban.actions        [3472]:"），
+// 所以这里一律用 \s+，不能写死单个空格。
+var banLineRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \S+\s+\[\d+\]: NOTICE\s+\[([^\]]+)\] (?:Restore )?Ban (\S+)`)
 
 // RecentBans 读 fail2ban.log 末尾，返回最近 limit 次封禁（IP 已脱敏）。
 func RecentBans(path string, limit int) ([]BanEvent, error) {

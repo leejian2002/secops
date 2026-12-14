@@ -1,0 +1,52 @@
+{
+  "name": "navigate_page",
+  "description": "Go to a URL, or back, forward, or reload. Use project URL if not specified otherwise.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "type": {
+        "description": "Navigate the page by URL, back or forward in history, or reload.",
+        "type": "string",
+        "enum": [
+          "url",
+          "back",
+          "forward",
+          "reload"
+        ]
+      },
+      "url": {
+        "description": "Target URL (only type=url)",
+        "type": "string"
+      },
+      "ignoreCache": {
+        "description": "Whether to ignore cache on reload.",
+        "type": "boolean"
+      },
+      "handleBeforeUnload": {
+        "description": "Whether to auto accept or beforeunload dialogs triggered by this navigation. Default is accept.",
+        "type": "string",
+        "enum": [
+          "accept",
+          "dismiss"
+        ]
+      },
+      "initScript": {
+        "description": "A JavaScript script to be executed on each new document before any other scripts for the next navigation.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Maximum wait time in milliseconds. If set to 0, the default timeout will be used.",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}

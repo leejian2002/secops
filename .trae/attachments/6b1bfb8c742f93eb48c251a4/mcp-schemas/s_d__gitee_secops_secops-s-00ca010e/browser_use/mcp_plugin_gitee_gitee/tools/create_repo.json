@@ -1,0 +1,56 @@
+{
+  "name": "create_repo",
+  "description": "Create a repository (user, org, or enterprise)",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "auto_init": {
+        "default": false,
+        "description": "Whether to initialize the repository with a README file",
+        "type": "boolean"
+      },
+      "description": {
+        "description": "Repository description",
+        "type": "string"
+      },
+      "enterprise": {
+        "description": "Enterprise path (required when owner_type is enterprise)",
+        "type": "string"
+      },
+      "homepage": {
+        "description": "Repository homepage",
+        "type": "string"
+      },
+      "name": {
+        "description": "Repository name",
+        "type": "string"
+      },
+      "org": {
+        "description": "Organization path (required when owner_type is org)",
+        "type": "string"
+      },
+      "owner_type": {
+        "description": "Owner type: user (personal), org (organization), or enterprise",
+        "enum": [
+          "user",
+          "org",
+          "enterprise"
+        ],
+        "type": "string"
+      },
+      "path": {
+        "description": "Repository path (for customization)",
+        "type": "string"
+      },
+      "private": {
+        "default": true,
+        "description": "Whether the repository is private",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "owner_type",
+      "name"
+    ]
+  }
+}

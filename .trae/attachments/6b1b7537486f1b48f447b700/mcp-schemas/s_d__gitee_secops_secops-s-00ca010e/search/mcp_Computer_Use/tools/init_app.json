@@ -1,0 +1,60 @@
+{
+  "name": "init_app",
+  "description": "Find a specific Windows app, optionally start it once, and return the first usable state. If a choice is needed, inspect the returned candidates or directory. Use get_app_state directly for a known target.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "app": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Exact application name, catalog app_id, verified absolute executable path, or AUMID."
+      },
+      "launchIfMissing": {
+        "description": "Launch a uniquely identified missing app once. Defaults to true.",
+        "type": "boolean"
+      },
+      "windowTitle": {
+        "description": "Exact title of a window of this app. Ambiguity is returned for selection.",
+        "type": "string",
+        "minLength": 1
+      },
+      "disableScreenshot": {
+        "description": "Defaults to true for a UI tree only. Set false to request a screenshot with the tree.",
+        "type": "boolean"
+      },
+      "disableDiff": {
+        "description": "Defaults to true for a full UI tree. Set false to reuse the previous tree for this app/window.",
+        "type": "boolean"
+      },
+      "max_depths": {
+        "description": "Limit accessibility tree depth, as in get_app_state.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "coordinate_space": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Width of the custom screenshot-relative coordinate space."
+          },
+          "height": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Height of the custom screenshot-relative coordinate space."
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ],
+        "description": "Coordinate space of the supplied coordinates, not the physical image size. Pass explicitly for fixed-space model coordinates (e.g. width=1000, height=1000 for a 0-999 model). Overrides model metadata and server configuration. If omitted, valid model metadata or the configured legacy default applies."
+      }
+    },
+    "required": [
+      "app"
+    ]
+  }
+}

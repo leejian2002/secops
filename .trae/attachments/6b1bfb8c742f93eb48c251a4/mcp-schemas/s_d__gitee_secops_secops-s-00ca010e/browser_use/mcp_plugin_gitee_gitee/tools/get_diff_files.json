@@ -1,0 +1,26 @@
+{
+  "name": "get_diff_files",
+  "description": "Get a pull request diff files",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "number": {
+        "description": "The number of the pull request, must be an integer, not a float",
+        "type": "number"
+      },
+      "owner": {
+        "description": "The space address to which the repository belongs (the address path of the enterprise, organization or individual)",
+        "type": "string"
+      },
+      "repo": {
+        "description": "The path of the repository",
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo",
+      "number"
+    ]
+  }
+}

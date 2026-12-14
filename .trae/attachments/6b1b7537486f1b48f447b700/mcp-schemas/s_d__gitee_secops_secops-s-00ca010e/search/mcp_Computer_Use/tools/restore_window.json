@@ -1,0 +1,37 @@
+{
+  "name": "restore_window",
+  "description": "Restore an exact Windows Cua window without requiring a usable UI tree. First call phase=prepare with pid and windowId to obtain a read-only, session-owned recovery_id. Then call phase=restore with the same target, recovery_id and foreground=true only when activation is acceptable. The credential is single-use. Restoration requests normal window state once; no click, key or fallback. It does not reposition off-screen normal windows or promise foreground activation. Call get_app_state after restoration before input. Do not batch this operation or retry an unconfirmed result automatically.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "type": "integer",
+        "maximum": 2147483647
+      },
+      "windowId": {
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "phase": {
+        "type": "string",
+        "enum": [
+          "prepare",
+          "restore"
+        ]
+      },
+      "recovery_id": {
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "foreground": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pid",
+      "windowId",
+      "phase"
+    ]
+  }
+}

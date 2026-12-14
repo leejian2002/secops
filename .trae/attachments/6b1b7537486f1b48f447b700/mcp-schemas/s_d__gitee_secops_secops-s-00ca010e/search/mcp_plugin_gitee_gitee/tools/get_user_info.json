@@ -1,0 +1,8 @@
+{
+  "name": "get_user_info",
+  "description": "This is a tool from the gitee MCP server.\nGet information about the authenticated user",
+  "arguments": {
+    "type": "object",
+    "properties": {}
+  }
+}

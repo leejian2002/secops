@@ -1,0 +1,48 @@
+{
+  "name": "take_screenshot",
+  "description": "Take a screenshot of the page or element.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "format": {
+        "default": "png",
+        "description": "Type of format to save the screenshot as. Default is \"png\"",
+        "type": "string",
+        "enum": [
+          "png",
+          "jpeg",
+          "webp"
+        ]
+      },
+      "quality": {
+        "description": "Compression quality for JPEG and WebP formats (0-100). Higher values mean better quality but larger file sizes. Ignored for PNG format.",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 100
+      },
+      "uid": {
+        "description": "The uid of an element on the page from the page content snapshot. If omitted, takes a page screenshot.",
+        "type": "string"
+      },
+      "fullPage": {
+        "description": "If set to true takes a screenshot of the full page instead of the currently visible viewport. Incompatible with uid.",
+        "type": "boolean"
+      },
+      "omitBackground": {
+        "description": "Hide the default white background, allowing transparent PNG and WebP screenshots. Does not remove CSS backgrounds. Ignored for JPEG.",
+        "type": "boolean"
+      },
+      "filePath": {
+        "description": "The absolute path, or a path relative to the current working directory, to save the screenshot to instead of attaching it to the response.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}

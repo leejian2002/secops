@@ -1,0 +1,66 @@
+{
+  "name": "drag",
+  "description": "Drag from one point to another using coordinates (image pixel).\nCoordinates are relative to the app's window screenshot. Each input tries background first. With host permission, a confirmed no-input refusal permits one internal temporary foreground attempt, followed by restoration of prior focus. Delivery mode is not a tool parameter; do not retry partial or unconfirmed input.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state). Preferred on Windows.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "description": "Target app name. Optional on Windows when pid or previous get_app_state context is available.",
+        "type": "string"
+      },
+      "element_id": {
+        "description": "Window root element_id from the latest screenshot-enabled get_app_state for this session and target window. Child, unmatched or stale IDs are rejected.",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      },
+      "fromX": {
+        "description": "Start X coordinate (image pixel)",
+        "type": "number"
+      },
+      "fromY": {
+        "description": "Start Y coordinate (image pixel)",
+        "type": "number"
+      },
+      "toX": {
+        "description": "End X coordinate (image pixel)",
+        "type": "number"
+      },
+      "toY": {
+        "description": "End Y coordinate (image pixel)",
+        "type": "number"
+      },
+      "coordinate_space": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Width of the custom screenshot-relative coordinate space."
+          },
+          "height": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Height of the custom screenshot-relative coordinate space."
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ],
+        "description": "Coordinate space of the supplied coordinates, not the physical image size. Pass explicitly for fixed-space model coordinates (e.g. width=1000, height=1000 for a 0-999 model). Overrides model metadata and server configuration. If omitted, valid model metadata or the configured legacy default applies."
+      }
+    },
+    "required": [
+      "element_id",
+      "fromX",
+      "fromY",
+      "toX",
+      "toY"
+    ]
+  }
+}

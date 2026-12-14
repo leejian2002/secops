@@ -1,0 +1,34 @@
+{
+  "name": "type_text",
+  "description": "Type literal text using Cua. Without element_id, use the currently focused input of the observed target window. With element_id, background typing requires that element's own standard native Edit receiver and preserves its caret/selection; unsupported receivers refuse. The element_id does not focus the field or move the caret. Do not click an already prepared selection merely to type. Use IDs from the latest get_app_state and refresh after window/UI changes. For exact value replacement, prefer set_value when exposed on the element. If the call fails or its effect is unconfirmed, inspect current state with get_app_state before continuing or retrying. Each input tries background first. With host permission, a confirmed no-input refusal permits one internal temporary foreground attempt, followed by restoration of prior focus. Delivery mode is not a tool parameter; do not retry partial or unconfirmed input.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state). Preferred on Windows.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "description": "Target app name. Optional on Windows when pid or previous get_app_state context is available.",
+        "type": "string"
+      },
+      "text": {
+        "type": "string",
+        "description": "Text to type"
+      },
+      "slowly": {
+        "description": "Type slowly with 80ms per-key delay (default: false)",
+        "type": "boolean"
+      },
+      "element_id": {
+        "description": "Optional element id from the latest get_app_state. Validates observed context; background input requires this element's own native Edit receiver and preserves its caret/selection. Does not focus the field.",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      }
+    },
+    "required": [
+      "text"
+    ]
+  }
+}

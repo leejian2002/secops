@@ -1,0 +1,75 @@
+{
+  "name": "list_user_repos",
+  "description": "List user authorized repositories",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "affiliation": {
+        "description": "Affiliation between user and repository",
+        "enum": [
+          "owner",
+          "collaborator",
+          "organization_member",
+          "enterprise_member",
+          "admin"
+        ],
+        "type": "string"
+      },
+      "direction": {
+        "default": "asc",
+        "description": "Sorting direction: ascending (asc), descending (desc). Default: asc",
+        "enum": [
+          "asc",
+          "desc"
+        ],
+        "type": "string"
+      },
+      "page": {
+        "default": 1,
+        "description": "Page number",
+        "type": "number"
+      },
+      "per_page": {
+        "default": 20,
+        "description": "Number of results per page",
+        "type": "number"
+      },
+      "q": {
+        "description": "Search keywords",
+        "type": "string"
+      },
+      "sort": {
+        "default": "full_name",
+        "description": "Sorting method: creation time (created), update time (updated), last push time (pushed), warehouse ownership and name (full_name). Default: full_name",
+        "enum": [
+          "created",
+          "updated",
+          "pushed",
+          "full_name"
+        ],
+        "type": "string"
+      },
+      "type": {
+        "description": "Filter user repositories: their creation (owner), personal (personal), their membership (member), public (public), private (private), cannot be used together with visibility or affiliation parameters, otherwise a 422 error will be reported",
+        "enum": [
+          "all",
+          "owner",
+          "personal",
+          "member",
+          "public",
+          "private"
+        ],
+        "type": "string"
+      },
+      "visibility": {
+        "description": "Visibility of repository",
+        "enum": [
+          "public",
+          "private",
+          "all"
+        ],
+        "type": "string"
+      }
+    }
+  }
+}

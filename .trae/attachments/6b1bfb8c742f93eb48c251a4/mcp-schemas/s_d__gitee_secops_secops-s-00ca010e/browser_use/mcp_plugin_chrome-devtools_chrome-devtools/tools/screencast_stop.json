@@ -1,0 +1,16 @@
+{
+  "name": "screencast_stop",
+  "description": "Stops the active screencast recording on the target page.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      }
+    },
+    "required": [
+      "pageId"
+    ]
+  }
+}

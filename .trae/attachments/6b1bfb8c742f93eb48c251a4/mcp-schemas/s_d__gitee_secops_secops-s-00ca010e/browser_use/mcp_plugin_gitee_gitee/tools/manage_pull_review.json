@@ -1,0 +1,45 @@
+{
+  "name": "manage_pull_review",
+  "description": "Manage a pull request review (approve or cancel)",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "description": "Action to perform: approve (submit approval) or cancel (reset review status)",
+        "enum": [
+          "approve",
+          "cancel"
+        ],
+        "type": "string"
+      },
+      "force": {
+        "default": false,
+        "description": "Whether to force approve (only for administrators, valid when action=approve)",
+        "type": "boolean"
+      },
+      "number": {
+        "description": "The number of the pull request, must be an integer, not a float",
+        "type": "number"
+      },
+      "owner": {
+        "description": "The space address to which the repository belongs (enterprise, organization or personal path)",
+        "type": "string"
+      },
+      "repo": {
+        "description": "The path of the repository",
+        "type": "string"
+      },
+      "reset_all": {
+        "default": false,
+        "description": "Whether to reset all reviewers (only for administrators, valid when action=cancel)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "action",
+      "owner",
+      "repo",
+      "number"
+    ]
+  }
+}

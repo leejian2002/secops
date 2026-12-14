@@ -1,0 +1,47 @@
+{
+  "name": "list_user_notifications",
+  "description": "List all notifications for authorized user",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "before": {
+        "description": "Only list notifications updated before the given time, requiring the time format to be ISO 8601",
+        "type": "string"
+      },
+      "page": {
+        "default": 1,
+        "description": "Page number",
+        "type": "number"
+      },
+      "participating": {
+        "default": false,
+        "description": "Only list notifications where the user is directly participating or mentioned",
+        "type": "boolean"
+      },
+      "per_page": {
+        "default": 20,
+        "description": "Number of results per page",
+        "type": "number"
+      },
+      "since": {
+        "description": "Only list notifications updated after the given time, requiring the time format to be ISO 8601",
+        "type": "string"
+      },
+      "type": {
+        "default": "all",
+        "description": "Filter notifications of a specified type, all: all, event: event notification, referer: @ notification",
+        "enum": [
+          "all",
+          "event",
+          "referer"
+        ],
+        "type": "string"
+      },
+      "unread": {
+        "default": false,
+        "description": "Only list unread notifications",
+        "type": "boolean"
+      }
+    }
+  }
+}

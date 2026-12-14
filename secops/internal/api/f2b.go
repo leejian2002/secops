@@ -117,7 +117,9 @@ func (s *Server) f2bStatusView() f2bStatusView {
 
 	v.RecentBans = []f2b.BanEvent{}
 	if bans, err := f2b.RecentBans(s.Cfg.F2B.LogPath, 20); err == nil {
-		v.RecentBans = bans
+		if bans != nil {
+			v.RecentBans = bans
+		}
 	} else {
 		v.RecentBansError = err.Error()
 	}

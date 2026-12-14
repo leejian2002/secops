@@ -1,0 +1,30 @@
+{
+  "name": "drag",
+  "description": "Drag an element onto another element",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "from_uid": {
+        "type": "string",
+        "description": "The uid of the element to drag"
+      },
+      "to_uid": {
+        "type": "string",
+        "description": "The uid of the element to drop into"
+      },
+      "includeSnapshot": {
+        "description": "Whether to include a snapshot in the response. Default is false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pageId",
+      "from_uid",
+      "to_uid"
+    ]
+  }
+}

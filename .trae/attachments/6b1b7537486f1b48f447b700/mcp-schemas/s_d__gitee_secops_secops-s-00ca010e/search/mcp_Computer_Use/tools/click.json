@@ -1,0 +1,69 @@
+{
+  "name": "click",
+  "description": "Click at coordinates (image pixel) or an element_id from the UI tree.\nCoordinates are relative to the app's window screenshot. Background-first delivery avoids deliberate activation; an app may activate itself and bounded recovery is best effort. Eligible no-input refusals may use internal temporary foreground fallback. A normal dispatch is not business-effect confirmation. Continue preplanned actions on stable, observed controls; verify dependent page/layout/selection/focus changes and the sequence result. Stop on errors; do not replay solely for missing readback. Each input tries background first. With host permission, a confirmed no-input refusal permits one internal temporary foreground attempt, followed by restoration of prior focus. Delivery mode is not a tool parameter; do not retry partial or unconfirmed input.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state). Preferred on Windows.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "description": "Target app name or app_id. Optional on Windows when pid or previous get_app_state context is available.",
+        "type": "string"
+      },
+      "x": {
+        "description": "X coordinate from screenshot (image pixel)",
+        "type": "number"
+      },
+      "y": {
+        "description": "Y coordinate from screenshot (image pixel)",
+        "type": "number"
+      },
+      "coordinate_space": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Width of the custom screenshot-relative coordinate space."
+          },
+          "height": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Height of the custom screenshot-relative coordinate space."
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ],
+        "description": "Coordinate space of the supplied coordinates, not the physical image size. Pass explicitly for fixed-space model coordinates (e.g. width=1000, height=1000 for a 0-999 model). Overrides model metadata and server configuration. If omitted, valid model metadata or the configured legacy default applies."
+      },
+      "element_id": {
+        "description": "Element index (integer) from the get_app_state UI tree. When using x/y coordinates, pass the screenshot window root element_id for the target window.",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      },
+      "button": {
+        "description": "Mouse button (default: left)",
+        "type": "string",
+        "enum": [
+          "left",
+          "right",
+          "middle"
+        ]
+      },
+      "clickCount": {
+        "description": "Number of clicks (default: 1). Use 2 for double-click, 3 for triple-click.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 3
+      }
+    },
+    "required": [
+      "element_id"
+    ]
+  }
+}

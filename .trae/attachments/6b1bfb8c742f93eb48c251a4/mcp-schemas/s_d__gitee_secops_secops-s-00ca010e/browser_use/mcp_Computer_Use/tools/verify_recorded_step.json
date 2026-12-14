@@ -1,0 +1,33 @@
+{
+  "name": "verify_recorded_step",
+  "description": "Windows-only, read-only Record & Replay verification. Consumes a one-time token, observes the same explicit app/window again, and verifies only specific state-change predicates from the replay plan. An action API success alone is never treated as verification.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "verification_token": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{40,128}$",
+        "description": "One-time verification token returned by resolve_recorded_step."
+      },
+      "app": {
+        "description": "Explicit running Windows app name or app_id. Must identify the same app during resolve and verify.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      },
+      "pid": {
+        "description": "Explicit PID of the running Windows app. Preferred when available.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "windowId": {
+        "description": "Explicit live Windows windowId from get_app_state. This is not a recorded window id.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "verification_token"
+    ]
+  }
+}

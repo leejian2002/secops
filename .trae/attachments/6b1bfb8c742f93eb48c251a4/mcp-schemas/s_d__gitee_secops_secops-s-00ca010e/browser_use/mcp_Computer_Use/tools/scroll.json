@@ -1,0 +1,69 @@
+{
+  "name": "scroll",
+  "description": "Scroll an element in a direction by a number of pages.\nUse element_id from the latest get_app_state for semantic scrolling. With x/y, use that screenshot's coordinate_root_id as element_id. An invalid root is rejected with the available screenshot roots; correct the root without another observation. If the observation is missing or stale, call get_app_state again. Delta scrolling is not exposed on Windows. Each input tries background first. With host permission, a confirmed no-input refusal permits one internal temporary foreground attempt, followed by restoration of prior focus. Delivery mode is not a tool parameter; do not retry partial or unconfirmed input.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state). Preferred on Windows.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "description": "Target app name. Optional on Windows when pid or previous get_app_state context is available.",
+        "type": "string"
+      },
+      "element_id": {
+        "description": "Element id from the latest get_app_state. With x/y, use that target window's current screenshot root element_id.",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      },
+      "x": {
+        "description": "Optional X coordinate relative to the target window screenshot (image pixel)",
+        "type": "number"
+      },
+      "y": {
+        "description": "Optional Y coordinate relative to the target window screenshot (image pixel)",
+        "type": "number"
+      },
+      "coordinate_space": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Width of the custom screenshot-relative coordinate space."
+          },
+          "height": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Height of the custom screenshot-relative coordinate space."
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ],
+        "description": "Coordinate space of the supplied coordinates, not the physical image size. Pass explicitly for fixed-space model coordinates (e.g. width=1000, height=1000 for a 0-999 model). Overrides model metadata and server configuration. If omitted, valid model metadata or the configured legacy default applies."
+      },
+      "direction": {
+        "description": "Scroll direction.",
+        "type": "string",
+        "enum": [
+          "up",
+          "down",
+          "left",
+          "right"
+        ]
+      },
+      "pages": {
+        "description": "Number of pages to scroll. Fractional values are rounded up.",
+        "type": "number",
+        "maximum": 50
+      }
+    },
+    "required": [
+      "element_id"
+    ]
+  }
+}

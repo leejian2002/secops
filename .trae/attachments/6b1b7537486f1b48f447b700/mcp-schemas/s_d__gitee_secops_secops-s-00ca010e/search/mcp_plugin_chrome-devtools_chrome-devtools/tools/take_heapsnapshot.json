@@ -1,0 +1,21 @@
+{
+  "name": "take_heapsnapshot",
+  "description": "Capture a heap snapshot of the target page. Use to analyze the memory distribution of JavaScript objects and debug memory leaks.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pageId": {
+        "type": "number",
+        "description": "Targets a specific page by ID."
+      },
+      "filePath": {
+        "type": "string",
+        "description": "A path to a .heapsnapshot file to save the heapsnapshot to."
+      }
+    },
+    "required": [
+      "pageId",
+      "filePath"
+    ]
+  }
+}

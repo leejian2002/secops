@@ -1,0 +1,52 @@
+{
+  "name": "search_files_by_content",
+  "description": "Search files by content in a repository",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "after_context": {
+        "description": "Number of context lines to include after each match",
+        "type": "number"
+      },
+      "before_context": {
+        "description": "Number of context lines to include before each match",
+        "type": "number"
+      },
+      "limit": {
+        "default": 20,
+        "description": "Maximum number of search results to return (1-100)",
+        "type": "number"
+      },
+      "literal_pathspec": {
+        "default": false,
+        "description": "Treat provided paths as literal strings and disable glob matching",
+        "type": "boolean"
+      },
+      "owner": {
+        "description": "The space address to which the repository belongs (the address path of the enterprise, organization or individual)",
+        "type": "string"
+      },
+      "paths": {
+        "description": "Comma-separated list of paths or glob patterns to limit the search scope",
+        "type": "string"
+      },
+      "query": {
+        "description": "The search keywords",
+        "type": "string"
+      },
+      "ref": {
+        "description": "Branch, tag, or commit to search; defaults to the repository's default branch",
+        "type": "string"
+      },
+      "repo": {
+        "description": "The path of the repository",
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo",
+      "query"
+    ]
+  }
+}

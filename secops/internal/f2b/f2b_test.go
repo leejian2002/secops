@@ -531,11 +531,12 @@ func TestUnbanRejectsInvalidInput(t *testing.T) {
 // B12：解析 fail2ban.log 的封禁命中，IP 必须脱敏。
 func TestRecentBansParseAndMask(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fail2ban.log")
-	content := `2026-12-14 10:00:00,123 fail2ban.actions [1]: NOTICE  [sshd] Ban 203.0.113.9
-2026-12-14 10:00:01,123 fail2ban.actions [1]: NOTICE  [sshd] Restore Ban 203.0.113.10
-2026-12-14 10:00:02,123 fail2ban.actions [1]: NOTICE  [sshd] Unban 203.0.113.9
+	// 前缀空格按真实 fail2ban 日志补齐，防止正则又写死成单空格。
+	content := `2026-12-14 10:00:00,123 fail2ban.actions        [1]: NOTICE  [sshd] Ban 203.0.113.9
+2026-12-14 10:00:01,123 fail2ban.actions        [1]: NOTICE  [sshd] Restore Ban 203.0.113.10
+2026-12-14 10:00:02,123 fail2ban.actions        [1]: NOTICE  [sshd] Unban 203.0.113.9
 随机噪声行
-2026-12-14 10:00:03,123 fail2ban.actions [1]: NOTICE  [nginx-secops-trap] Ban 2001:db8::1
+2026-12-14 10:00:03,123 fail2ban.actions        [1]: NOTICE  [nginx-secops-trap] Ban 2001:db8::1
 `
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)

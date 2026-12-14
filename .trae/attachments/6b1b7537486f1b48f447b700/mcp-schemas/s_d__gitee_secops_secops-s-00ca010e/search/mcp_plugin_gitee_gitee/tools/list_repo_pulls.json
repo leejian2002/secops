@@ -1,0 +1,91 @@
+{
+  "name": "list_repo_pulls",
+  "description": "List repository pulls",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "assignee": {
+        "description": "Reviewer's username",
+        "type": "string"
+      },
+      "author": {
+        "description": "PR creator's username",
+        "type": "string"
+      },
+      "base": {
+        "description": "Target branch name for the pull request",
+        "type": "string"
+      },
+      "direction": {
+        "description": "Ascending/descending order",
+        "enum": [
+          "asc",
+          "desc"
+        ],
+        "type": "string"
+      },
+      "head": {
+        "description": "Source branch of the PR. Format: branch or username:branch",
+        "type": "string"
+      },
+      "labels": {
+        "description": "Comma-separated labels, e.g.: bug,performance",
+        "type": "string"
+      },
+      "milestone_number": {
+        "description": "Milestone number (ID)",
+        "type": "number"
+      },
+      "owner": {
+        "description": "Repository owner's namespace",
+        "type": "string"
+      },
+      "page": {
+        "default": 1,
+        "description": "Current page number",
+        "type": "number"
+      },
+      "per_page": {
+        "default": 20,
+        "description": "Items per page (max 100)",
+        "type": "number"
+      },
+      "repo": {
+        "description": "Repository namespace",
+        "type": "string"
+      },
+      "since": {
+        "description": "Start update time in ISO 8601 format",
+        "type": "string"
+      },
+      "sort": {
+        "description": "Sort field, default by creation time",
+        "enum": [
+          "created",
+          "updated",
+          "popularity",
+          "long-running"
+        ],
+        "type": "string"
+      },
+      "state": {
+        "description": "State of the pull request",
+        "enum": [
+          "open",
+          "closed",
+          "merged",
+          "all"
+        ],
+        "type": "string"
+      },
+      "tester": {
+        "description": "Tester's username",
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo"
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "name": "merge_pull",
+  "description": "Merge a pull request",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "close_related_issue": {
+        "description": "Whether to close the related issue after merging",
+        "type": "boolean"
+      },
+      "description": {
+        "description": "The description of the merge commit",
+        "type": "string"
+      },
+      "merge_method": {
+        "default": "merge",
+        "description": "The merge method to use",
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "type": "string"
+      },
+      "number": {
+        "description": "The number of the pull request",
+        "type": "number"
+      },
+      "owner": {
+        "description": "The space address to which the repository belongs (the address path of the enterprise, organization or individual)",
+        "type": "string"
+      },
+      "prune_source_branch": {
+        "description": "Whether to delete the source branch after merging",
+        "type": "boolean"
+      },
+      "repo": {
+        "description": "The path of the repository",
+        "type": "string"
+      },
+      "title": {
+        "description": "The title of the merge commit",
+        "type": "string"
+      }
+    },
+    "required": [
+      "owner",
+      "repo",
+      "number"
+    ]
+  }
+}
