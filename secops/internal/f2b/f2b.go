@@ -8,6 +8,8 @@ package f2b
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,13 +30,45 @@ type Params struct {
 	BanTime  int    `json:"bantime"`  // 秒
 	Port     string `json:"port"`
 	Action   string `json:"action"`
+	// IgnoreIP 是永不封禁的地址（空格/逗号分隔的 IP 或 CIDR）。
+	// 留空时按 DefaultIgnoreIP 渲染（本机回环 + 私网），避免把内网探针/网关封掉。
+	IgnoreIP string `json:"ignoreip,omitempty"`
 	Enabled  bool   `json:"enabled"`
 	// Desc 是给管理台看的一句用途说明：具体到"看哪份日志、命中什么行为"，
 	// 不写"安全防护"这类空话。不参与渲染，只随模板列表回显。
 	Desc string `json:"desc,omitempty"`
 }
 
+// DefaultIgnoreIP 是 ignoreip 的兜底值：回环 + RFC1918 + IPv6 ULA/链路本地。
+//
+// fail2ban 默认的 ignoreip 只有 127.0.0.1/8，一旦前面有反代/CDN 或内网探针，
+// 真封起来第一个被封的往往是自己的监控。宁可默认放行，也要让用户显式删。
+const DefaultIgnoreIP = "127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10"
+
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+// RequiresIgnoreIP 标记"按 UA 封禁、误封代价高"的规则：必须由使用者显式确认放行清单。
+func RequiresIgnoreIP(name string) bool {
+	return name == "nginx-secops-badbot"
+}
+
+// validateIgnoreIP 校验每个 token 是 IP 或 CIDR：该字段直接进 jail 配置，
+// 放任字符串会变成配置注入。
+func validateIgnoreIP(s string) error {
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == '\n' || r == '\r'
+	})
+	for _, f := range fields {
+		if net.ParseIP(f) != nil {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(f); err == nil {
+			continue
+		}
+		return fmt.Errorf("ignoreip 中的 %q 既不是 IP 也不是 CIDR", f)
+	}
+	return nil
+}
 
 // Validate 做参数硬校验（数值太离谱会直接导致"封所有人"或"永不封"）。
 func (p Params) Validate() error {
@@ -56,6 +90,14 @@ func (p Params) Validate() error {
 	if p.BanTime < 60 || p.BanTime > 31536000 {
 		return fmt.Errorf("bantime 必须在 60..31536000 秒: %d", p.BanTime)
 	}
+	if p.IgnoreIP != "" {
+		if err := validateIgnoreIP(p.IgnoreIP); err != nil {
+			return err
+		}
+	}
+	if p.Enabled && RequiresIgnoreIP(p.Name) && strings.TrimSpace(p.IgnoreIP) == "" {
+		return fmt.Errorf("%s 按 UA 封禁、误封监控探针代价高：启用前必须显式设置 ignoreip（建议 %s）", p.Name, DefaultIgnoreIP)
+	}
 	return nil
 }
 
@@ -68,6 +110,9 @@ logpath  = {{ .P.LogPath }}
 maxretry = {{ .P.MaxRetry }}
 findtime = {{ .P.FindTime }}
 bantime  = {{ .P.BanTime }}
+{{- if .P.IgnoreIP }}
+ignoreip = {{ .P.IgnoreIP }}
+{{- end }}
 {{- if .P.Port }}
 port     = {{ .P.Port }}
 {{- end }}
@@ -91,7 +136,13 @@ func Render(p Params, now string) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	if err := t.Execute(&b, tmplData{P: p, Now: now}); err != nil {
+	data := tmplData{P: p, Now: now}
+	// 空 ignoreip 一律落默认值：不写这一行等于沿用 fail2ban 的 127.0.0.1/8，
+	// 内网探针/网关会被一起封掉。
+	if strings.TrimSpace(data.P.IgnoreIP) == "" {
+		data.P.IgnoreIP = DefaultIgnoreIP
+	}
+	if err := t.Execute(&b, data); err != nil {
 		return "", err
 	}
 	return b.String(), nil
@@ -103,7 +154,7 @@ func Render(p Params, now string) (string, error) {
 // 3 个 nginx-secops-* 是自建 filter（上游没有对应规则），filter 定义见 Filters()，
 // 必须随 jail 一起落到 /etc/fail2ban/filter.d，否则 fail2ban 会因为找不到 filter 而启动失败。
 func Templates() map[string]Params {
-	return map[string]Params{
+	m := map[string]Params{
 		"sshd": {Name: "sshd", Filter: "sshd", LogPath: "/var/log/auth.log",
 			MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "ssh", Enabled: true,
 			Desc: "auth.log 里同一 IP 10 分钟内 5 次 sshd 认证失败（Failed password / Invalid user）→ 只封 22 端口 1 小时"},
@@ -133,7 +184,7 @@ func Templates() map[string]Params {
 		"nginx-secops-scan": {Name: "nginx-secops-scan", Filter: "nginx-secops-scan",
 			LogPath: "/var/log/nginx/access.secops.log", MaxRetry: 6, FindTime: 300, BanTime: 86400,
 			Port: "http,https", Action: "nftables-multiport", Enabled: false,
-			Desc: "自建：access.secops.log 里漏扫指纹（/.env、/.git/config、/actuator、/swagger-ui、/nacos 等返回 4xx/5xx）→ 5 分钟 6 次封 24 小时"},
+			Desc: "自建：access.secops.log 里漏扫指纹（/.env、/.git/HEAD、/actuator、/swagger-ui、.sql/.bak/.zip 等敏感文件）返回 4xx/5xx → 5 分钟 6 次封 24 小时"},
 		// --- 自建：蜜罐禁区（maxretry=1，零误报，超长封）---
 		"nginx-secops-trap": {Name: "nginx-secops-trap", Filter: "nginx-secops-trap",
 			LogPath: "/var/log/nginx/secops-trap.log", MaxRetry: 1, FindTime: 86400, BanTime: 2592000,
@@ -143,8 +194,18 @@ func Templates() map[string]Params {
 		"nginx-secops-badbot": {Name: "nginx-secops-badbot", Filter: "nginx-secops-badbot",
 			LogPath: "/var/log/nginx/access.secops.log", MaxRetry: 10, FindTime: 600, BanTime: 3600,
 			Port: "http,https", Action: "nftables-multiport", Enabled: false,
-			Desc: "自建：access.secops.log 里扫描器 UA（sqlmap、nikto、nuclei、zgrab、python-requests 等）拿到 4xx → 10 分钟 10 次封 1 小时（UA 可伪造，只做降噪）"},
+			Desc: "自建：access.secops.log 里扫描器 UA（sqlmap、nikto、nuclei、zgrab、acunetix 等）拿到 4xx → 10 分钟 10 次封 1 小时（UA 可伪造，只做降噪）"},
 	}
+	// ignoreip 默认落到"本机 + 私网"，避免启用即误封内网探针；
+	// badbot 例外：它按 UA 封禁、误封代价高，必须由使用者显式确认放行清单（见 Validate）。
+	for name, p := range m {
+		if RequiresIgnoreIP(name) || p.IgnoreIP != "" {
+			continue
+		}
+		p.IgnoreIP = DefaultIgnoreIP
+		m[name] = p
+	}
+	return m
 }
 
 // Filters 返回自建 filter 的定义（需写入 /etc/fail2ban/filter.d/<name>.conf）。
@@ -155,8 +216,9 @@ func Filters() map[string]string {
 	return map[string]string{
 		"nginx-secops-scan": `# secops：漏扫路径/扩展名指纹
 # 只匹配 4xx/5xx：正常业务 URL 即使带 .zip/.sql 参数也不会被误判（真被误判也会因状态码 200 被排除）
+# 覆盖两类指纹：敏感路径（/.env、/.git/HEAD、/actuator…）与备份/打包文件（.sql/.bak/.old/.swp/.zip/.tar.gz）
 [Definition]
-failregex = ^<HOST> - .* "(?:GET|POST|HEAD|PUT) [^"]*(?:/\.env|/\.git/config|/wp-login\.php|/xmlrpc\.php|/phpmyadmin|/phpinfo\.php|/\.ssh/|/actuator(?:/|\?|"|$)|/console|/manager/html|/swagger-ui|/v2/api-docs|/druid|/nacos|/solr/|/_ignition|/telescope|/vendor/phpunit|/cgi-bin/|/\.DS_Store)[^"]*" (?:400|403|404|405|500)
+failregex = ^<HOST> - .* "(?:GET|POST|HEAD|PUT) [^"]*(?:/\.env|/\.git/(?:config|HEAD|index|logs/)|/wp-login\.php|/xmlrpc\.php|/phpmyadmin|/phpinfo\.php|/\.ssh/|/actuator(?:/|\?|"|$)|/console|/manager/html|/swagger-ui|/v2/api-docs|/druid|/nacos|/solr/|/_ignition|/telescope|/vendor/phpunit|/cgi-bin/|/\.DS_Store|\.(?:tar\.gz|sql|bak|old|swp|zip))[^"]*" (?:400|403|404|405|500)
 ignoreregex = ^<HOST> - .* "(?:GET|POST|HEAD) /(?:health|healthz|ping|liveness|readiness)[^"]*"
 datepattern = ^[^\[]*\[({DATE})
 `,
@@ -169,10 +231,12 @@ ignoreregex =
 datepattern = ^[^\[]*\[({DATE})
 `,
 		"nginx-secops-badbot": `# secops：扫描器/采集器 UA 指纹（UA 可伪造，仅短封降噪，不要长封）
-# 刻意不含 curl/wget/python-requests 之外的通用客户端？——已含 python-requests 与 Go-http-client，
-# 但监控探针常用这两者，务必把探针 IP 写进 jail 的 ignoreip，或先用 --dry-run 观察命中。
+# 只列正常浏览器绝不会出现的扫描器 UA；python-requests / Go-http-client / curl 这类
+# 通用客户端只进 nginx 的 $secops_badbot 观测 map，不进本规则——监控探针常用它们，
+# 真封会先打掉自己的探针。
+# (?i) 让大小写变体（Nuclei/Xray/WPScan）一并命中。
 [Definition]
-failregex = ^<HOST> - .*"[^"]*" (?:400|401|403|404|405|444|499|500|502|503) \d+ "[^"]*" "(?:sqlmap|nikto|nuclei|Nuclei|Xray|xray|Acunetix|awvs|Nessus|masscan|zgrab|gobuster|ffuf|dirsearch|WPScan|wpscan|python-requests|Go-http-client|libwww-perl|ZmEu)[^"]*"
+failregex = (?i)^<HOST> - .*"[^"]*" (?:400|401|403|404|405|444|499|500|502|503) \d+ "[^"]*" "(?:sqlmap|nikto|nuclei|xray|acunetix|awvs|nessus|masscan|zgrab|gobuster|ffuf|dirsearch|wpscan|libwww-perl|zmeu)[^"]*"
 ignoreregex = ^<HOST> - .* "[^"]*(?:GET|POST|HEAD|PUT) /(?:health|healthz|ping)[^"]*"
 datepattern = ^[^\[]*\[({DATE})
 `,
@@ -503,4 +567,58 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(name, path)
+}
+
+// RealIPInfo 描述 nginx 是否还原了真实客户端 IP（CDN / 反向代理场景）。
+type RealIPInfo struct {
+	// Checked 表示是否真的读到了 nginx 配置（没装 nginx 时为 false，不能当成"没配"）。
+	Checked    bool     `json:"checked"`
+	Configured bool     `json:"configured"`
+	SetRealIP  bool     `json:"set_real_ip_from"`
+	RealIPHead bool     `json:"real_ip_header"`
+	Files      []string `json:"files,omitempty"`
+}
+
+var (
+	realIPFromRe = regexp.MustCompile(`(?m)^\s*set_real_ip_from\s+\S+;`)
+	realIPHeadRe = regexp.MustCompile(`(?m)^\s*real_ip_header\s+\S+;`)
+)
+
+// DetectRealIP 扫描 nginx 配置，判断是否配了 set_real_ip_from / real_ip_header。
+//
+// 未配置时 fail2ban 看到的全是 CDN 回源地址：一旦达到阈值封的就是整个 CDN，
+// 等于对所有用户拒绝服务。只读文件，不动 nginx 配置。
+func DetectRealIP(roots ...string) RealIPInfo {
+	if len(roots) == 0 {
+		roots = []string{"/etc/nginx/nginx.conf", "/etc/nginx/conf.d", "/etc/nginx/sites-enabled"}
+	}
+	var info RealIPInfo
+	seen := map[string]bool{}
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || seen[path] {
+				return nil
+			}
+			seen[path] = true
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return nil
+			}
+			info.Checked = true
+			s := string(b)
+			from := realIPFromRe.MatchString(s)
+			head := realIPHeadRe.MatchString(s)
+			if !from && !head {
+				return nil
+			}
+			info.SetRealIP = info.SetRealIP || from
+			info.RealIPHead = info.RealIPHead || head
+			if len(info.Files) < 10 {
+				info.Files = append(info.Files, path)
+			}
+			return nil
+		})
+	}
+	info.Configured = info.SetRealIP && info.RealIPHead
+	return info
 }

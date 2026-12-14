@@ -22,19 +22,21 @@ import (
 
 	"secops/internal/audit"
 	"secops/internal/f2b"
+	"secops/internal/fw"
 )
 
 const f2bInstallJobKind = "f2b.install"
 
 type f2bTemplateView struct {
 	f2b.Params
-	CustomFilter   bool   `json:"custom_filter"`
-	FilterPath     string `json:"filter_path"`
-	FilterPresent  bool   `json:"filter_present"`
-	JailPath       string `json:"jail_path"`
-	JailPresent    bool   `json:"jail_present"`
-	CurrentEnabled bool   `json:"current_enabled"`
-	Active         bool   `json:"active"`
+	CustomFilter     bool   `json:"custom_filter"`
+	FilterPath       string `json:"filter_path"`
+	FilterPresent    bool   `json:"filter_present"`
+	JailPath         string `json:"jail_path"`
+	JailPresent      bool   `json:"jail_present"`
+	CurrentEnabled   bool   `json:"current_enabled"`
+	Active           bool   `json:"active"`
+	RequiresIgnoreIP bool   `json:"requires_ignoreip"`
 }
 
 type f2bStatusView struct {
@@ -47,6 +49,10 @@ type f2bStatusView struct {
 	Error     string            `json:"error,omitempty"`
 	Jails     []f2b.Jail        `json:"jails"`
 	Templates []f2bTemplateView `json:"templates"`
+	// RealIP 是 nginx 真实 IP 还原的检测结果：没配时 fail2ban 看到的是 CDN 回源地址。
+	RealIP f2b.RealIPInfo `json:"real_ip"`
+	// Warnings 是"照默认配置上线会出事"的提示，页面必须原样展示。
+	Warnings []string `json:"warnings,omitempty"`
 
 	ServiceActive  bool       `json:"service_active"`
 	InstallRunning *jobState  `json:"install_running,omitempty"`
@@ -87,6 +93,24 @@ func (s *Server) f2bStatusView() f2bStatusView {
 	}
 	v.InstallRecent = s.jobReg().listKind(f2bInstallJobKind, 3)
 
+	// 两条"照默认配置上线会出事"的提示：CDN 回源 IP 误封、iptables legacy 看错表。
+	v.RealIP = f2b.DetectRealIP()
+	if v.RealIP.Checked && !v.RealIP.Configured {
+		v.Warnings = append(v.Warnings,
+			"nginx 未配置 set_real_ip_from/real_ip_header：站点前面若有 CDN/反向代理，fail2ban 看到的是回源 IP，"+
+				"达到阈值会封掉整个 CDN（表现是“网站全挂”）。请先还原真实 IP，再用 f2b dryrun 回放 access.secops.log 确认 <HOST> 是访客 IP")
+	}
+	backend := fw.Probe()
+	if backend.IPTablesKind == "legacy" {
+		v.Warnings = append(v.Warnings,
+			"本机 iptables 是 legacy 后端：nginx-secops-* 模板用 nftables-multiport，规则写在 nft 表 f2b-*（`iptables -L -n` 看不到），"+
+				"排查请用 `nft list ruleset`；它和 secops 自己的 `inet secops` 表互不覆盖")
+		if backend.NftBin == "" {
+			v.Warnings = append(v.Warnings,
+				"legacy iptables 且没有 nft 命令：nftables-multiport 会静默失效，请改用 iptables-multiport 或先装 nftables")
+		}
+	}
+
 	names := make([]string, 0)
 	tmpls := f2b.Templates()
 	for name := range tmpls {
@@ -100,14 +124,15 @@ func (s *Server) f2bStatusView() f2bStatusView {
 		jailPath := filepath.Join(v.JailDir, p.Name+".local")
 		jailPresent := fileExists(jailPath)
 		v.Templates = append(v.Templates, f2bTemplateView{
-			Params:         p,
-			CustomFilter:   custom,
-			FilterPath:     filterPath,
-			FilterPresent:  fileExists(filterPath),
-			JailPath:       jailPath,
-			JailPresent:    jailPresent,
-			CurrentEnabled: jailPresent && jailEnabled(jailPath),
-			Active:         active[name],
+			Params:           p,
+			CustomFilter:     custom,
+			FilterPath:       filterPath,
+			FilterPresent:    fileExists(filterPath),
+			JailPath:         jailPath,
+			JailPresent:      jailPresent,
+			CurrentEnabled:   jailPresent && jailEnabled(jailPath),
+			Active:           active[name],
+			RequiresIgnoreIP: f2b.RequiresIgnoreIP(name),
 		})
 	}
 	return v
@@ -153,8 +178,11 @@ type f2bJailReq struct {
 	BanTime  *int    `json:"bantime"`
 	Port     *string `json:"port"`
 	Action   *string `json:"action"`
-	DryRun   bool    `json:"dry_run"`
-	Confirm  bool    `json:"confirm"`
+	IgnoreIP *string `json:"ignoreip"`
+	// Shadow 是影子期：banaction=dummy，只记录不真封（上线前观察 24h 用）。
+	Shadow  bool `json:"shadow"`
+	DryRun  bool `json:"dry_run"`
+	Confirm bool `json:"confirm"`
 }
 
 func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +223,13 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	if req.Action != nil {
 		p.Action = strings.TrimSpace(*req.Action)
 	}
+	if req.IgnoreIP != nil {
+		p.IgnoreIP = strings.TrimSpace(*req.IgnoreIP)
+	}
+	if req.Shadow {
+		// 影子期只记录不封：fail2ban 的 dummy action 会把命中写进日志但不落防火墙规则。
+		p.Action = "dummy"
+	}
 
 	if req.DryRun {
 		res, err := f2b.Apply(p, f2b.ApplyOptions{
@@ -234,6 +269,7 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 		Detail: map[string]any{
 			"enabled": p.Enabled, "jail": res.JailPath, "filter": res.FilterPath,
 			"tested": res.Tested, "reloaded": res.Reloaded,
+			"banaction": p.Action, "ignoreip": p.IgnoreIP, "shadow": req.Shadow,
 		}})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }

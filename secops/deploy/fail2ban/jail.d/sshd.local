@@ -7,4 +7,5 @@ logpath  = /var/log/auth.log
 maxretry = 5
 findtime = 600
 bantime  = 3600
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10
 port     = ssh

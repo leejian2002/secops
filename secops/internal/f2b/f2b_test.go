@@ -193,10 +193,45 @@ func TestFiltersMatchSampleLogs(t *testing.T) {
 			`203.0.113.9 - - [21/Nov/2026:10:00:01 +0800] "GET /actuator/env HTTP/1.1" 403 153 "-" "curl/8.5" rt=0.002 urt=-`, true},
 		{"nginx-secops-scan",
 			`203.0.113.9 - - [21/Nov/2026:10:00:02 +0800] "GET /index.html HTTP/1.1" 200 512 "-" "Mozilla/5.0" rt=0.010 urt=0.008`, false},
+		// A2：/.git/ 不能只认 config，HEAD/index/logs 才是扫描器最常探的
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:06 +0800] "GET /.git/HEAD HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:07 +0800] "GET /.git/index HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:08 +0800] "GET /.git/logs/HEAD HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:09 +0800] "GET /.git/config HTTP/1.1" 403 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		// A1：备份/打包文件指纹（只认 4xx/5xx）
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:10 +0800] "GET /backup/db.sql HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:11 +0800] "GET /wp-config.php.bak HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:12 +0800] "GET /archive.tar.gz HTTP/1.1" 403 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:13 +0800] "GET /www.zip HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:14 +0800] "GET /index.php.swp HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:15 +0800] "GET /legacy.old HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, true},
+		// 正常静态资源即使 404 也不该命中扩展名指纹
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:16 +0800] "GET /download/report.pdf HTTP/1.1" 404 153 "-" "Mozilla/5.0" rt=0.001 urt=-`, false},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:17 +0800] "GET /download/data.zip HTTP/1.1" 200 512 "-" "Mozilla/5.0" rt=0.001 urt=-`, false},
+		{"nginx-secops-scan",
+			`203.0.113.9 - - [21/Nov/2026:10:00:18 +0800] "GET /.env.production HTTP/1.1" 200 512 "-" "Mozilla/5.0" rt=0.001 urt=-`, false},
 		{"nginx-secops-trap",
 			`203.0.113.9 - - [21/Nov/2026:10:00:03 +0800] "GET /secops-trap/ HTTP/1.1" 404 153 "-" "curl/8.5" rt=0.000 urt=-`, true},
 		{"nginx-secops-badbot",
 			`203.0.113.9 - - [21/Nov/2026:10:00:04 +0800] "GET / HTTP/1.1" 404 153 "-" "sqlmap/1.8#stable" rt=0.010 urt=-`, true},
+		// A3：(?i) 后大小写变体也要命中
+		{"nginx-secops-badbot",
+			`203.0.113.9 - - [21/Nov/2026:10:00:19 +0800] "GET /scan HTTP/1.1" 404 153 "-" "Nuclei/v3.0" rt=0.010 urt=-`, true},
+		// A3：通用客户端降级为只观测，不进封禁规则
+		{"nginx-secops-badbot",
+			`203.0.113.9 - - [21/Nov/2026:10:00:20 +0800] "GET /api HTTP/1.1" 404 153 "-" "python-requests/2.31" rt=0.010 urt=-`, false},
 		{"nginx-secops-badbot",
 			`203.0.113.9 - - [21/Nov/2026:10:00:05 +0800] "GET /healthz HTTP/1.1" 404 153 "-" "Go-http-client/1.1" rt=0.001 urt=-`, false},
 	}
@@ -250,4 +285,211 @@ func failregexOf(t *testing.T, filterText string) string {
 	}
 	t.Fatalf("filter 中没有 failregex 行")
 	return ""
+}
+
+// TestDeployFiltersMatchBuiltin 保证 deploy/fail2ban/filter.d 与 Filters() 是同内容。
+// 两份硬编码一旦漂移，装包铺的 filter 和管理台写下的 filter 行为就不一致，
+// 而 dryrun 又是在装机那份上做的，等于白验。
+func TestDeployFiltersMatchBuiltin(t *testing.T) {
+	dir := filepath.Join("..", "..", "deploy", "fail2ban", "filter.d")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读不到 %s: %v", dir, err)
+	}
+	files := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
+			continue
+		}
+		name := strings.TrimSuffix(e.Name(), ".conf")
+		files[name] = true
+		want, ok := Filters()[name]
+		if !ok {
+			t.Errorf("deploy 里有 %s.conf，但 Filters() 没有同名定义", name)
+			continue
+		}
+		got, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatalf("读 %s 失败: %v", e.Name(), err)
+		}
+		if string(got) != want {
+			t.Errorf("%s 与 Filters()[%q] 不一致（装机铺的与管理台写的必须是同一份）", e.Name(), name)
+		}
+	}
+	for name := range Filters() {
+		if !files[name] {
+			t.Errorf("Filters() 有 %q，但 deploy/fail2ban/filter.d 没有对应 .conf", name)
+		}
+	}
+}
+
+var uaGroupRe = regexp.MustCompile(`"\(\?:([a-z0-9|.\-]+)\)\[\^"\]\*"`)
+
+// TestBadbotFilterAlignsWithNginxMap 保证 fail2ban 规则与 nginx $secops_badbot map 名单一致：
+// 名单只在一边改，会出现"nginx 标记了但从不封"或"nginx 没标记却封了"的错位。
+func TestBadbotFilterAlignsWithNginxMap(t *testing.T) {
+	fail := failregexOf(t, filtersText(t, "nginx-secops-badbot"))
+	if !strings.HasPrefix(fail, "(?i)") {
+		t.Errorf("badbot failregex 必须以 (?i) 开头，否则漏掉 Nuclei/Xray/WPScan 等大小写变体")
+	}
+	// 通用客户端只观测不封禁：监控探针常用它们。
+	for _, tok := range []string{"python-requests", "go-http-client"} {
+		if strings.Contains(strings.ToLower(fail), tok) {
+			t.Errorf("badbot 不应封 %q（只进 nginx 观测 map，真封会先打掉自己的探针）", tok)
+		}
+	}
+
+	conf, err := os.ReadFile(filepath.Join("..", "..", "deploy", "nginx", "secops-anti-scan.conf"))
+	if err != nil {
+		t.Fatalf("读不到 nginx 配置: %v", err)
+	}
+	mapTokens := uaTokensFromNginxMap(t, string(conf))
+	if len(mapTokens) == 0 {
+		t.Fatal("nginx 配置里没解析到 $secops_badbot 的 UA 名单")
+	}
+
+	m := uaGroupRe.FindStringSubmatch(fail)
+	if m == nil {
+		t.Fatalf("无法从 badbot failregex 里解析 UA 名单: %s", fail)
+	}
+	filterTokens := map[string]bool{}
+	for _, tok := range strings.Split(m[1], "|") {
+		filterTokens[strings.ToLower(tok)] = true
+	}
+	observationOnly := map[string]bool{"python-requests": true, "go-http-client": true}
+	for _, tok := range mapTokens {
+		lt := strings.ToLower(tok)
+		if observationOnly[lt] {
+			if filterTokens[lt] {
+				t.Errorf("%q 是只观测型 UA，不应出现在封禁规则里", tok)
+			}
+			continue
+		}
+		if !filterTokens[lt] {
+			t.Errorf("nginx map 里有 UA %q，但 fail2ban 规则里没有（名单不一致）", tok)
+		}
+	}
+	for lt := range filterTokens {
+		found := false
+		for _, tok := range mapTokens {
+			if strings.ToLower(tok) == lt {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("fail2ban 规则里有 UA %q，但 nginx map 没标记（名单不一致）", lt)
+		}
+	}
+}
+
+func uaTokensFromNginxMap(t *testing.T, conf string) []string {
+	t.Helper()
+	re := regexp.MustCompile(`"~\*\(([^)]*)\)"`)
+	m := re.FindStringSubmatch(conf)
+	if m == nil {
+		return nil
+	}
+	var toks []string
+	for _, tok := range strings.Split(m[1], "|") {
+		if tok = strings.TrimSpace(tok); tok != "" {
+			toks = append(toks, tok)
+		}
+	}
+	return toks
+}
+
+// TestIgnoreIPDefaultAndValidation：ignoreip 直接进 jail 配置，必须默认安全且拒绝注入。
+func TestIgnoreIPDefaultAndValidation(t *testing.T) {
+	p := Templates()["nginx-secops-scan"]
+	if p.IgnoreIP == "" {
+		t.Fatal("普通模板应预填默认 ignoreip（本机 + 私网）")
+	}
+	out, err := Render(p, "2026-12-14T00:00:00Z")
+	if err != nil {
+		t.Fatalf("Render 失败: %v", err)
+	}
+	if !strings.Contains(out, "ignoreip = "+DefaultIgnoreIP) {
+		t.Errorf("jail 未渲染默认 ignoreip:\n%s", out)
+	}
+	if !strings.Contains(DefaultIgnoreIP, "127.0.0.1/8") || !strings.Contains(DefaultIgnoreIP, "::1") {
+		t.Errorf("默认 ignoreip 必须含回环: %q", DefaultIgnoreIP)
+	}
+
+	// 空值也要落默认，否则等于沿用 fail2ban 的 127.0.0.1/8，内网探针会被封
+	p.IgnoreIP = ""
+	out, err = Render(p, "2026-12-14T00:00:00Z")
+	if err != nil {
+		t.Fatalf("空 ignoreip 渲染失败: %v", err)
+	}
+	if !strings.Contains(out, "ignoreip = "+DefaultIgnoreIP) {
+		t.Errorf("空 ignoreip 应回落到默认值:\n%s", out)
+	}
+
+	p.IgnoreIP = "203.0.113.7 2001:db8::/32"
+	if err := p.Validate(); err != nil {
+		t.Fatalf("合法 IP/CIDR 应通过: %v", err)
+	}
+	out, _ = Render(p, "2026-12-14T00:00:00Z")
+	if !strings.Contains(out, "ignoreip = 203.0.113.7 2001:db8::/32") {
+		t.Errorf("自定义 ignoreip 未按原样渲染:\n%s", out)
+	}
+
+	for _, bad := range []string{"1.2.3.4; rm -rf /", "10.0.0.0/33", "not-an-ip", "1.2.3.4\n[sshd]"} {
+		p.IgnoreIP = bad
+		if err := p.Validate(); err == nil {
+			t.Errorf("非法 ignoreip %q 应被拒", bad)
+		}
+	}
+}
+
+// TestBadbotRequiresExplicitIgnoreIP：按 UA 封禁的规则必须由使用者显式确认放行清单。
+func TestBadbotRequiresExplicitIgnoreIP(t *testing.T) {
+	p := Templates()["nginx-secops-badbot"]
+	if p.IgnoreIP != "" {
+		t.Errorf("badbot 模板不应预填 ignoreip（否则“显式确认”形同虚设）: %q", p.IgnoreIP)
+	}
+	p.Enabled = true
+	if err := p.Validate(); err == nil {
+		t.Fatal("badbot 启用且 ignoreip 为空时必须被拒")
+	}
+	p.IgnoreIP = DefaultIgnoreIP
+	if err := p.Validate(); err != nil {
+		t.Fatalf("显式填了 ignoreip 应允许启用: %v", err)
+	}
+	p.Enabled = false
+	p.IgnoreIP = ""
+	if err := p.Validate(); err != nil {
+		t.Errorf("未启用时不应要求 ignoreip: %v", err)
+	}
+}
+
+func TestDetectRealIP(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "nginx.conf")
+	full := "http {\n    set_real_ip_from 10.0.0.0/8;\n    real_ip_header X-Forwarded-For;\n}\n"
+	if err := os.WriteFile(conf, []byte(full), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info := DetectRealIP(dir)
+	if !info.Checked || !info.Configured || !info.SetRealIP || !info.RealIPHead {
+		t.Fatalf("完整配置应被识别: %+v", info)
+	}
+	if len(info.Files) != 1 {
+		t.Errorf("应记下命中的配置文件: %+v", info.Files)
+	}
+
+	if err := os.WriteFile(conf, []byte("    set_real_ip_from 10.0.0.0/8;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info = DetectRealIP(dir)
+	if !info.Checked || info.Configured || !info.SetRealIP || info.RealIPHead {
+		t.Fatalf("只配 set_real_ip_from 时 Configured 必须为 false: %+v", info)
+	}
+
+	empty := t.TempDir()
+	info = DetectRealIP(empty)
+	if info.Checked || info.Configured {
+		t.Errorf("空目录不应判定为已配置: %+v", info)
+	}
 }

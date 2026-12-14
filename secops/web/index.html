@@ -432,6 +432,12 @@
       <div class="row"><button id="f2b-refresh">刷新</button></div>
     </div>
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">内置 jail 模板</h3>
+    <div id="f2b-warn" class="msg warn" style="display:none;margin:6px 0 8px;white-space:pre-line"></div>
+    <div class="row" style="margin:0 0 8px">
+      <label style="display:inline-flex;align-items:center;gap:6px">
+        <input type="checkbox" id="f2b-shadow"> 影子期（banaction=dummy：只记录命中，不真封）
+      </label>
+    </div>
     <div id="f2btemplates" style="color:var(--muted)">（未加载）</div>
     <pre id="f2bpreview" style="display:none;margin-top:10px"></pre>
     <p style="color:var(--muted);margin:10px 0 0">
@@ -2937,10 +2943,22 @@ function renderF2BTemplates(v) {
     tg.textContent = cur ? '停用' : '启用';
     tg.disabled = !v.available;
     tg.onclick = async () => {
-      if (!confirm((cur ? '停用' : '启用') + ' jail ' + p.name + '？\n会写 /etc/fail2ban 并用 fail2ban-client reload 重载。')) return;
+      // 影子期：勾选后写 banaction=dummy，只记录命中，先观察 24h 再真封。
+      const shadow = $('f2b-shadow').checked;
+      const body = { name: p.name, enabled: !cur, shadow };
+      if (!cur && p.requires_ignoreip) {
+        // 按 UA 封禁的规则必须显式确认放行清单，否则先封的往往是自己的探针。
+        const v2 = prompt('「' + p.name + '」按 UA 封禁，误封监控探针代价高。\n请确认永不封禁的地址（ignoreip，空格分隔的 IP/CIDR）：',
+          p.ignoreip || '127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10');
+        if (v2 === null) return;
+        if (!v2.trim()) { alert('ignoreip 不能为空：请填入要放行的探针/内网地址'); return; }
+        body.ignoreip = v2.trim();
+      }
+      if (!confirm((cur ? '停用' : '启用') + ' jail ' + p.name + (shadow && !cur ? '（影子期，不真封）' : '') +
+        '？\n会写 /etc/fail2ban 并用 fail2ban-client reload 重载。')) return;
       try {
         const r = await api('/api/v1/f2b/jail', { method: 'POST', json: true,
-          body: JSON.stringify({ name: p.name, enabled: !cur, confirm: true }) });
+          body: JSON.stringify(Object.assign({ confirm: true }, body)) });
         const w = (r.result.warnings || []).join('；');
         alert((!cur ? '已启用 ' : '已停用 ') + p.name + (w ? '\n提示：' + w : ''));
         await loadF2B();
@@ -3066,6 +3084,10 @@ $('f2b-install-btn').onclick = async () => {
 
 async function loadF2B() {
   const r = await api('/api/v1/f2b/status');
+  const warnBox = $('f2b-warn');
+  const ws = r.warnings || [];
+  warnBox.style.display = ws.length ? 'block' : 'none';
+  warnBox.textContent = ws.map(x => '· ' + x).join('\n');
   const el = $('f2bstate');
   let st = '未安装';
   if (r.available) {

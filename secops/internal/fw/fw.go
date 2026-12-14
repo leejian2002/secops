@@ -17,13 +17,32 @@ import (
 
 // Backend 描述本机的防火墙现状。
 type Backend struct {
-	Kind      string   `json:"kind"`    // nft | ipset | ""（都没有）
-	Manager   string   `json:"manager"` // none | ufw | firewalld | nftables | iptables
-	NftBin    string   `json:"nft_bin,omitempty"`
-	IPSetBin  string   `json:"ipset_bin,omitempty"`
-	UFWActive bool     `json:"ufw_active"`
-	Firewalld bool     `json:"firewalld_active"`
-	Notes     []string `json:"notes,omitempty"`
+	Kind      string `json:"kind"`    // nft | ipset | ""（都没有）
+	Manager   string `json:"manager"` // none | ufw | firewalld | nftables | iptables
+	NftBin    string `json:"nft_bin,omitempty"`
+	IPSetBin  string `json:"ipset_bin,omitempty"`
+	UFWActive bool   `json:"ufw_active"`
+	Firewalld bool   `json:"firewalld_active"`
+	// IPTablesKind 区分 iptables-legacy 与 iptables-nft（两者规则不在同一处），
+	// 空表示没装 iptables。fail2ban 排查"封了没生效"经常就是看错了表。
+	IPTablesKind string   `json:"iptables_kind,omitempty"`
+	Notes        []string `json:"notes,omitempty"`
+}
+
+// iptablesKind 读 `iptables --version` 判断后端：legacy | nft | unknown。
+func iptablesKind() string {
+	out, err := exec.Command("iptables", "--version").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	s := strings.ToLower(string(out))
+	switch {
+	case strings.Contains(s, "nf_tables"):
+		return "nft"
+	case strings.Contains(s, "legacy"):
+		return "legacy"
+	}
+	return "unknown"
 }
 
 func (b Backend) String() string {
@@ -76,6 +95,15 @@ func Probe() Backend {
 	}
 	if b.Firewalld {
 		b.Notes = append(b.Notes, "检测到 firewalld：优先走 firewall-cmd 的 ipset/zone=drop 接口，避免抢管规则")
+	}
+	if look("iptables") != "" {
+		b.IPTablesKind = iptablesKind()
+		if b.IPTablesKind == "legacy" {
+			b.Notes = append(b.Notes, "iptables 是 legacy 后端（iptables-legacy）：fail2ban 用 nftables-multiport 时规则落在 nft 表 f2b-* 里，与 `iptables -L -n` 看到的不是同一份，排查要同时看 `nft list ruleset`")
+			if b.NftBin == "" {
+				b.Notes = append(b.Notes, "legacy iptables 且未找到 nft：nftables-multiport 会直接失效，请改用 iptables-multiport 或先装 nftables")
+			}
+		}
 	}
 	return b
 }
