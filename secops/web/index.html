@@ -1289,7 +1289,18 @@ function renderPolicyPorts(id, items, kind) {
     const row = document.createElement('div');
     row.className = 'pitem';
     const code = document.createElement('code');
-    const src = p.cidrs && p.cidrs.length ? p.cidrs.join(', ') : '全局 allow';
+    // 切忌把 allow 的"回退全局白名单"套到 deny 上：deny 没有来源维度，永远作用于所有来源。
+    let src;
+    if (kind === 'deny_ports') {
+      src = '所有来源（禁止）';
+    } else if (p.cidrs && p.cidrs.length) {
+      src = '白名单 ' + p.cidrs.join(', ');
+    } else {
+      const ga = (policyData && policyData.base_spec && policyData.base_spec.allow) || [];
+      src = '沿用全局白名单' + (ga.length
+        ? '（' + ga.slice(0, 6).join(', ') + (ga.length > 6 ? ' …' : '') + '）'
+        : '（allow 为空，保存会被拒绝）');
+    }
     code.textContent = p.port + '/' + (p.proto || 'tcp') + ' ← ' + src + (p.note ? '  # ' + p.note : '');
     const btn = document.createElement('button');
     btn.textContent = '移除';
@@ -1310,6 +1321,13 @@ async function loadPolicy() {
     ['overlay', r.overlay_path + '（' + ((ov.origins || []).length) + ' 条来源记录）'],
     ['规则计数', JSON.stringify(r.counts || {})]
   ];
+  const cnt = r.counts || {};
+  if (cnt.port_deny) {
+    const fwdp = cnt.port_deny_forward || 0;
+    rows.push(['端口封禁覆盖',
+      fwdp ? `宿主直连 + 容器转发（${fwdp} 个端口）` : '仅宿主直连（容器发布端口不受 deny_ports 约束）',
+      fwdp ? 'ok' : 'warn']);
+  }
   if (r.pending) rows.push(['待确认', r.pending.snapshot_id + ' / 截止 ' + new Date(r.pending.deadline).toLocaleString(), 'warn']);
   if (r.compile_error) rows.push(['编译问题', r.compile_error, 'bad']);
   if ((r.blocking || []).length) rows.push(['阻断冲突', r.blocking.join('；'), 'bad']);

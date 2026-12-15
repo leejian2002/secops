@@ -33,6 +33,9 @@ type Overlay struct {
 	DropIfaces []string `json:"drop_ifaces,omitempty"`
 	// EnableDocker 表示"已确认要把容器流量纳入 forward 治理"
 	EnableDocker bool `json:"enable_docker,omitempty"`
+	// DenyForwardPorts 让 deny_ports 同时覆盖容器发布端口（DNAT 后走 forward）。
+	// 用指针区分"未写"（沿用策略文件，默认 false）与显式开关。
+	DenyForwardPorts *bool `json:"deny_forward_ports,omitempty"`
 	// Origins 记录每条增量由哪个建议/操作产生，便于审计回溯
 	Origins []string `json:"origins,omitempty"`
 }
@@ -88,6 +91,9 @@ func ApplyOverlay(spec Spec, ov Overlay) Spec {
 	out.DenyPorts = append(append([]PortDenySpec{}, spec.DenyPorts...), ov.DenyPorts...)
 	if ov.EnableDocker {
 		out.Docker.Enabled = true
+	}
+	if ov.DenyForwardPorts != nil {
+		out.Docker.DenyForwardPorts = *ov.DenyForwardPorts
 	}
 	if len(ov.ExtraIfaces) > 0 || len(ov.DropIfaces) > 0 {
 		drop := map[string]bool{}

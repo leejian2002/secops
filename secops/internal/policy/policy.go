@@ -41,6 +41,9 @@ type DockerSpec struct {
 	Ifaces  []string `json:"ifaces"` // 容器网桥名，空则尝试自动发现
 	// EgressDeny 用指针是为了区分"未写"与"显式 false"；默认 true。
 	EgressDeny *bool `json:"egress_deny,omitempty"`
+	// DenyForwardPorts 为 true 时，deny_ports 同时作用于"DNAT 后走 forward"的容器发布端口。
+	// 默认 false：只封宿主 input，不改变既有部署的连通性。
+	DenyForwardPorts bool `json:"deny_forward_ports,omitempty"`
 }
 
 // Spec 是 fw 策略文件的内容（etc/policy/fw.json）。
@@ -191,6 +194,16 @@ func Compile(s Spec, defaultTable string) (Compiled, error) {
 			egress = *s.Docker.EgressDeny
 		}
 		dr = &fw.DockerRules{Ifaces: ifaces, AllowOnly: s.AllowOnly, EgressDeny: egress}
+		if s.Docker.DenyForwardPorts {
+			if len(portDenies) == 0 {
+				c.Warnings = append(c.Warnings, "docker.deny_forward_ports 已开启但没有 deny_ports：不会产生转发侧封禁")
+			} else {
+				// 只对外部来源生效：同宿主容器互访由渲染层显式 accept 豁免。
+				dr.PortDenies = portDenies
+				c.Warnings = append(c.Warnings, fmt.Sprintf(
+					"deny_ports 已覆盖容器转发（%d 个端口）：外部来源经 DNAT 后同样被丢弃；容器互访与宿主本机访问被显式放行", len(portDenies)))
+			}
+		}
 		if s.AllowOnly {
 			c.Warnings = append(c.Warnings, "allow_only 与 docker 同时开启：forward 白名单只作用于入向，容器→容器/容器→外网的出向不受限")
 		}

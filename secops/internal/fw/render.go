@@ -45,6 +45,9 @@ type DockerRules struct {
 	AllowOnly bool
 	// EgressDeny 时对"容器出向"做黑名单丢弃（挡挖矿回连 C2）。
 	EgressDeny bool
+	// PortDenies 是需要覆盖容器发布端口的封禁（dnat 后走 forward，input 链看不到）。
+	// 只对外部来源生效：同宿主容器互访（iifname=网桥）被显式 accept 豁免。
+	PortDenies []PortRule
 }
 
 // Ruleset 是要渲染进 nftables 的集合内容（按来源拆分，便于按来源观察命中）。
@@ -87,8 +90,10 @@ func (rs Ruleset) Counts() map[string]int {
 	}
 	if rs.Docker != nil {
 		c["docker_ifaces"] = len(rs.Docker.Ifaces)
+		c["port_deny_forward"] = len(rs.Docker.PortDenies)
 	} else {
 		c["docker_ifaces"] = 0
+		c["port_deny_forward"] = 0
 	}
 	return c
 }
@@ -163,6 +168,14 @@ func (rs Ruleset) validate() error {
 		for _, i := range rs.Docker.Ifaces {
 			if !ifaceRe.MatchString(i) {
 				return fmt.Errorf("非法网桥名 %q（只允许字母数字 _ . - :）", i)
+			}
+		}
+		for _, pd := range rs.Docker.PortDenies {
+			if !validProto(pd.Proto) {
+				return fmt.Errorf("容器转发端口封禁 proto 必须是 tcp|udp: %q", pd.Proto)
+			}
+			if pd.Port < 1 || pd.Port > 65535 {
+				return fmt.Errorf("容器转发端口封禁端口越界: %d", pd.Port)
 			}
 		}
 	}
@@ -299,6 +312,19 @@ func Render(rs Ruleset) (string, error) {
 			b.WriteString("    # 严格白名单只作用于入向，出向仍放行（否则容器断网断 DNS）\n")
 			fmt.Fprintf(&b, "    oifname %s ip  saddr != @allow4 counter drop\n", ifs)
 			fmt.Fprintf(&b, "    oifname %s ip6 saddr != @allow6 counter drop\n", ifs)
+		}
+		if len(rs.Docker.PortDenies) > 0 {
+			// 显式豁免同宿主容器互访/网桥来源：直接 accept，而不是指望"规则碰巧不匹配"。
+			// 位置在 intel/manual/geo 之后：容器之间的横向流量仍然受情报黑名单约束。
+			b.WriteString("    # 容器互访/网桥来源显式豁免（保住同宿主业务；外部来源经 DNAT 后仍按端口丢弃）\n")
+			fmt.Fprintf(&b, "    iifname %s accept\n", ifs)
+			for _, pd := range rs.Docker.PortDenies {
+				cmt := ""
+				if pd.Note != "" {
+					cmt = ` comment "` + pd.Note + `"`
+				}
+				fmt.Fprintf(&b, "    oifname %s %s dport %d counter drop%s\n", ifs, pd.Proto, pd.Port, cmt)
+			}
 		}
 		b.WriteString("  }\n")
 		if rs.Docker.EgressDeny {

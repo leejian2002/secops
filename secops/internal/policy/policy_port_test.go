@@ -115,6 +115,64 @@ func TestCompileDockerEnableWithoutAnyIface(t *testing.T) {
 	}
 }
 
+func TestCompileDockerDenyForwardPorts(t *testing.T) {
+	base := Spec{
+		Allow:     []string{"203.0.113.7/32"},
+		DenyPorts: []PortDenySpec{{Port: 6379, Proto: "tcp", Note: "redis 绝不外露"}},
+		Docker:    DockerSpec{Enabled: true, Ifaces: []string{"docker0"}},
+	}
+	// 默认关闭：deny_ports 只进宿主 input，不改动既有部署的容器连通性
+	c, err := Compile(base, "secops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RS.Docker == nil || len(c.RS.Docker.PortDenies) != 0 {
+		t.Fatalf("未开启时不应把 deny_ports 渲染进 forward: %+v", c.RS.Docker)
+	}
+	if n := c.RS.Counts()["port_deny_forward"]; n != 0 {
+		t.Errorf("未开启时 port_deny_forward 应为 0，实际 %d", n)
+	}
+
+	// 显式开启：同时覆盖宿主 input 与容器转发，并给出可见提示
+	base.Docker.DenyForwardPorts = true
+	c2, err := Compile(base, "secops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.RS.Docker == nil || len(c2.RS.Docker.PortDenies) != 1 {
+		t.Fatalf("开启后 deny_ports 应渲染进 forward: %+v", c2.RS.Docker)
+	}
+	if n := c2.RS.Counts()["port_deny_forward"]; n != 1 {
+		t.Errorf("port_deny_forward 应为 1，实际 %d", n)
+	}
+	if !strings.Contains(strings.Join(c2.Warnings, "|"), "已覆盖容器转发") {
+		t.Errorf("应告知已覆盖容器转发，实际 %v", c2.Warnings)
+	}
+
+	// 开了开关但没有 deny_ports：只提示，不报错
+	base.DenyPorts = nil
+	c3, err := Compile(base, "secops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(c3.Warnings, "|"), "没有 deny_ports") {
+		t.Errorf("空 deny_ports 时应提示无效，实际 %v", c3.Warnings)
+	}
+}
+
+func TestOverlayDenyForwardPorts(t *testing.T) {
+	on := true
+	out := ApplyOverlay(Spec{}, Overlay{DenyForwardPorts: &on})
+	if !out.Docker.DenyForwardPorts {
+		t.Error("overlay 应能显式打开 deny_forward_ports")
+	}
+	off := false
+	out = ApplyOverlay(Spec{Docker: DockerSpec{DenyForwardPorts: true}}, Overlay{DenyForwardPorts: &off})
+	if out.Docker.DenyForwardPorts {
+		t.Error("overlay 应能显式关闭 deny_forward_ports")
+	}
+}
+
 func TestLoadSamplePolicyWithDockerAndPorts(t *testing.T) {
 	// 端到端：样例文件必须能被 Load+Compile 跑通，防止文档与代码漂移
 	data := `{

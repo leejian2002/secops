@@ -1,7 +1,7 @@
 {
   "_comment": "白名单优先：allow 内的地址即使命中情报也不会被丢包（见 netutil.CheckConflicts）。allow_only=true 时只允许 allow 集。",
   "_comment_ports": "allow_ports 的 cidrs 省略时回退到全局 allow；同一端口同时出现在 allow_ports 与 deny_ports 会报错（语义矛盾）。",
-  "_comment_docker": "docker.enabled 开启后由 forward 链（priority -10）治理容器入站流量。ifaces 留空会尝试自动发现 docker0/br-*，仍为空则报错；建议写死网桥名（用 secops env 查）。egress_deny 默认 true。",
+  "_comment_docker": "docker.enabled 开启后由 forward 链（priority -10）治理容器入站流量。ifaces 留空会尝试自动发现 docker0/br-*，仍为空则报错；建议写死网桥名（用 secops env 查）。egress_deny 默认 true。deny_forward_ports=true 时 deny_ports 同时覆盖「DNAT 后走 forward」的容器发布端口（默认 false，仅封宿主 input）。",
   "table": "secops",
   "allow": [
     "203.0.113.7/32",
@@ -23,6 +23,7 @@
   "docker": {
     "enabled": false,
     "ifaces": ["docker0"],
-    "egress_deny": true
+    "egress_deny": true,
+    "deny_forward_ports": false
   }
 }

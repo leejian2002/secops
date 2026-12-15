@@ -75,6 +75,7 @@ func (s *Server) defaultPolicyRaw() []byte {
 		"deny_ports":  []any{},
 		"docker": map[string]any{
 			"enabled": false, "ifaces": []string{}, "egress_deny": true,
+			"deny_forward_ports": false,
 		},
 	}, "", "  ")
 	return append(b, '\n')
