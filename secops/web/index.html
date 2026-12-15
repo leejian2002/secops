@@ -141,6 +141,37 @@
         flex-wrap: wrap; margin-top: 9px; }
   .sugitem .sugops button { min-width: 96px; white-space: nowrap; }
   .sugitem .sugops .sugmanual { color: var(--muted); font-size: 12.5px; margin-right: auto; }
+  /* 条目编辑器：先选类型再填值；国家/ASN 用可搜索多选，窄窗口也不允许横向溢出 */
+  .entryform { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .entryrow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .entryrow input[type=text] { flex: 1 1 200px; min-width: 0; }
+  .etype { flex: 0 0 auto; width: 108px; }
+  .etype-box { flex: 1 1 220px; min-width: 0; }
+  .etype-box[hidden] { display: none !important; }
+  .etype-box > input[type=text] { width: 100%; }
+  .pick { position: relative; min-width: 0; }
+  .pickbtn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis;
+        white-space: nowrap; color: var(--text); }
+  .pickbtn.on { border-color: var(--accent); }
+  .pickpanel { position: absolute; z-index: 40; left: 0; right: 0; top: calc(100% + 4px);
+        background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+        box-shadow: 0 10px 22px rgba(0, 0, 0, .55); }
+  .pickpanel[hidden] { display: none !important; }
+  .picksearch { width: 100%; }
+  .picklist { display: flex; flex-direction: column; gap: 2px; max-height: 220px;
+        overflow-y: auto; margin-top: 6px; }
+  .pickitem { display: flex; align-items: center; gap: 8px; font-size: 12.5px;
+        padding: 3px 4px; border-radius: 4px; cursor: pointer; }
+  .pickitem:hover { background: #1b262b; }
+  .pickitem.off { color: var(--muted); cursor: default; }
+  .pickitem .pname { flex: 1 1 auto; min-width: 0; overflow: hidden;
+        text-overflow: ellipsis; white-space: nowrap; }
+  .pickitem .pcount { color: var(--muted); white-space: nowrap; font-size: 12px; }
+  .pickitem .pcount.hit { color: var(--accent); }
+  .pickitem button { padding: 2px 8px; font-size: 11.5px; white-space: nowrap; }
+  .pickhint { margin-top: 6px; font-size: 12px; white-space: pre-line; color: var(--muted); }
+  .pickhint:empty { display: none; }
+  .pickempty { color: var(--muted); font-size: 12.5px; padding: 6px 4px; }
   /* 窄窗口：单列、表头提示换行、操作按钮不挤在一起；宽表格仍由 .tablewrap 横向滚动 */
   @media (max-width: 1100px) {
     .rptgrid { grid-template-columns: 1fr 1fr; }
@@ -247,28 +278,50 @@
       <div class="rptcard">
         <h3>白名单 <span class="meta">永不封 · 优先级最高</span></h3>
         <div id="allowentries" class="iplist">（空）</div>
-        <div class="row">
-          <input type="text" id="ae-cidrs" placeholder="CIDR（可留空）">
-          <input type="text" id="ae-countries" placeholder="国家代码，如 CN,US" style="width:140px">
-          <input type="text" id="ae-asns" placeholder="ASN，如 4134" style="width:110px">
-          <input type="text" id="ae-note" placeholder="备注">
-          <button class="primary" id="ae-add">添加并应用</button>
+        <div class="entryform">
+          <div class="entryrow">
+            <select id="ae-type" class="etype" aria-label="白名单条目类型">
+              <option value="cidr">IP 段</option>
+              <option value="country">国家</option>
+              <option value="asn">ASN</option>
+            </select>
+            <div class="etype-box" id="ae-box-cidr">
+              <input type="text" id="ae-cidrs" placeholder="CIDR，可多个（v4/v6）">
+            </div>
+            <div class="etype-box" id="ae-box-country" hidden><div id="ae-country"></div></div>
+            <div class="etype-box" id="ae-box-asn" hidden><div id="ae-asn"></div></div>
+          </div>
+          <div class="entryrow">
+            <input type="text" id="ae-note" placeholder="备注（可选）">
+            <button class="primary" id="ae-add">添加并应用</button>
+          </div>
         </div>
         <div id="ae-msg" class="msg" role="status" aria-live="polite"></div>
-        <p class="msg">白名单=永不封：accept 在 priority -200，先于所有 drop（-100）。与黑名单重叠时白名单赢，编译会给出提示。国家/ASN 需要先装库并生成集合。旧的 allow 列表会自动折算到这里，不用手工迁移。</p>
+        <p class="msg">白名单=永不封：accept 在 priority -200，先于所有 drop（-100）。与黑名单重叠时白名单赢，编译会给出提示。国家/ASN 只能选已生成集合的项；列表里的「生成」可当场补集合。旧的 allow 列表会自动折算到这里，不用手工迁移。</p>
       </div>
       <div class="rptcard">
         <h3>禁止条目 <span class="meta">CIDR / 国家 / ASN</span></h3>
         <div id="denyentries" class="iplist">（空）</div>
-        <div class="row">
-          <input type="text" id="de-cidrs" placeholder="CIDR（可留空）">
-          <input type="text" id="de-countries" placeholder="国家代码，如 RU" style="width:140px">
-          <input type="text" id="de-asns" placeholder="ASN，如 4134" style="width:110px">
-          <input type="text" id="de-note" placeholder="备注">
-          <button class="primary" id="de-add">添加并应用</button>
+        <div class="entryform">
+          <div class="entryrow">
+            <select id="de-type" class="etype" aria-label="禁止条目类型">
+              <option value="cidr">IP 段</option>
+              <option value="country">国家</option>
+              <option value="asn">ASN</option>
+            </select>
+            <div class="etype-box" id="de-box-cidr">
+              <input type="text" id="de-cidrs" placeholder="CIDR，可多个（v4/v6）">
+            </div>
+            <div class="etype-box" id="de-box-country" hidden><div id="de-country"></div></div>
+            <div class="etype-box" id="de-box-asn" hidden><div id="de-asn"></div></div>
+          </div>
+          <div class="entryrow">
+            <input type="text" id="de-note" placeholder="备注（可选）">
+            <button class="primary" id="de-add">添加并应用</button>
+          </div>
         </div>
         <div id="de-msg" class="msg" role="status" aria-live="polite"></div>
-        <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。旧的 manual_deny 会自动折算到这里。</p>
+        <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库/未生成会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。旧的 manual_deny 会自动折算到这里。</p>
       </div>
       <div class="rptcard">
         <h3>geo 集合 <span class="meta">只读查看 / 清理</span></h3>
@@ -693,6 +746,7 @@
     </div>
     <div id="geobox" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="georefresh">刷新</button></div>
+    <div class="rptcard" id="geocollections" style="margin-top:10px;color:var(--muted)">（集合仓库未加载）</div>
     <div class="rptcard" style="margin-top:10px">
       <h3>本地 CSV 构建（不联网）</h3>
       <label>库类型（决定列格式：Country/City 十列，ASN 四列）</label>
@@ -1327,6 +1381,8 @@ async function policyEntrySource(list, addEntries, removeEntries) {
     (r.pending ? '已应用，需在 ' + left + ' 秒内点上方「确认生效」，否则自动回滚。' : '已保存（无需确认）。');
   try {
     await loadPolicy(); await loadStatus();
+    // 条目引用了哪个集合会直接反映在「集合仓库 → 被引用」里，添加/移除后要一起刷新。
+    await loadGeoCollections(true).catch(function () {});
     setMsg(msgId, okText, 'ok');
     if (isAdd) $('planmsg').textContent = '';
   } catch (e) {
@@ -1339,8 +1395,20 @@ async function policyEntrySource(list, addEntries, removeEntries) {
 function entryText(e) {
   const parts = [];
   if ((e.cidrs || []).length) parts.push(e.cidrs.join(', '));
-  if ((e.countries || []).length) parts.push('国家 ' + e.countries.join(','));
-  if ((e.asns || []).length) parts.push('ASN ' + e.asns.join(','));
+  if ((e.countries || []).length) {
+    parts.push('国家 ' + e.countries.map(function (cc) {
+      const c = geoCollData ? geoCountryOption(cc) : null;
+      if (!c) return cc;
+      return cc + (c.generated ? '（' + c.entries + ' 条）' : '（缺集合）');
+    }).join(','));
+  }
+  if ((e.asns || []).length) {
+    parts.push('ASN ' + e.asns.map(function (n) {
+      const a = geoCollData ? geoASNOption(n) : null;
+      if (!a) return String(n);
+      return n + (a.generated ? '（' + a.entries + ' 条）' : (a.in_library ? '（未生成）' : '（库里没有）'));
+    }).join(','));
+  }
   return parts.join(' + ') + (e.note ? '  # ' + e.note : '');
 }
 
@@ -1361,31 +1429,46 @@ function renderPolicyEntries(id, items, list) {
 }
 
 function readSourceEntry(prefix) {
-  const cidrs = $(prefix + '-cidrs').value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
-  const countries = $(prefix + '-countries').value.split(/[\s,]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
-  const asns = $(prefix + '-asns').value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean).map(function (x) {
-    return parseInt(x.replace(/^AS/i, ''), 10);
-  }).filter(function (n) { return !isNaN(n) && n > 0; });
+  const type = $(prefix + '-type').value;
   const note = $(prefix + '-note').value.trim();
-  return { cidrs: cidrs, countries: countries, asns: asns, note: note };
+  const e = { cidrs: [], countries: [], asns: [], note: note };
+  if (type === 'cidr') {
+    e.cidrs = $(prefix + '-cidrs').value.split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+  } else if (type === 'country') {
+    const p = entryPickers[prefix + 'Country'];
+    e.countries = p ? p.selected() : [];
+  } else {
+    const p = entryPickers[prefix + 'Asn'];
+    e.asns = (p ? p.selected() : []).map(function (n) { return parseInt(n, 10); })
+      .filter(function (n) { return !isNaN(n) && n > 0; });
+  }
+  return e;
 }
 
 async function addSourceEntry(prefix, list) {
   const msgId = policyMsgId(list);
   const btn = $(prefix + '-add');
+  const type = $(prefix + '-type').value;
   const e = readSourceEntry(prefix);
-  if (!e.cidrs.length && !e.countries.length && !e.asns.length) {
-    setMsg(msgId, '至少填 CIDR、国家或 ASN 之一', 'bad');
+  if (type === 'cidr' && !e.cidrs.length) {
+    setMsg(msgId, '请填写 IP 段（CIDR），例如 203.0.113.0/24 或 2001:db8::/32', 'bad');
     return;
   }
-  const badCC = e.countries.find(function (c) { return !/^[A-Z]{2}$/.test(c); });
-  if (badCC) {
-    setMsg(msgId, '国家代码必须是两位字母（如 CN / US），当前：' + badCC, 'bad');
-    return;
+  if (type === 'country') {
+    if (!e.countries.length) { setMsg(msgId, '请在下拉里选择至少一个国家', 'bad'); return; }
+    const missing = e.countries.filter(function (cc) { return !geoGeneratedCountry(cc); });
+    if (missing.length) {
+      setMsg(msgId, '国家 ' + missing.join('、') + ' 还没有集合：先点下拉里对应项的「生成」，再添加', 'bad');
+      return;
+    }
   }
-  if ($(prefix + '-asns').value.trim() && !e.asns.length) {
-    setMsg(msgId, 'ASN 必须是正整数（如 4134），可带 AS 前缀', 'bad');
-    return;
+  if (type === 'asn') {
+    if (!e.asns.length) { setMsg(msgId, '请在下拉里选择至少一个 ASN', 'bad'); return; }
+    const missing = e.asns.filter(function (n) { return !geoGeneratedASN(n); });
+    if (missing.length) {
+      setMsg(msgId, 'ASN ' + missing.join('、') + ' 还没有集合：先点下拉里对应项的「生成」，再添加', 'bad');
+      return;
+    }
   }
   const oldText = btn.textContent;
   btn.disabled = true;
@@ -1393,7 +1476,10 @@ async function addSourceEntry(prefix, list) {
   setMsg(msgId, '正在提交并应用…', '');
   try {
     if (await policyEntrySource(list, [e], [])) {
-      ['-cidrs', '-countries', '-asns', '-note'].forEach(function (s) { $(prefix + s).value = ''; });
+      $(prefix + '-cidrs').value = '';
+      $(prefix + '-note').value = '';
+      if (entryPickers[prefix + 'Country']) entryPickers[prefix + 'Country'].clear();
+      if (entryPickers[prefix + 'Asn']) entryPickers[prefix + 'Asn'].clear();
     }
   } finally {
     btn.disabled = false;
@@ -2693,7 +2779,7 @@ function geoCard(g) {
     geoBuildFlash = null;
   } else if (!g.present) {
     genMsg.style.color = 'var(--warn)';
-    genMsg.textContent = '库还没装：先完成上面『③ 保存并下载』（没有 key 就先点『① 去注册』），装好库再回来生成集合。';
+    genMsg.textContent = '库还没装：先在上面粘 License Key 并点「保存凭据」，再对 Country/City 库点「下载」，装好库再回来生成集合。';
   } else if (!(g.countries || []).length) {
     genMsg.style.color = 'var(--warn)';
     genMsg.textContent = '还没选国家：勾选常用国家或手填两位国家码，再点『保存并生成集合』。';
@@ -2791,31 +2877,34 @@ function geoCard(g) {
 
   const btn = document.createElement('button');
   btn.className = 'primary';
-  btn.textContent = '③ 保存并下载';
-  btn.disabled = !g.download_allowed;
+  btn.textContent = '② 保存凭据';
   row.appendChild(btn);
-  const libSel = document.createElement('select');
-  libSel.style.width = '170px';
-  [['country', 'Country（国家）'], ['city', 'City（省/市）'], ['asn', 'ASN（自治域）']]
-    .forEach(function (pair) {
-      const o = document.createElement('option');
-      o.value = pair[0]; o.textContent = pair[1];
-      libSel.appendChild(o);
-    });
-  row.appendChild(libSel);
   card.appendChild(row);
 
-  // 三份库各自的状态：装没装、哪天的数据、多少条。省/市只有 City 有，ASN 单独一份。
+  // 三份库各自的状态：装没装、哪天的数据、多少条，并各自带「下载/重下」。
+  // 一库一键比“选类型再点一次下载”少一步，也不会出现“选错库下错文件”。
   const libBox = document.createElement('div');
-  libBox.style.cssText = 'color:var(--muted);font-size:12px;margin-top:6px;white-space:pre-line';
-  libBox.textContent = (g.libraries || []).map(function (l) {
-    const name = { country: 'Country', city: 'City', asn: 'ASN' }[l.kind] || l.kind;
-    if (!l.present) return name + '：未安装（' + l.edition + '）';
-    const parts = [name + '：已安装 ' + (l.size_bytes / 1048576).toFixed(1) + ' MB'];
-    if (l.build_date) parts.push('数据 ' + l.build_date);
-    if (l.blocks) parts.push(l.blocks + ' 条网段');
-    return parts.join(' · ') + (l.note ? '　— ' + l.note : '');
-  }).join('\n');
+  libBox.style.cssText = 'margin-top:8px;font-size:12px;color:var(--muted)';
+  (g.libraries || []).forEach(function (l) {
+    const row2 = document.createElement('div');
+    row2.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--line)';
+    const name = { country: 'Country（国家）', city: 'City（省/市）', asn: 'ASN（自治域）' }[l.kind] || l.kind;
+    const txt = document.createElement('span');
+    txt.style.cssText = 'flex:1 1 220px;min-width:0;overflow-wrap:anywhere';
+    txt.textContent = l.present
+      ? name + ' · 已安装 ' + (l.size_bytes / 1048576).toFixed(1) + ' MB'
+        + (l.build_date ? ' · 数据 ' + l.build_date : '')
+        + (l.blocks ? ' · ' + l.blocks + ' 条网段' : '')
+      : name + ' · 未安装（' + l.edition + '）';
+    const dl = document.createElement('button');
+    dl.textContent = l.present ? '重下' : '下载';
+    dl.disabled = !g.download_allowed;
+    if (!g.download_allowed) dl.title = '当前数据源/开关不允许在线下载';
+    dl.onclick = function () { downloadKind(l.kind, dl); };
+    row2.appendChild(txt);
+    row2.appendChild(dl);
+    libBox.appendChild(row2);
+  });
   card.appendChild(libBox);
 
   const msg = document.createElement('div');
@@ -2825,28 +2914,22 @@ function geoCard(g) {
     msg.textContent = geoFlash.text;
     geoFlash = null;
   } else {
-    msg.textContent = g.has_key ? '凭据已保存（只显示尾 4 位）· 点一次下载就够，别反复点（对方有每日次数限制）'
-                                : '还没有 key：先注册，把 License Key 粘回来';
+    msg.textContent = g.has_key ? '凭据已保存（只显示尾 4 位）· 下载有每日次数限制，别反复点'
+                                : '还没有 key：先注册，把 License Key 粘回来并保存凭据';
     if (!g.enabled) msg.textContent = 'GeoIP 已在管理台关闭：先在上方打开开关';
     else if (g.source === 'local') msg.textContent = '当前数据源是本地 CSV：不允许在线下载，直接使用本机库文件';
   }
   card.appendChild(msg);
 
-  btn.onclick = async () => {
-    const key = inp.value.trim();
-    const accountId = acc.value.trim();
-    const kind = libSel.value;
-    if (!key && !g.has_key) { alert('先粘 License Key'); return; }
-    btn.disabled = true;
-    btn.textContent = '下载中…';
+  // downloadKind 供每份库的「下载/重下」按钮复用，保证与保存凭据共用同一套错误提示。
+  async function downloadKind(kind, libBtn) {
+    if (!g.has_key) { alert('先粘 License Key 并点「保存凭据」，再下载'); return; }
+    const old = libBtn.textContent;
+    libBtn.disabled = true;
+    libBtn.textContent = '下载中…';
     msg.style.color = 'var(--muted)';
-    msg.textContent = '正在保存凭据并下载 ' + kind + ' 库（GeoLite2 约几十 MB，最长等 4 分钟）…';
+    msg.textContent = '正在下载 ' + kind + ' 库（GeoLite2 约几十 MB，最长等 4 分钟）…';
     try {
-      if (key) {
-        await api('/api/v1/geo/key', { method: 'POST', json: true,
-          body: JSON.stringify({ account_id: accountId, license_key: key }) });
-        inp.value = '';
-      }
       const t0 = Date.now();
       const r = await api('/api/v1/geo/download', { method: 'POST', json: true, body: JSON.stringify({ kind: kind }) });
       const secs = ((Date.now() - t0) / 1000).toFixed(1);
@@ -2867,9 +2950,31 @@ function geoCard(g) {
       }
       msg.style.color = 'var(--danger)';
       msg.textContent = t;
+      libBtn.disabled = false;
+      libBtn.textContent = old;
     }
-    btn.textContent = '③ 保存并下载';
-    btn.disabled = false;
+  }
+
+  btn.onclick = async () => {
+    const key = inp.value.trim();
+    const accountId = acc.value.trim();
+    if (!key && !g.has_key) { alert('先粘 License Key'); return; }
+    if (!key) { msg.style.color = 'var(--muted)'; msg.textContent = '凭据已在，直接用下方每份库的「下载/重下」'; return; }
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    msg.style.color = 'var(--muted)';
+    msg.textContent = '正在保存凭据…';
+    try {
+      await api('/api/v1/geo/key', { method: 'POST', json: true,
+        body: JSON.stringify({ account_id: accountId, license_key: key }) });
+      inp.value = '';
+      await loadGeo();
+    } catch (e) {
+      msg.style.color = 'var(--danger)';
+      msg.textContent = '保存失败：' + e.message;
+      btn.disabled = false;
+      btn.textContent = '② 保存凭据';
+    }
   };
   return card;
 }
@@ -2888,6 +2993,389 @@ async function loadGeo() {
   refreshOverview();
   box.appendChild(geoCard(g));
   if (!$('geo-csv-path').value) $('geo-csv-path').value = g.data_file || '';
+  // 集合仓库与条目下拉共用同一份数据；失败不拖垮整个地理卡。
+  await loadGeoCollections().catch(function (e) {
+    if ($('geocollections')) $('geocollections').textContent = '集合仓库加载失败：' + e.message;
+  });
+}
+
+// ---------- 集合仓库 + 国家/ASN 可搜索多选 ----------
+// geoCollData 是 /api/v1/geo/collections 的最近结果：条目下拉与集合清单都从它取数。
+let geoCollData = null;
+const entryPickers = {};
+
+function geoCountryOption(cc) {
+  const list = (geoCollData && geoCollData.countries) || [];
+  for (const c of list) if (c.code === String(cc).toUpperCase()) return c;
+  return null;
+}
+function geoASNOption(n) {
+  const list = (geoCollData && geoCollData.asns) || [];
+  for (const a of list) if (String(a.asn) === String(n)) return a;
+  return null;
+}
+function geoGeneratedCountry(cc) {
+  const c = geoCountryOption(cc);
+  return !!(c && c.generated);
+}
+function geoGeneratedASN(n) {
+  const a = geoASNOption(n);
+  return !!(a && a.generated);
+}
+
+async function loadGeoCollections(force) {
+  if (geoCollData && !force) return geoCollData;
+  geoCollData = await api('/api/v1/geo/collections');
+  renderGeoCollections();
+  refreshEntryPickers();
+  return geoCollData;
+}
+
+async function searchASNOptions(q) {
+  const r = await api('/api/v1/geo/collections?q=' + encodeURIComponent(q));
+  return (r.asns || []).map(function (a) {
+    return { value: a.asn, label: 'AS' + a.asn + (a.name ? ' · ' + a.name : ''),
+      generated: !!a.generated, entries: a.entries || 0 };
+  });
+}
+
+// runGeoBuild 复用一个生成入口：既给下拉里的「生成」，也给集合仓库的「重建」。
+async function runGeoBuild(kind, payload) {
+  const r = await api('/api/v1/geo/build', { method: 'POST', json: true,
+    body: JSON.stringify(Object.assign({ kind: kind }, payload)) });
+  const j = await pollJob('/api/v1/geo/build/status', r.job.id, null, 600);
+  if (!j || j.status === 'error') throw new Error((j && j.error) || '构建失败');
+  await loadGeoCollections(true);
+  return j;
+}
+function generateCountryCollection(code) {
+  return runGeoBuild('country', { countries: [code] });
+}
+function generateASNCollection(asn) {
+  return runGeoBuild('asn', { asns: [asn] });
+}
+
+// createPicker 是可搜索多选组件：未生成的项仍然列出，置灰并给「生成」入口。
+function createPicker(host, opts) {
+  const state = { selected: new Set(), q: '', open: false, extra: [] };
+  host.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'pick';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'pickbtn';
+  const panel = document.createElement('div');
+  panel.className = 'pickpanel';
+  panel.hidden = true;
+  const search = document.createElement('input');
+  search.type = 'text';
+  search.className = 'picksearch';
+  search.placeholder = opts.searchPlaceholder || '搜索';
+  const list = document.createElement('div');
+  list.className = 'picklist';
+  const hint = document.createElement('div');
+  hint.className = 'pickhint';
+  panel.appendChild(search);
+  panel.appendChild(list);
+  panel.appendChild(hint);
+  wrap.appendChild(btn);
+  wrap.appendChild(panel);
+  host.appendChild(wrap);
+
+  function summary() {
+    const vals = Array.from(state.selected);
+    btn.textContent = vals.length
+      ? '已选 ' + vals.length + ' 项：' + vals.slice(0, 3).join('、') + (vals.length > 3 ? ' …' : '')
+      : opts.placeholder;
+    btn.classList.toggle('on', vals.length > 0);
+  }
+  function allItems() {
+    const map = {};
+    (opts.items ? opts.items() : []).concat(state.extra || []).forEach(function (it) {
+      if (it && map[String(it.value)] === undefined) map[String(it.value)] = it;
+    });
+    return Object.keys(map).map(function (k) { return map[k]; });
+  }
+  function matches(it, q) {
+    if (!q) return true;
+    const ql = q.toLowerCase();
+    if ((String(it.value) + ' ' + (it.label || '')).toLowerCase().indexOf(ql) >= 0) return true;
+    const num = ql.replace(/^as/, '');
+    return /^\d+$/.test(num) && String(it.value).indexOf(num) === 0;
+  }
+  function render() {
+    const q = state.q.trim();
+    list.innerHTML = '';
+    const rows = allItems().filter(function (it) { return matches(it, q); }).slice(0, 200);
+    if (!rows.length) {
+      const d = document.createElement('div');
+      d.className = 'pickempty';
+      d.textContent = q ? '没有匹配项（库里没有这个值）' : '还没有可选项：先在上方装 GeoLite2 库';
+      list.appendChild(d);
+    }
+    rows.forEach(function (it) {
+      const row = document.createElement('label');
+      row.className = 'pickitem' + (it.generated ? '' : ' off');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = state.selected.has(it.value);
+      cb.disabled = !it.generated;
+      cb.onchange = function () {
+        if (cb.checked) state.selected.add(it.value); else state.selected.delete(it.value);
+        summary();
+      };
+      const name = document.createElement('span');
+      name.className = 'pname';
+      name.textContent = it.label;
+      const cnt = document.createElement('span');
+      cnt.className = 'pcount' + (it.generated ? ' hit' : '');
+      cnt.textContent = it.generated ? (it.entries + ' 条') : '未生成';
+      row.appendChild(cb);
+      row.appendChild(name);
+      row.appendChild(cnt);
+      if (!it.generated) {
+        const gb = document.createElement('button');
+        gb.type = 'button';
+        gb.textContent = '生成';
+        gb.onclick = function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          gb.disabled = true;
+          gb.textContent = '生成中…';
+          hint.className = 'pickhint warn';
+          hint.textContent = '正在生成 ' + it.label + '…';
+          opts.onGenerate(it.value).then(function () {
+            state.selected.add(it.value);
+            state.extra = [];
+            hint.className = 'pickhint ok';
+            hint.textContent = it.label + ' 已生成，已自动勾选';
+            summary();
+            render();
+          }).catch(function (e) {
+            gb.disabled = false;
+            gb.textContent = '生成';
+            hint.className = 'pickhint bad';
+            hint.textContent = '生成失败：' + e.message;
+          });
+        };
+        row.appendChild(gb);
+      }
+      list.appendChild(row);
+    });
+  }
+
+  btn.onclick = function () {
+    state.open = !state.open;
+    panel.hidden = !state.open;
+    btn.blur();
+    if (state.open) {
+      search.value = '';
+      state.q = '';
+      render();
+      search.focus();
+    }
+  };
+  document.addEventListener('mousedown', function (ev) {
+    if (!wrap.contains(ev.target)) {
+      state.open = false;
+      panel.hidden = true;
+    }
+  });
+  let timer = null;
+  search.oninput = function () {
+    state.q = search.value;
+    render();
+    if (!opts.onSearch) return;
+    if (timer) clearTimeout(timer);
+    const q = state.q.trim();
+    if (!q) { state.extra = []; render(); return; }
+    timer = setTimeout(function () {
+      opts.onSearch(q).then(function (rows) {
+        state.extra = rows || [];
+        render();
+      }).catch(function () {});
+    }, 250);
+  };
+  summary();
+  render();
+  return {
+    selected: function () { return Array.from(state.selected); },
+    clear: function () {
+      state.selected.clear();
+      state.extra = [];
+      state.q = '';
+      search.value = '';
+      hint.textContent = '';
+      panel.hidden = true;
+      state.open = false;
+      summary();
+      render();
+    },
+    refresh: function () { summary(); render(); },
+  };
+}
+
+function refreshEntryPickers() {
+  Object.keys(entryPickers).forEach(function (k) {
+    try { entryPickers[k].refresh(); } catch (e) {}
+  });
+}
+
+function initEntryPickers() {
+  const countryItems = function () {
+    return ((geoCollData && geoCollData.countries) || []).map(function (c) {
+      return { value: c.code, label: c.code + (c.name ? ' · ' + c.name : ''),
+        generated: !!c.generated, entries: c.entries || 0 };
+    });
+  };
+  const asnItems = function () {
+    return ((geoCollData && geoCollData.asns) || []).map(function (a) {
+      return { value: a.asn, label: 'AS' + a.asn + (a.name ? ' · ' + a.name : ''),
+        generated: !!a.generated, entries: a.entries || 0 };
+    });
+  };
+  ['ae', 'de'].forEach(function (prefix) {
+    entryPickers[prefix + 'Country'] = createPicker($(prefix + '-country'), {
+      placeholder: '选择国家（可多选）',
+      searchPlaceholder: '搜索国家名或代码，如 CN / 中国',
+      items: countryItems,
+      onGenerate: generateCountryCollection,
+    });
+    entryPickers[prefix + 'Asn'] = createPicker($(prefix + '-asn'), {
+      placeholder: '选择 ASN（可多选）',
+      searchPlaceholder: '搜索 AS 编号或机构名，如 4134 / CHINANET',
+      items: asnItems,
+      onSearch: searchASNOptions,
+      onGenerate: generateASNCollection,
+    });
+  });
+}
+
+function updateEntryType(prefix) {
+  const t = $(prefix + '-type').value;
+  ['cidr', 'country', 'asn'].forEach(function (k) {
+    $(prefix + '-box-' + k).hidden = (k !== t);
+  });
+}
+
+// ---------- 集合仓库：清单 / 引用 / 重建 / 删除 ----------
+function collectionImpact(c) {
+  const refs = c.refs || [];
+  if (!refs.length) return '当前没有策略条目引用该集合。';
+  return '以下 ' + refs.length + ' 条策略条目会缺集合（应用时会被拒绝）：\n' +
+    refs.map(function (r) {
+      return '· ' + (r.list === 'allow_entries' ? '白名单' : '禁止') + '第 ' + r.index + ' 条：' + r.text;
+    }).join('\n');
+}
+
+function collectionRow(c) {
+  const row = document.createElement('div');
+  row.className = 'pitem';
+  row.style.flexWrap = 'wrap';
+  const code = document.createElement('code');
+  code.style.whiteSpace = 'normal';
+  code.textContent = c.label + (c.name ? ' ' + c.name : '') + ' [' + c.key + '] · '
+    + c.entries + ' 条 · ' + fmtTime(c.built_at);
+  row.appendChild(code);
+  const refs = document.createElement('span');
+  refs.style.cssText = 'flex:0 0 100%;font-size:12px;color:var(--muted);overflow-wrap:anywhere';
+  refs.textContent = (c.refs || []).length
+    ? '被引用：' + c.refs.map(function (r) {
+        return (r.list === 'allow_entries' ? '白名单' : '禁止') + '第 ' + r.index + ' 条';
+      }).join('、')
+    : '被引用：无';
+  row.appendChild(refs);
+  const ops = document.createElement('span');
+  ops.style.cssText = 'margin-left:auto;display:flex;gap:6px';
+  const rb = document.createElement('button');
+  rb.textContent = '重建';
+  rb.disabled = !c.rebuildable;
+  rb.title = c.rebuildable ? '按当前库重新生成这个集合' : '缺库或自定义键，不能一键重建';
+  rb.onclick = function () { rebuildCollection(c, rb); };
+  const del = document.createElement('button');
+  del.className = 'danger';
+  del.textContent = '删除';
+  del.onclick = function () { deleteCollection(c); };
+  ops.appendChild(rb);
+  ops.appendChild(del);
+  row.appendChild(ops);
+  return row;
+}
+
+async function deleteCollection(c) {
+  if (!confirm('删除集合 ' + c.label + '（' + c.entries + ' 条前缀）？\n\n' + collectionImpact(c) +
+    '\n\n只改状态库，不动已生效的内核规则。')) return;
+  try {
+    await api('/api/v1/geo/collections', { method: 'POST', json: true,
+      body: JSON.stringify({ action: 'delete', key: c.key, confirm: true }) });
+    await loadGeoCollections(true);
+    await loadPolicy().catch(function () {});
+    setMsg('geo-msg', '已删除集合 ' + c.label + '（' + c.entries + ' 条）', 'ok');
+  } catch (e) {
+    setMsg('geo-msg', '删除 ' + c.label + ' 失败：' + e.message, 'bad');
+  }
+}
+
+async function rebuildCollection(c, btn) {
+  if (!confirm('重建集合 ' + c.label + '？\n\n' + collectionImpact(c) +
+    '\n\n旧集合在新结果写入前继续有效；生成后仍需重新应用策略才会作用到内核。')) return;
+  btn.disabled = true;
+  btn.textContent = '重建中…';
+  try {
+    const r = await api('/api/v1/geo/collections', { method: 'POST', json: true,
+      body: JSON.stringify({ action: 'rebuild', key: c.key }) });
+    const j = await pollJob('/api/v1/geo/build/status', r.job.id, null, 600);
+    if (!j || j.status === 'error') throw new Error((j && j.error) || '构建失败');
+    const built = (j.result && j.result.countries) || [];
+    const got = built.length ? built[0].prefixes : 0;
+    await loadGeoCollections(true);
+    await loadPolicy().catch(function () {});
+    setMsg('geo-msg', '已重建集合 ' + c.label + '：' + got + ' 个前缀（需重新应用策略才生效）', 'ok');
+  } catch (e) {
+    setMsg('geo-msg', '重建 ' + c.label + ' 失败：' + e.message, 'bad');
+    btn.disabled = false;
+    btn.textContent = '重建';
+  }
+}
+
+function renderGeoCollections() {
+  const box = $('geocollections');
+  if (!box) return;
+  const d = geoCollData;
+  box.innerHTML = '';
+  if (!d) { box.textContent = '（集合仓库未加载）'; return; }
+  const h = document.createElement('h3');
+  h.textContent = '集合仓库 ';
+  const meta = document.createElement('span');
+  meta.className = 'meta';
+  meta.textContent = (d.collections || []).length + ' 个集合 · 共 ' + (d.total_entries || 0) + ' 条前缀';
+  h.appendChild(meta);
+  box.appendChild(h);
+  const intro = document.createElement('div');
+  intro.className = 'msg';
+  intro.textContent = '库状态与下载在上面『地理解析库』卡片；这里管理已生成的集合：看条数、看被哪些策略条目引用、可重建或删除。';
+  box.appendChild(intro);
+  if ((d.warnings || []).length) {
+    const w = document.createElement('div');
+    w.className = 'msg warn';
+    w.style.whiteSpace = 'pre-line';
+    w.style.marginTop = '6px';
+    w.textContent = d.warnings.join('\n');
+    box.appendChild(w);
+  }
+  const list = document.createElement('div');
+  list.className = 'iplist';
+  list.style.maxHeight = '360px';
+  list.style.marginTop = '8px';
+  if (!(d.collections || []).length) {
+    list.textContent = '（还没有集合：在上面的卡片里选国家后点「保存并生成集合」，或在条目下拉里点「生成」）';
+  }
+  (d.collections || []).forEach(function (c) { list.appendChild(collectionRow(c)); });
+  box.appendChild(list);
+  const tip = document.createElement('p');
+  tip.className = 'msg';
+  tip.textContent = '删除只改状态库、不动内核：已生效的规则不变，但引用它的条目下次应用会因缺集合被拒绝。重建完成后仍需重新应用策略才作用到内核。';
+  box.appendChild(tip);
 }
 
 // ---------- 手动扫描 / 隔离区 ----------
@@ -4215,6 +4703,8 @@ $('auditexport-jsonl').onclick = () => exportAudit('jsonl').catch(e => setMsg('a
 $('polreload').onclick = () => withBusy($('polreload'), '加载中…', () => loadPolicy()).catch(e => setMsg('planmsg', '加载失败：' + e.message, 'bad'));
 $('ae-add').onclick = () => addSourceEntry('ae', 'allow_entries');
 $('de-add').onclick = () => addSourceEntry('de', 'deny_entries');
+$('ae-type').onchange = () => updateEntryType('ae');
+$('de-type').onchange = () => updateEntryType('de');
 $('ao-save').onclick = () => saveAllowOnly($('ao-enabled').checked);
 $('ap-add').onclick = async () => {
   const port = parseInt($('ap-port').value, 10);
@@ -4471,6 +4961,8 @@ function refreshOverview() {
 }
 
 showView((location.hash || '').replace('#', '') || 'overview');
+
+initEntryPickers();
 
 bootstrap();
 </script>

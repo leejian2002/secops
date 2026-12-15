@@ -3024,6 +3024,92 @@ ip saddr != @allow4 ip saddr != @allow_geo4 ip saddr != @allow_asn4 counter drop
 
 ---
 
+## 6.38 条目类型化输入 + 集合仓库（2026-12-15）
+
+### 6.38.1 原来的问题
+
+上一轮把反馈闭环补齐了，但输入方式仍是三个裸文本框：国家要手打两位码、ASN 要手打数字。用户不知道：
+
+1. 自己打的国家码/ASN 在库里到底有没有；
+2. 生成了哪些集合、每个集合多少条、被哪条策略引用；
+3. 集合能不能删、删了会影响谁——geo 卡当时只有只读回显。
+
+结果就是"填了 US 点添加，红字说缺集合"，只能再跑到地理卡里猜着生成。
+
+### 6.38.2 改法
+
+**后端**（`internal/api/geo_collections.go`、`internal/api/geo_catalog.go`、`internal/api/policy.go`）：
+
+- `GET /api/v1/geo/collections[?q=]`：返回三块数据
+  - `collections[]`：`key / kind / label / name / entries / built_at / source / library_present / rebuildable / refs[]`；
+    `refs` 是扫 `allow_entries`、`deny_entries` 得到的"白名单/禁止第 N 条"引用。
+  - `countries[]`：国家码 + 国家名（来自已装 Country/City CSV）+ 是否已生成 + 条数；
+  - `asns[]`：默认只回"已生成 + `geo.asns` + 策略引用"的小集合；带 `q` 时才扫整份 ASN 库按编号/机构名搜，最多 40 条。
+- `POST /api/v1/geo/collections`：
+  - `{action:"delete",key,confirm}`：只删 `state.geo` 里的集合，不碰内核；被条目引用且未带 `confirm` 时返回 **409 + `refs[]`**；
+  - `{action:"rebuild",key}`：按当前 Country/City/ASN 库后台重建（复用 `launchGeoBuild`），返回任务 ID 与引用范围；自定义集合键拒绝并说明原因。
+- 国家/ASN 候选直接从已装 CSV 读（`country_code/country_name`、`asn/as_name`），按文件大小 + 修改时间缓存，库一换自动失效；不内置会与库版本脱节的国家表。
+- `POST /api/v1/fw/policy/entries` 新增条目时先查 `GeoIndex`，按条目序号逐项校验：
+  `第 N 条：国家 JP 还没有集合——先在『地理与集合』卡片里生成该国家` / `ASN 64500` 同理。
+
+**前端**（`web/index.html`）：
+
+- 白名单/禁止条目两张卡都改为「先选类型（IP 段 / 国家 / ASN）→ 再填值」：
+  - IP 段仍是 CIDR 文本框（支持 v4/v6、逗号/空格多个）；
+  - 国家/ASN 换成可搜索多选：`CN · China · 19780 条`、`AS4134 · Chinanet · 15390 条`；未生成的项**不隐藏**，置灰显示「未生成」并带「生成」按钮，生成成功后自动勾选；
+  - ASN 搜索走后端 `?q=`，可输入 `13335` 或机构名片段；
+  - 客户端在提交前检查"选了但未生成"，服务端仍保留逐项校验作为兜底。
+- 条目列表带条数：`国家 CN（19780 条）`、`ASN 13335（2863 条）`；缺集合时显示 `（缺集合）/（未生成）/（库里没有）`。
+- 地理卡拆成「库 + 集合仓库」：
+  - 上半：Country/City/ASN 三份库各自显示版本日期、网段数、大小，并各自带「下载/重下」按钮（凭据保存与下载拆开，避免选错库）；
+  - 下半：集合清单显示条数、生成时间、被哪些条目引用；「重建/删除」前用 `confirm()` 列出受影响的条目（无引用则明确说"当前没有策略条目引用该集合"）。
+- 条目增删后会刷新集合仓库，避免"刚加的引用不显示"。
+
+不改策略引擎：仍写 `allow_entries / deny_entries`，白名单仍在 accept 链（-200）优先；快照 → 60 秒确认 → 超时回滚、待确认横幅与倒计时沿用上一轮实现。
+
+### 6.38.3 单测
+
+`internal/api/geo_collections_test.go`：
+
+- 集合清单：条数、生成时间、refs（allow/deny 分别命中）、国家名来自库、未生成国家仍在清单里；
+- ASN 候选：默认小集合、按编号/机构名搜索命中未生成的 ASN；
+- 删除：被引用时 409 且回 `refs`；`confirm=true` 后从状态库消失；
+- 重建：按库重新生成 `cn`，旧数据被替换；
+- 自定义键拒绝一键重建；
+- 条目接口：缺集合的国家/ASN 返回 400 并点名，生成集合后同一请求成功写入 `allow_entries`。
+
+### 6.38.4 dev-122 真实验证（2026-12-15）
+
+真实页面（SSH 隧道，960/961px 宽）+ netns 真实连通性：
+
+| 步骤 | 结果 |
+|------|------|
+| 白名单卡选「国家」→ 搜索 `CN` | 下拉显示 `CN · China · 211 条`（当时库里是旧的 CN 集合）；面板 400px、页面 `scrollWidth == clientWidth`（溢出 0） |
+| 勾选 CN → 添加并应用 | 列表出现「国家 CN（211 条）」；顶部横幅「剩余 54 秒」；`allow_geo4/6` 计数上升 |
+| 点「确认生效」 | 横幅消失，提示「已确认生效」；`pending` 为空 |
+| 集合仓库「重建 CN」 | 确认框列出「白名单第 3 条：国家 CN」；完成后提示「19780 个前缀」；清单 `CN China [cn] · 19780 条` |
+| 完整策略「保存并应用」→ 确认 | `counts.allow_geo4=7978 / allow_geo6=11804`（合计 19780+2 条 IPv6 白名单），无编译错误 |
+| netns：CN 源 `1.0.0.1` ping 宿主 | 2/2 通（放行） |
+| netns：禁止集合源 `198.51.100.9` ping 宿主 | 0/2 通（`geo4` counter 2 packets drop） |
+| 禁止卡选「ASN」→ 搜 `13335` → 添加并应用 → 确认 | 列表出现「ASN 13335（2863 条）」；`deny_asn4` 生效 |
+| netns：AS13335 源 `104.16.0.5` ping 宿主 | 0/2 通（`deny_asn4` counter 4 packets drop） |
+| 删除集合 JP（未生成→就地「生成」后 18307 条→删除） | 生成后面板显示「JP · Japan 18307 条 / 已生成，已自动勾选」；删除确认框写「当前没有策略条目引用该集合」；删除后清单不再有 JP |
+| 删除 CN 的确认框 | 写明「以下 1 条策略条目会缺集合（应用时会被拒绝）：· 白名单第 3 条：国家 CN」 |
+| 移除测试条目（CN 白名单、ASN 13335 禁止） | 各自经二次确认窗口后恢复基线：`allow_entries` 2 条 CIDR、`deny_entries` 1 条 CIDR，`pending=null` |
+| 浏览器控制台 | 无 error/warn |
+
+`make check` 在 dev-122 全绿（fmt + vet + 全部单测，含新增 5 组用例）。
+
+### 6.38.5 未验证 / 边界
+
+- 重建 CN 把集合从旧的 211 条换成按 Country 库的 19780 条（验证完成后策略已恢复基线，但集合数据保留为新结果）；重建前不会提示"条数会变化"，只提示引用范围。
+- ASN 搜索每次输入都扫一遍 ASN 库（约 106 万行，命中上限 40 条），未做更细的分页/游标；超大库上首次搜索会有可感知延迟（目录已按文件签名缓存）。
+- 只对 IPv4 做了 netns 流量取证；IPv6 走同一套渲染与集合路径，未单独压测。
+- 删除/重建的引用扫描只覆盖 `allow_entries / deny_entries`；旧 `geo` 前缀列表不使用集合键，因此不会出现在引用里。
+- 浏览器核对仍使用临时管理员账号（验证后已恢复 `users.json`，账号数回到 1），netns/veth 与临时脚本已清理。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -3033,6 +3119,7 @@ go test ./internal/netutil -run TestRange -v # 区间转前缀（GeoIP 正确性
 go test ./internal/geo -v                     # GeoLite2 Country/City/ASN 转换、安装与元数据、按省/市/ASN 筛选
 go test ./internal/policy -run 'Geo|Entry' -v # 条目级国家/ASN 展开、缺库报错、白名单优先警示
 go test ./internal/api -run 'TestPolicySourceEntries|TestGeoBuildASN' -v # 条目接口与 ASN 构建
+go test ./internal/api -run 'TestGeoCollection|TestPolicySourceEntriesRejectsMissingCollection' -v # 集合仓库清单/引用/删除/重建与缺集合校验
 go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 / 端口白名单 / docker 段
 go test ./internal/distro ./internal/fw -v   # 发行版家族映射、nftables 安装计划、快照表名
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现

@@ -52,6 +52,9 @@ type Server struct {
 	// aiReadLog / aiDryRun 仅供测试注入（生产为 nil，走真实读文件与 fail2ban-regex）。
 	aiReadLog func(string, int64) ([]byte, bool, error)
 	aiDryRun  func(logPath, filterFile string) (f2b.DryRunResult, error)
+	// geoCatMu / geoCat 缓存“已装库里有哪些国家/ASN”，避免每次打开页面都扫几十万行 CSV。
+	geoCatMu sync.Mutex
+	geoCat   map[string]geoCatalog
 }
 
 // New 构造服务。
@@ -175,6 +178,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/geo/download", s.auth(s.handleGeoDownload))
 	mux.HandleFunc("/api/v1/geo/build", s.auth(s.handleGeoBuild))
 	mux.HandleFunc("/api/v1/geo/build/status", s.auth(s.handleGeoBuildStatus))
+	mux.HandleFunc("/api/v1/geo/collections", s.auth(s.handleGeoCollections))
 	mux.HandleFunc("/api/v1/av/status", s.auth(s.handleAVStatus))
 	mux.HandleFunc("/api/v1/av/scan", s.auth(s.handleAVScan))
 	mux.HandleFunc("/api/v1/av/scan/status", s.auth(s.handleAVScanStatus))

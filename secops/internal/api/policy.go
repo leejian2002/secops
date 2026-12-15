@@ -457,6 +457,19 @@ func (s *Server) handlePolicySourceEntries(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 新增条目引用的国家/ASN 必须已经有集合：否则保存成功、应用到内核时才失败，
+	// 用户会以为是“点了没反应”。这里按条目逐项报出到底缺哪一个。
+	if len(add) > 0 {
+		idx, ierr := s.loadGeoIndex()
+		if ierr != nil {
+			writeErr(w, http.StatusInternalServerError, "读取地理集合失败: "+ierr.Error())
+			return
+		}
+		if verr := validateEntryCollections(add, idx); verr != nil {
+			writeErr(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+	}
 	next, added, removed, err := editSourceEntries(cur, add, remove)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -531,6 +544,28 @@ func normalizeSourceEntries(in []policy.SourceEntry, list string) ([]policy.Sour
 		out = append(out, policy.SourceEntry{CIDRs: cidrs, Countries: countries, ASNs: asns, Note: note})
 	}
 	return out, nil
+}
+
+// validateEntryCollections 逐项检查新增条目引用的国家/ASN 是否已有集合。
+// 缺集合时明确说“第几条、缺哪个、去哪里生成”，而不是把编译错误甩给用户。
+func validateEntryCollections(in []policy.SourceEntry, idx policy.GeoIndex) error {
+	for i, e := range in {
+		for _, raw := range e.Countries {
+			cc := strings.ToUpper(strings.TrimSpace(raw))
+			if len(cc) != 2 {
+				continue // 格式问题已由 normalizeSourceEntries 报过
+			}
+			if len(idx.Countries[strings.ToLower(cc)]) == 0 {
+				return fmt.Errorf("第 %d 条：国家 %s 还没有集合——先在『地理与集合』卡片里生成该国家，再添加这条", i+1, cc)
+			}
+		}
+		for _, n := range e.ASNs {
+			if len(idx.ASNs[n]) == 0 {
+				return fmt.Errorf("第 %d 条：ASN %d 还没有集合——先在『地理与集合』卡片里生成 AS%d，再添加这条", i+1, n, n)
+			}
+		}
+	}
+	return nil
 }
 
 // sourceEntryKey 是条目的比较键：集合内部排序后拼接，顺序不同但内容相同视为同一条。
