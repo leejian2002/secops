@@ -235,6 +235,14 @@
     <h2>防火墙策略 <span id="polstate" style="color:var(--muted);font-weight:400"></span></h2>
     <div class="kv" id="polmeta">（未加载）</div>
 
+    <div id="pol-pending" class="rptcard" style="margin-top:12px;border-color:var(--warn)" hidden>
+      <h3>已应用，等待确认 <span id="pol-countdown" class="meta"></span></h3>
+      <p class="msg" id="pol-pending-text"></p>
+      <div class="row">
+        <button class="primary" id="pol-confirm">确认生效</button>
+        <button id="pol-rollback">立即回滚</button>
+      </div>
+    </div>
     <div class="rptgrid" style="margin-top:12px">
       <div class="rptcard">
         <h3>白名单 <span class="meta">永不封 · 优先级最高</span></h3>
@@ -246,6 +254,7 @@
           <input type="text" id="ae-note" placeholder="备注">
           <button class="primary" id="ae-add">添加并应用</button>
         </div>
+        <div id="ae-msg" class="msg" role="status" aria-live="polite"></div>
         <p class="msg">白名单=永不封：accept 在 priority -200，先于所有 drop（-100）。与黑名单重叠时白名单赢，编译会给出提示。国家/ASN 需要先装库并生成集合。旧的 allow 列表会自动折算到这里，不用手工迁移。</p>
       </div>
       <div class="rptcard">
@@ -258,12 +267,14 @@
           <input type="text" id="de-note" placeholder="备注">
           <button class="primary" id="de-add">添加并应用</button>
         </div>
+        <div id="de-msg" class="msg" role="status" aria-live="polite"></div>
         <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。旧的 manual_deny 会自动折算到这里。</p>
       </div>
       <div class="rptcard">
         <h3>geo 集合 <span class="meta">只读查看 / 清理</span></h3>
         <div id="geolist" class="iplist">（空）</div>
-        <p class="msg">这里是 GeoIP 构建/下载后写入 <code>fw.json</code> 的 geo 前缀，仅供查看和清理，不再提供手工填 CIDR 的入口。要按国家/ASN 生效，请在上面「白名单」「禁止条目」里写国家或 ASN。</p>
+        <div id="geo-msg" class="msg" role="status" aria-live="polite"></div>
+        <p class="msg"><b>此卡只读：</b>GeoIP 构建/下载后写入 <code>fw.json</code> 的 geo 前缀只能在这里查看或逐条清理。要按国家/ASN 生效，请到上面的「白名单」或「禁止条目」里填写，不要在这里配。</p>
       </div>
       <div class="rptcard">
         <h3>只允许模式 allow_only <span class="meta">默认拒绝，不是白名单</span></h3>
@@ -1248,33 +1259,81 @@ function showPolicyResult(r) {
 async function policyEntry(list, add, remove) {
   const label = list === 'allow' ? '白名单' : (list === 'deny' ? '黑名单' : 'geo 集合');
   if (!confirm(policyConfirmText((add && add.length ? '添加' : '移除') + label))) return false;
+  const msgId = list === 'geo' ? 'geo-msg' : policyMsgId(list);
   try {
     const r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
       body: JSON.stringify({ list, add: add || [], remove: remove || [], apply: true }) });
     showPolicyResult(r);
+    renderPending(r.pending || null);
     await loadPolicy(); await loadStatus();
+    const desc = ((add && add.length) ? add : (remove || [])).join(', ');
+    setMsg(msgId, (add && add.length ? '已添加：' : '已移除：') + desc + '。' +
+      (r.pending ? '已应用，需在确认窗口内点上方「确认生效」。' : '已保存。'), 'ok');
     return true;
   } catch (e) {
-    $('planmsg').textContent = '操作失败：' + e.message;
-    $('planmsg').className = 'msg bad';
+    setMsg(msgId, '操作失败：' + e.message, 'bad');
     return false;
   }
 }
 
+// ---------- 待确认变更：倒计时 + 确认/回滚（策略卡顶部） ----------
+let polPendingTimer = null;
+
+function stopPendingTimer() {
+  if (polPendingTimer) { clearInterval(polPendingTimer); polPendingTimer = null; }
+}
+
+function renderPending(p) {
+  const box = $('pol-pending');
+  const cd = $('pol-countdown');
+  const txt = $('pol-pending-text');
+  if (!box || !cd || !txt) return;
+  stopPendingTimer();
+  if (!p || !p.deadline) { box.hidden = true; return; }
+  box.hidden = false;
+  txt.textContent = '变更已写入内核，快照 ' + (p.snapshot_id || '-') +
+    '。确认前不会失效；到期未确认会自动回滚到应用前的策略与内核。';
+  const tick = function () {
+    const left = Math.max(0, Math.round((new Date(p.deadline) - Date.now()) / 1000));
+    cd.textContent = left > 0 ? '剩余 ' + left + ' 秒' : '已超时，等待自动回滚';
+    if (left <= 0) stopPendingTimer();
+  };
+  tick();
+  polPendingTimer = setInterval(tick, 1000);
+}
+
+function policyMsgId(list) {
+  return (list === 'allow' || list === 'allow_entries') ? 'ae-msg' : 'de-msg';
+}
+
 async function policyEntrySource(list, addEntries, removeEntries) {
-  const label = list === 'allow_entries' ? '白名单条目（永不封）' : '禁止条目';
-  if (!confirm(policyConfirmText((addEntries && addEntries.length ? '添加' : '移除') + label))) return false;
+  const isAdd = (addEntries || []).length > 0;
+  const label = list === 'allow_entries' ? '白名单' : '禁止';
+  if (!isAdd && !confirm(policyConfirmText('移除' + label + '条目'))) return false;
+  const msgId = policyMsgId(list);
+  const desc = (isAdd ? addEntries : removeEntries).map(entryText).join('；');
+  let r;
   try {
-    const r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
+    r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
       body: JSON.stringify({ list: list, add_entries: addEntries || [], remove_entries: removeEntries || [], apply: true }) });
-    showPolicyResult(r);
-    await loadPolicy(); await loadStatus();
-    return true;
   } catch (e) {
-    $('planmsg').textContent = '操作失败：' + e.message;
-    $('planmsg').className = 'msg bad';
+    // 错误必须出现在对应卡片旁边；输入框保留，方便改正后重试。
+    setMsg(msgId, (isAdd ? '添加失败：' : '移除失败：') + e.message, 'bad');
     return false;
   }
+  renderPending(r.pending || null);
+  const left = r.pending ? Math.max(0, Math.round((new Date(r.pending.deadline) - Date.now()) / 1000)) : 0;
+  const okText = (isAdd ? '已添加：' : '已移除：') + desc + '。' +
+    (r.pending ? '已应用，需在 ' + left + ' 秒内点上方「确认生效」，否则自动回滚。' : '已保存（无需确认）。');
+  try {
+    await loadPolicy(); await loadStatus();
+    setMsg(msgId, okText, 'ok');
+    if (isAdd) $('planmsg').textContent = '';
+  } catch (e) {
+    // 写盘已成功，不能报成“添加失败”让用户重复提交；提示手动刷新。
+    setMsg(msgId, okText + ' 但刷新列表失败：' + e.message + '（点「重新加载」）', '');
+  }
+  return true;
 }
 
 function entryText(e) {
@@ -1312,13 +1371,33 @@ function readSourceEntry(prefix) {
 }
 
 async function addSourceEntry(prefix, list) {
+  const msgId = policyMsgId(list);
+  const btn = $(prefix + '-add');
   const e = readSourceEntry(prefix);
   if (!e.cidrs.length && !e.countries.length && !e.asns.length) {
-    setMsg('planmsg', '至少填 CIDR、国家或 ASN 之一', 'bad');
+    setMsg(msgId, '至少填 CIDR、国家或 ASN 之一', 'bad');
     return;
   }
-  if (await policyEntrySource(list, [e], [])) {
-    ['-cidrs', '-countries', '-asns', '-note'].forEach(function (s) { $(prefix + s).value = ''; });
+  const badCC = e.countries.find(function (c) { return !/^[A-Z]{2}$/.test(c); });
+  if (badCC) {
+    setMsg(msgId, '国家代码必须是两位字母（如 CN / US），当前：' + badCC, 'bad');
+    return;
+  }
+  if ($(prefix + '-asns').value.trim() && !e.asns.length) {
+    setMsg(msgId, 'ASN 必须是正整数（如 4134），可带 AS 前缀', 'bad');
+    return;
+  }
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '提交中…';
+  setMsg(msgId, '正在提交并应用…', '');
+  try {
+    if (await policyEntrySource(list, [e], [])) {
+      ['-cidrs', '-countries', '-asns', '-note'].forEach(function (s) { $(prefix + s).value = ''; });
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
   }
 }
 
@@ -1332,6 +1411,7 @@ async function saveAllowOnly(on) {
     const r = await api('/api/v1/fw/policy', { method: 'POST', json: true,
       body: JSON.stringify({ policy: spec, apply: true }) });
     showPolicyResult(r);
+    renderPending(r.pending || null);
     setMsg('ao-msg', on ? '已开启：白名单之外一律丢弃' : '已关闭：恢复只封黑名单', 'ok');
     await loadPolicy(); await loadStatus();
   } catch (e) { setMsg('ao-msg', '保存失败：' + e.message, 'bad'); }
@@ -1345,6 +1425,7 @@ async function policyPort(kind, add, remove) {
     const r = await api('/api/v1/fw/policy/ports', { method: 'POST', json: true,
       body: JSON.stringify({ kind, add: add || [], remove: remove || [], apply: true }) });
     showPolicyResult(r);
+    renderPending(r.pending || null);
     await loadPolicy(); await loadStatus();
     return true;
   } catch (e) {
@@ -1431,6 +1512,7 @@ async function loadPolicy() {
       fwdp ? 'ok' : 'warn']);
   }
   if (r.pending) rows.push(['待确认', r.pending.snapshot_id + ' / 截止 ' + new Date(r.pending.deadline).toLocaleString(), 'warn']);
+  renderPending(r.pending || null);
   if (r.compile_error) rows.push(['编译问题', r.compile_error, 'bad']);
   if ((r.blocking || []).length) rows.push(['阻断冲突', r.blocking.join('；'), 'bad']);
   if ((r.warnings || []).length) rows.push(['提示', r.warnings.join('；'), 'warn']);
@@ -4188,6 +4270,27 @@ $('polsave').onclick = async () => {
   } catch (e) { setMsg('planmsg', '保存失败：' + e.message, 'bad'); }
 };
 
+$('pol-confirm').onclick = async () => {
+  const p = policyData && policyData.pending;
+  if (!p) { await loadPolicy(); return; }
+  try {
+    await api('/api/v1/fw/confirm', { method: 'POST', json: true, body: JSON.stringify({ token: p.token }) });
+    await loadPolicy(); await loadStatus();
+    setMsg('planmsg', '已确认生效：内核规则与策略文件都已保留。', 'ok');
+  } catch (e) { alert('确认失败：' + e.message); }
+};
+
+$('pol-rollback').onclick = async () => {
+  const p = policyData && policyData.pending;
+  if (!p) { await loadPolicy(); return; }
+  if (!confirm('立即回滚到变更前快照？内核与策略文件都会恢复。')) return;
+  try {
+    await api('/api/v1/fw/rollback', { method: 'POST', json: true, body: JSON.stringify({ snapshot_id: p.snapshot_id }) });
+    await loadPolicy(); await loadStatus();
+    setMsg('planmsg', '已回滚到变更前。', 'ok');
+  } catch (e) { alert('回滚失败：' + e.message); }
+};
+
 $('apply').onclick = async () => {
   let spec;
   try { spec = specFromEditor(); } catch (e) { setMsg('planmsg', e.message, 'bad'); return; }
@@ -4196,6 +4299,7 @@ $('apply').onclick = async () => {
     const r = await api('/api/v1/fw/policy', { method: 'POST', json: true,
       body: JSON.stringify({ policy: spec, apply: true }) });
     showPolicyResult(r);
+    renderPending(r.pending || null);
     $('out').textContent = '已应用。' + (r.pending
       ? '确认令牌 ' + r.pending.token + '，截止 ' + new Date(r.pending.deadline).toLocaleString()
       : '');
@@ -4207,7 +4311,7 @@ $('confirm').onclick = async () => {
   const p = await api('/api/v1/status');
   if (!p.pending) return;
   try { await api('/api/v1/fw/confirm', { method: 'POST', json: true, body: JSON.stringify({ token: p.pending.token }) });
-    await loadStatus(); } catch (e) { alert(e.message); }
+    await loadStatus(); await loadPolicy(); } catch (e) { alert(e.message); }
 };
 
 $('rollback').onclick = async () => {
@@ -4215,7 +4319,7 @@ $('rollback').onclick = async () => {
   if (!p.pending) return;
   if (!confirm('立即回滚到变更前快照？')) return;
   try { await api('/api/v1/fw/rollback', { method: 'POST', json: true, body: JSON.stringify({ snapshot_id: p.pending.snapshot_id }) });
-    await loadStatus(); } catch (e) { alert(e.message); }
+    await loadStatus(); await loadPolicy(); } catch (e) { alert(e.message); }
 };
 
 $('intelrefresh').onclick = () => withBusy($('intelrefresh'), '刷新中…', () => loadIntel()).catch(e => alert(e.message));
