@@ -2723,6 +2723,83 @@ ufw         运行中
 
 ---
 
+## 6.33 端口封禁覆盖容器发布端口（DNAT → forward）（2026-12-15）
+
+### 6.33.1 问题
+
+`deny_ports` 之前只渲染进 `ingress_port_guard`（hook **input**）。容器用
+`-p 6379:6379` 发布后，外部报文在 nat PREROUTING 被 DNAT 到容器 IP，随后走
+**forward** 链，永远不会经过 input —— dev-122 上那条 6379 的 drop 规则
+`packets 0` 恒为 0，而 `WeKnora-redis` 实际是发布在 `0.0.0.0:6379` 上的。
+5778、5432 同理。
+
+### 6.33.2 改法（仍然只走 policy.Apply：快照 → 应用 → 60s 确认 → 超时回滚）
+
+- 新增开关 `docker.deny_forward_ports`（**默认 false**，base 策略与 overlay 都支持；
+  overlay 用指针，可显式开/关）：
+  - `false`：行为与之前完全一致，只封宿主 input，不改既有部署的容器连通性；
+  - `true` 且 docker 规则生效（`docker.enabled`，可由 overlay `enable_docker` 打开）
+    且 `deny_ports` 非空：`deny_ports` 会同时进入 `fwd_in`。
+- 渲染（`internal/fw/render.go`，`fwd_in` 链内，顺序固定）：
+  1. 已有 `ct established/related accept`；
+  2. 情报/手工/geo 黑名单 drop（容器横向流量同样受约束）；
+  3. **显式豁免**：`iifname { 网桥列表 } accept` —— 同宿主容器互访、网桥来源流量
+     直接放行，不依赖"规则碰巧不匹配"；
+  4. 端口封禁：`oifname { 网桥列表 } tcp dport 6379 counter drop comment "…"`。
+- 为什么这样不会误伤：
+  - 同宿主容器互访：`iifname` 是网桥 → 命中第 3 条 accept；
+  - 宿主本机访问容器（`127.0.0.1:6379` 或直连容器 IP）走 nat OUTPUT / 本机路由，
+    **不经过 forward**；
+  - 容器出向仍由独立的 `fwd_out` 链治理，`fwd_in` 的 accept 不会跳过它。
+- 可见性：
+  - `fw.Ruleset.Counts()` 新增 `port_deny_forward`，策略接口随之返回；
+  - 策略面板在 `deny_ports` 非空时显示「端口封禁覆盖：仅宿主直连 / 宿主直连 + 容器转发
+    （N 个端口）」，前者黄色警示；
+  - 开启时 `policy.Compile` 的 warnings 里写清"已覆盖容器转发、容器互访被显式放行"。
+
+### 6.33.3 顺手修的展示 bug
+
+`renderPolicyPorts()` 原来对两类列表都打印 `← 全局 allow`，导致 `deny_ports` 的
+6379 被读成"全局放行"。现在：
+- `deny_ports`：`6379/tcp ← 所有来源（禁止）  # redis 绝不外露`；
+- `allow_ports` 带 cidrs：`← 白名单 203.0.113.7/32 …`；
+- `allow_ports` 不带 cidrs：`← 沿用全局白名单（列具体 CIDR）`，allow 为空时提示会被拒绝。
+
+### 6.33.4 验证（dev-122，2026-12-15，Ubuntu 24.04）
+
+用一个非 docker 网桥的 netns 充当"外部来源"（veth `10.99.34.2` → 宿主
+`10.99.34.1:6379`，进入后同样被 Docker 的 DNAT 规则改写，走 forward）：
+
+| 场景 | 开启前 | 开启后 | 回滚后 |
+|---|---|---|---|
+| 外部来源 → 6379 | `exit=0`（可连） | `exit=124`（3s 超时） | `exit=0` |
+| 外部来源 → 8080（非封禁端口） | `exit=0` | `exit=0` | — |
+| 宿主 `127.0.0.1:6379` | `exit=0` | `exit=0` | `exit=0` |
+| 容器内 `redis-cli -h 172.25.0.6` | — | `NOAUTH Authentication required.`（TCP 通） | — |
+| WeKnora 前端 `127.0.0.1:81` | `200` | `200` | `200` |
+| WeKnora 容器数 | 5 | 5 | 5 |
+
+- 开启后 `nft list chain inet secops fwd_in`：
+  `iifname { … } accept` 在 `oifname { … } tcp dport 6379 counter drop` 之前，
+  6379 规则计数从 `packets 0` 变为 **`packets 3 bytes 180`**（就是 netns 的三次连接），
+  证明命中的是转发路径而不是 input。
+- 回滚：去掉 `deny_forward_ports` → `secops fw apply` → `secops fw confirm`，
+  `fwd_in` 里 6379 规则消失，外部来源恢复 `exit=0`；`pending.json` 已清空，
+  netns/veth 与临时文件全部删除，`secopsd`/`secops-web` 仍 active。
+- 全程未直写 nft，未改 Docker 的 `DOCKER-USER`，未重启容器。
+
+### 6.33.5 未验证 / 边界（如实记录）
+
+- **没有用真实公网源验证**：dev-122 的云安全组只放行了个别端口，外网探测打不到 6379，
+  所以用 netns + DNAT 的等价路径取证；真实公网链路上还有云安全组这一层。
+- 只验证了 TCP 6379；UDP 与 IPv6 只有渲染单测，未做真机连通性验证。
+- 网桥名来自 `docker.ifaces` / overlay `extra_ifaces`；容器网桥重建（`br-xxxx` 变化）
+  后需要更新配置再 apply，否则新网桥不在豁免/封禁集合里。
+- `--network host` 的容器不经过 forward，本机制不覆盖（仍由宿主 input 规则约束）。
+- 开启后外部来源到该端口的连接是**静默超时**（drop 而非 reject），排障时需看 nft 计数。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
