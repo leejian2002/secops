@@ -110,6 +110,30 @@ func (s *Server) buildPolicyView() policyView {
 	// 而不是用一个无法序列化的 json.RawMessage 把整个 GET 响应弄坏。
 	v.Base = string(raw)
 
+	// 旧 allow/manual_deny 自动折算成条目：界面与编译都只有一条路径，
+	// 用户不需要手工迁移；保存时再把新字段写回、旧字段清空。
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		v.CompileError = "策略文件不是合法 JSON: " + err.Error()
+		return v
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	migrated, merr := migrateLegacyEntries(doc)
+	if merr != nil {
+		v.CompileError = "迁移旧 allow/manual_deny 失败: " + merr.Error()
+		return v
+	}
+	if migrated > 0 {
+		if nb, err := marshalPolicyDoc(doc); err == nil {
+			raw = nb
+			v.Base = string(raw)
+		}
+		v.Warnings = append(v.Warnings, fmt.Sprintf(
+			"已把 %d 条旧 allow/manual_deny 自动折算成条目（保存后写入新字段并清空旧字段，行为不变）", migrated))
+	}
+
 	var base policy.Spec
 	if err := json.Unmarshal(raw, &base); err != nil {
 		v.CompileError = "策略文件不是合法 JSON: " + err.Error()
@@ -184,6 +208,24 @@ func (s *Server) savePolicy(w http.ResponseWriter, r *http.Request) {
 
 // commitPolicy 是"校验 →（可选）应用 → 备份旧文件 → 写新文件 → 审计"的唯一入口。
 func (s *Server) commitPolicy(raw []byte, apply bool, actor, action string) (map[string]any, error) {
+	// 写盘前统一迁移：只保留新条目字段，旧 allow/manual_deny 清空，
+	// 避免同一份数据两条路径都生效（“删了条目还在封”）。
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, httpErr(http.StatusBadRequest, "策略不是合法 JSON: %v", err)
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	if _, err := migrateLegacyEntries(doc); err != nil {
+		return nil, httpErr(http.StatusBadRequest, "迁移旧 allow/manual_deny 失败: %v", err)
+	}
+	migratedRaw, err := marshalPolicyDoc(doc)
+	if err != nil {
+		return nil, err
+	}
+	raw = migratedRaw
+
 	var spec policy.Spec
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return nil, httpErr(http.StatusBadRequest, "策略不是合法 JSON: %v", err)
@@ -304,22 +346,31 @@ func (s *Server) handlePolicyEntries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
 		return
 	}
-	var key, action string
+	var action string
 	list := strings.ToLower(strings.TrimSpace(req.List))
 	switch list {
-	case "allow":
-		key, action = "allow", "fw.allow.update"
-	case "deny", "manual_deny":
-		key, action = "manual_deny", "fw.deny.update"
-	case "geo":
-		key, action = "geo", "fw.geo.update"
-	case "allow_entries", "deny_entries":
-		s.handlePolicySourceEntries(w, r, list, req)
+	case "allow", "deny", "manual_deny", "allow_entries", "deny_entries":
+		// 统一走条目结构：旧接口的 add/remove（纯 CIDR）也折算成条目，
+		// 不再写旧 allow/manual_deny，保证“同一份数据只有一条路径”。
+		target := "allow_entries"
+		action = "fw.allow_entries.update"
+		if list == "deny" || list == "manual_deny" || list == "deny_entries" {
+			target = "deny_entries"
+			action = "fw.deny_entries.update"
+		}
+		if len(req.AddEntries) == 0 && len(req.RemoveEntries) == 0 {
+			req.AddEntries = cidrsToSourceEntries(req.Add)
+			req.RemoveEntries = cidrsToSourceEntries(req.Remove)
+		}
+		s.handlePolicySourceEntries(w, r, target, req)
 		return
+	case "geo":
+		action = "fw.geo.update"
 	default:
 		writeErr(w, http.StatusBadRequest, "list 只支持 allow|deny|geo|allow_entries|deny_entries")
 		return
 	}
+	key := "geo"
 	if len(req.Add) == 0 && len(req.Remove) == 0 {
 		writeErr(w, http.StatusBadRequest, "add 与 remove 至少给一个")
 		return
@@ -385,6 +436,10 @@ func (s *Server) handlePolicySourceEntries(w http.ResponseWriter, r *http.Reques
 	doc, err := s.loadPolicyDoc()
 	if err != nil {
 		writePolicyErr(w, err)
+		return
+	}
+	if _, err := migrateLegacyEntries(doc); err != nil {
+		writeErr(w, http.StatusBadRequest, "迁移旧 allow/manual_deny 失败: "+err.Error())
 		return
 	}
 	cur, err := docSourceEntries(doc[list])
@@ -609,6 +664,61 @@ func sourceEntriesDoc(in []policy.SourceEntry) []any {
 			m["note"] = e.Note
 		}
 		out = append(out, m)
+	}
+	return out
+}
+
+// migrateLegacyEntries 把旧 allow / manual_deny 里的 CIDR 折算成条目，并清空旧字段。
+// 返回迁移条数。已经是条目格式的配置不会重复迁移（同 CIDR 会跳过）。
+func migrateLegacyEntries(doc map[string]any) (int, error) {
+	migrated := 0
+	for _, pair := range []struct{ legacy, entries, label string }{
+		{"allow", "allow_entries", "旧 allow"},
+		{"manual_deny", "deny_entries", "旧 manual_deny"},
+	} {
+		legacy, err := docStrings(doc[pair.legacy])
+		if err != nil {
+			return migrated, fmt.Errorf("%s 不是字符串数组: %w", pair.legacy, err)
+		}
+		cur, err := docSourceEntries(doc[pair.entries])
+		if err != nil {
+			return migrated, fmt.Errorf("%s 结构不合法: %w", pair.entries, err)
+		}
+		if len(legacy) > 0 {
+			existing := map[string]bool{}
+			for _, e := range cur {
+				for _, c := range e.CIDRs {
+					existing[c] = true
+				}
+			}
+			for _, raw := range legacy {
+				cidrs, err := normalizeCIDRs([]string{raw})
+				if err != nil || len(cidrs) == 0 {
+					return migrated, fmt.Errorf("%s 里有非法地址 %q", pair.legacy, raw)
+				}
+				if existing[cidrs[0]] {
+					continue
+				}
+				existing[cidrs[0]] = true
+				cur = append(cur, policy.SourceEntry{CIDRs: cidrs, Note: pair.label + " 自动迁移"})
+				migrated++
+			}
+			doc[pair.entries] = sourceEntriesDoc(cur)
+		}
+		// 旧字段统一置空：保存后只写新字段，避免两条路径同时生效。
+		doc[pair.legacy] = []any{}
+	}
+	return migrated, nil
+}
+
+// cidrsToSourceEntries 把旧接口的纯 CIDR 增加/移除折算成条目。
+func cidrsToSourceEntries(in []string) []policy.SourceEntry {
+	out := make([]policy.SourceEntry, 0, len(in))
+	for _, raw := range in {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		out = append(out, policy.SourceEntry{CIDRs: []string{strings.TrimSpace(raw)}})
 	}
 	return out
 }

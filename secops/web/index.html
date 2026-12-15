@@ -237,33 +237,7 @@
 
     <div class="rptgrid" style="margin-top:12px">
       <div class="rptcard">
-        <h3>白名单 allow</h3>
-        <div id="allowlist" class="iplist">（空）</div>
-        <div class="row">
-          <input type="text" id="allow-add" placeholder="IP 或 CIDR，如 203.0.113.7">
-          <button class="primary" id="allow-add-btn">添加并应用</button>
-        </div>
-      </div>
-      <div class="rptcard">
-        <h3>黑名单 manual_deny</h3>
-        <div id="denylist" class="iplist">（空）</div>
-        <div class="row">
-          <input type="text" id="deny-add" placeholder="IP 或 CIDR">
-          <button class="primary" id="deny-add-btn">添加并应用</button>
-        </div>
-        <p class="msg">黑名单覆盖白名单会被拒绝；白名单覆盖黑名单时，该条黑名单不生效。</p>
-      </div>
-      <div class="rptcard">
-        <h3>geo 集合</h3>
-        <div id="geolist" class="iplist">（空）</div>
-        <div class="row">
-          <input type="text" id="geo-add" placeholder="CIDR（来自 geo 构建/下载的集合）">
-          <button class="primary" id="geo-add-btn">添加并应用</button>
-        </div>
-        <p class="msg">这里编辑的是 fw.json 的 geo 前缀集合，不是国家代码。</p>
-      </div>
-      <div class="rptcard">
-        <h3>白名单条目 allow_entries <span class="meta">永不封 · 优先级最高</span></h3>
+        <h3>白名单 <span class="meta">永不封 · 优先级最高</span></h3>
         <div id="allowentries" class="iplist">（空）</div>
         <div class="row">
           <input type="text" id="ae-cidrs" placeholder="CIDR（可留空）">
@@ -272,10 +246,10 @@
           <input type="text" id="ae-note" placeholder="备注">
           <button class="primary" id="ae-add">添加并应用</button>
         </div>
-        <p class="msg">白名单=永不封：accept 在 priority -200，先于所有 drop（-100）。与黑名单重叠时白名单赢，编译会给出提示。国家/ASN 需要先装库并生成集合。</p>
+        <p class="msg">白名单=永不封：accept 在 priority -200，先于所有 drop（-100）。与黑名单重叠时白名单赢，编译会给出提示。国家/ASN 需要先装库并生成集合。旧的 allow 列表会自动折算到这里，不用手工迁移。</p>
       </div>
       <div class="rptcard">
-        <h3>禁止条目 deny_entries <span class="meta">按 CIDR / 国家 / ASN</span></h3>
+        <h3>禁止条目 <span class="meta">CIDR / 国家 / ASN</span></h3>
         <div id="denyentries" class="iplist">（空）</div>
         <div class="row">
           <input type="text" id="de-cidrs" placeholder="CIDR（可留空）">
@@ -284,13 +258,18 @@
           <input type="text" id="de-note" placeholder="备注">
           <button class="primary" id="de-add">添加并应用</button>
         </div>
-        <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。</p>
+        <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。旧的 manual_deny 会自动折算到这里。</p>
       </div>
       <div class="rptcard">
-        <h3>只允许模式 allow_only <span class="meta">与白名单不是一回事</span></h3>
+        <h3>geo 集合 <span class="meta">只读查看 / 清理</span></h3>
+        <div id="geolist" class="iplist">（空）</div>
+        <p class="msg">这里是 GeoIP 构建/下载后写入 <code>fw.json</code> 的 geo 前缀，仅供查看和清理，不再提供手工填 CIDR 的入口。要按国家/ASN 生效，请在上面「白名单」「禁止条目」里写国家或 ASN。</p>
+      </div>
+      <div class="rptcard">
+        <h3>只允许模式 allow_only <span class="meta">默认拒绝，不是白名单</span></h3>
         <label><input type="checkbox" id="ao-enabled"> 只允许白名单，其余入站一律丢弃</label>
         <div class="row"><button class="primary" id="ao-save">保存并应用</button><span id="ao-msg" class="msg"></span></div>
-        <p class="msg">allow_only 不是"永不封"：它把白名单当作唯一允许集，其余全部拒绝。白名单条目（allow_entries）同样被视为允许来源。两者冲突时，accept 链先执行，白名单始终赢。</p>
+        <p class="msg"><b>两者不是一回事：</b>「白名单」只是让这些来源永不封，其他人仍按黑名单/默认策略走；<code>allow_only</code> 则把白名单当成唯一允许集，其余入站全部丢弃。同时开启时：白名单来源先被 accept（-200），所以白名单永远赢；非白名单来源在 allow_only 下被兜底 drop。</p>
       </div>
     </div>
 
@@ -1413,10 +1392,16 @@ function renderPolicyPorts(id, items, kind) {
     } else if (p.cidrs && p.cidrs.length) {
       src = '白名单 ' + p.cidrs.join(', ');
     } else {
-      const ga = (policyData && policyData.base_spec && policyData.base_spec.allow) || [];
-      src = '沿用全局白名单' + (ga.length
-        ? '（' + ga.slice(0, 6).join(', ') + (ga.length > 6 ? ' …' : '') + '）'
-        : '（allow 为空，保存会被拒绝）');
+      const bs = (policyData && policyData.base_spec) || {};
+      const ga = bs.allow || [];
+      const ge = bs.allow_entries || [];
+      if (ga.length) {
+        src = '沿用全局白名单（' + ga.slice(0, 6).join(', ') + (ga.length > 6 ? ' …' : '') + '）';
+      } else if (ge.length) {
+        src = '沿用全局白名单（条目 ' + ge.length + ' 条）';
+      } else {
+        src = '沿用全局白名单（为空，保存会被拒绝）';
+      }
     }
     code.textContent = p.port + '/' + (p.proto || 'tcp') + ' ← ' + src + (p.note ? '  # ' + p.note : '');
     const btn = document.createElement('button');
@@ -1451,8 +1436,6 @@ async function loadPolicy() {
   if ((r.warnings || []).length) rows.push(['提示', r.warnings.join('；'), 'warn']);
   kv($('polmeta'), rows);
   const b = r.base_spec || {};
-  renderPolicyList('allowlist', b.allow, 'allow');
-  renderPolicyList('denylist', b.manual_deny, 'deny');
   renderPolicyList('geolist', b.geo, 'geo');
   renderPolicyEntries('allowentries', b.allow_entries || [], 'allow_entries');
   renderPolicyEntries('denyentries', b.deny_entries || [], 'deny_entries');
@@ -4148,21 +4131,6 @@ $('auditexport-jsonl').onclick = () => exportAudit('jsonl').catch(e => setMsg('a
 
 // 策略
 $('polreload').onclick = () => withBusy($('polreload'), '加载中…', () => loadPolicy()).catch(e => setMsg('planmsg', '加载失败：' + e.message, 'bad'));
-$('allow-add-btn').onclick = async () => {
-  const v = $('allow-add').value.trim();
-  if (!v) { setMsg('planmsg', '先填一个 IP 或 CIDR', 'bad'); return; }
-  if (await policyEntry('allow', [v], [])) $('allow-add').value = '';
-};
-$('deny-add-btn').onclick = async () => {
-  const v = $('deny-add').value.trim();
-  if (!v) { setMsg('planmsg', '先填一个 IP 或 CIDR', 'bad'); return; }
-  if (await policyEntry('deny', [v], [])) $('deny-add').value = '';
-};
-$('geo-add-btn').onclick = async () => {
-  const v = $('geo-add').value.trim();
-  if (!v) { setMsg('planmsg', '先填一个 CIDR', 'bad'); return; }
-  if (await policyEntry('geo', [v], [])) $('geo-add').value = '';
-};
 $('ae-add').onclick = () => addSourceEntry('ae', 'allow_entries');
 $('de-add').onclick = () => addSourceEntry('de', 'deny_entries');
 $('ao-save').onclick = () => saveAllowOnly($('ao-enabled').checked);

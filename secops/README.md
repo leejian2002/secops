@@ -640,8 +640,8 @@ POST /api/v1/geo/settings      {enabled?, source?, mode?, granularity?, countrie
 POST /api/v1/geo/key           {account_id?, license_key}
 POST /api/v1/geo/download      {kind?} 下载 + 解包 + 转 CSV + 按配置生成集合；kind=country|city|asn
 POST /api/v1/geo/build         {kind?, csv_path?, countries?, asns?, province?, city?, key?, skip_header?} 本地 CSV 构建（异步任务）
-POST /api/v1/fw/policy/entries {list:"allow_entries"|"deny_entries", add_entries?, remove_entries?, apply?}
-                               条目级来源条件（cidrs/countries/asns/note），保存后按需应用
+POST /api/v1/fw/policy/entries {list:"allow"|"deny"|"geo"|"allow_entries"|"deny_entries", add_entries?, remove_entries?, add?, remove?, apply?}
+                               allow/deny 统一写条目字段（旧 add/remove 的 CIDR 也会折算成条目）；geo 仅保留查看/清理
 GET  /api/v1/geo/build/status  构建进度与结果（含 policy_refs：被策略引用的条数）
 ```
 
@@ -2924,6 +2924,53 @@ ip saddr != @allow4 ip saddr != @allow_geo4 ip saddr != @allow_asn4 counter drop
 - 容器 forward 的白名单 accept 与出向豁免只有渲染单测，没有容器真实流量取证。
 - IPv6 的 `allow_geo6/allow_asn6` accept 计数未做流量验证。
 - 白名单/黑名单重叠的 warning 只按前缀祖先关系计算，不做"同一条目"去重后的更细解释。
+
+---
+
+## 6.36 策略面板合并：白名单 / 禁止条目 单一数据路径（2026-12-15）
+
+### 6.36.1 合并后的界面
+
+策略面板从六张卡（`allow`、`manual_deny`、`geo`、`allow_entries`、`deny_entries`、`allow_only`）收敛为四张：
+
+| 卡片 | 数据字段 | 说明 |
+|------|----------|------|
+| 白名单 | `allow_entries` | 条目结构（CIDR / 国家 / ASN / 备注），永不封、优先级最高 |
+| 禁止条目 | `deny_entries` | 同一套条目结构，按 CIDR / 国家 / ASN 封禁 |
+| geo 集合 | `geo` | **只读查看 / 清理**：GeoIP 构建产物，不再提供手工填 CIDR 的入口 |
+| 只允许模式 | `allow_only` | 独立开关，含义是"默认拒绝"，不是白名单增强 |
+
+`allow` 与 `manual_deny` 两张旧卡不再出现；它们的 CIDR 在读取时自动折算成条目（备注写"旧 allow / 旧 manual_deny 自动迁移"），用户无需手工迁移。
+
+### 6.36.2 兼容规则（老配置行为不变）
+
+1. **读取**：`GET /api/v1/fw/policy` 会把旧字段折算进 `base_spec.allow_entries / deny_entries`，编辑器与卡片都只看到条目；响应 `warnings` 说明迁移了几条。
+2. **保存**：`POST /api/v1/fw/policy` 与条目接口都会先把旧字段折算成条目，再把 `allow` / `manual_deny` 写成 `[]` 后落盘。因此写盘后只有一条数据路径，不会"删了条目旧 CIDR 还在生效"。
+3. **编译兜底**：`policy.CompileWithGeo` 在同时遇到旧字段与新条目时，**忽略旧字段**并返回 warning（`已忽略旧 allow / manual_deny`），避免手改 JSON 造成双路径。
+4. **端口白名单回退**：`allow_ports` 省略 `cidrs` 时的"回退全局白名单"现在使用 `旧 allow + allow_entries 展开后的前缀`，迁移清空旧字段后语义不变（dev-122 上仍提示"回退为全局白名单（2 条）"）。
+5. **冲突语义**：合并后所有白名单来源（含迁移来的）都在 accept 链 -200，黑名单在 -100，重叠时白名单赢并给出 warning；旧版"black 覆盖 white 直接 409"随之取消——这种配置在旧版也从未真正生效（accept 本来就先执行），现在行为与文档一致。
+
+### 6.36.3 dev-122 真实验证（2026-12-15）
+
+用 netns + veth 冒充外部来源，宿主为来源网段加回程路由，用 ping 的真实通断判断（不是只看接口返回）：
+
+| 阶段 | 禁止来源 `198.51.100.5` | 白名单来源 `203.0.113.7` |
+|------|------------------------|--------------------------|
+| 迁移前（旧 `allow4/manual4`） | 100% 丢包 | 100% 通 |
+| 管理台保存旧策略（自动迁移） | 100% 丢包（`geo4` packets 3） | 100% 通（`allow_geo4` packets 1） |
+| 删除禁止条目 `198.51.100.0/24` 后 | **100% 通**（`geo4` 元素消失、计数 0） | 100% 通 |
+| 恢复原策略（再次自动迁移） | 100% 丢包（`geo4` packets 3） | 100% 通 |
+
+迁移后 `nft` 里 `allow4/manual4` 为空、`allow_geo4/geo4` 有元素，`counts` 从 `allow4=1, manual4=1` 变为 `allow_geo4=1, geo4=1`，通断结论完全一致。
+
+**界面核对**（真实浏览器，经 SSH 隧道访问管理台）：配置页只剩上述四张卡；旧 `allow/manual_deny` 卡与"白名单条目"卡已消失；geo 卡没有任何输入框（DOM 检查 `inputs=0`）；1280 与 960 宽度下卡片均无溢出、无横向滚动，960 宽度下两列布局（426px/卡）正常。
+
+### 6.36.4 未验证 / 边界
+
+- 浏览器核对使用的是临时管理员账号（验证后已从 `users.json` 恢复，账号数回到 1），未用真实账号复核；
+- 只验证了 IPv4 条目迁移；IPv6 迁移走同一段代码，但未单独做流量取证；
+- 大批量旧 CIDR（数千条）一次迁移会生成同样数量的条目，界面只渲染前 500 条（完整内容见 JSON 编辑器），尚未做超大规模配置的性能验证；
+- `allow_ports` 显式写了 `cidrs` 的规则不受迁移影响；只有省略 `cidrs` 的回退路径依赖条目，已在单测与 dev-122 上覆盖。
 
 ---
 

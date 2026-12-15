@@ -87,12 +87,40 @@ func TestPolicyViewSurvivesInvalidJSON(t *testing.T) {
 	}
 }
 
-func TestPolicyRejectsBlockingConflictAndWrongTable(t *testing.T) {
+func TestPolicyMigratesLegacyConflictAndWrongTable(t *testing.T) {
 	s := newSettingsTestServer(t)
+	// 迁移后 allow/manual_deny 变成条目；重叠时白名单赢（accept -200 先于 drop -100），
+	// 不再返回 409，但必须在 warnings 里讲清楚谁赢。
 	blocking := `{"policy":{"allow":["10.1.2.3/32"],"manual_deny":["10.0.0.0/8"]},"apply":false}`
-	if rec := postJSON(t, s.handlePolicy, blocking); rec.Code != http.StatusConflict {
-		t.Fatalf("黑名单覆盖白名单应 409，实际 %d: %s", rec.Code, rec.Body.String())
+	rec := postJSON(t, s.handlePolicy, blocking)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("迁移后重叠应保存成功并给出提示，实际 %d: %s", rec.Code, rec.Body.String())
 	}
+	var res struct {
+		Warnings []string `json:"warnings"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	joined := strings.Join(res.Warnings, "；")
+	if !strings.Contains(joined, "白名单优先") {
+		t.Fatalf("应解释白名单优先，实际 %v", res.Warnings)
+	}
+	// 写盘后旧字段清空、只留条目
+	v := s.buildPolicyView()
+	if len(v.BaseSpec.Allow) != 0 || len(v.BaseSpec.ManualDeny) != 0 {
+		t.Fatalf("迁移后旧字段应清空: allow=%v deny=%v", v.BaseSpec.Allow, v.BaseSpec.ManualDeny)
+	}
+	if len(v.BaseSpec.AllowEntries) != 1 || len(v.BaseSpec.DenyEntries) != 1 {
+		t.Fatalf("迁移后应各有一条条目: %+v", v.BaseSpec)
+	}
+	// 删掉迁移来的禁止条目后，编译结果里就不应再有 geo4 元素（不是只看接口返回 ok）
+	if rec := postJSON(t, s.handlePolicyEntries, `{"list":"deny","remove":["10.0.0.0/8"],"apply":false}`); rec.Code != http.StatusOK {
+		t.Fatalf("移除迁移条目应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	v = s.buildPolicyView()
+	if v.Counts["geo4"] != 0 || len(v.BaseSpec.DenyEntries) != 0 {
+		t.Fatalf("删除后禁止条目与 geo4 都应清零: counts=%v deny=%+v", v.Counts, v.BaseSpec.DenyEntries)
+	}
+
 	wrong := `{"policy":{"table":"other","allow":[]},"apply":false}`
 	if rec := postJSON(t, s.handlePolicy, wrong); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Web 不允许改表名，应 400，实际 %d: %s", rec.Code, rec.Body.String())
@@ -114,8 +142,12 @@ func TestPolicyEntriesAddRemoveAndValidate(t *testing.T) {
 		t.Fatalf("apply=false 应只保存，响应 %v", res)
 	}
 	v := s.buildPolicyView()
-	if len(v.BaseSpec.Allow) != 2 || v.BaseSpec.Allow[0] != "203.0.113.7/32" {
-		t.Fatalf("白名单应被规范化为 CIDR: %+v", v.BaseSpec.Allow)
+	if len(v.BaseSpec.Allow) != 0 {
+		t.Fatalf("旧 allow 不应再写入: %v", v.BaseSpec.Allow)
+	}
+	if len(v.BaseSpec.AllowEntries) != 2 || len(v.BaseSpec.AllowEntries[0].CIDRs) != 1 ||
+		v.BaseSpec.AllowEntries[0].CIDRs[0] != "203.0.113.7/32" {
+		t.Fatalf("白名单应被规范化为条目: %+v", v.BaseSpec.AllowEntries)
 	}
 
 	if rec := postJSON(t, s.handlePolicyEntries, `{"list":"allow","add":["10.0.0.0/33"],"apply":false}`); rec.Code != http.StatusBadRequest {
@@ -128,8 +160,8 @@ func TestPolicyEntriesAddRemoveAndValidate(t *testing.T) {
 		t.Fatalf("移除应 200，实际 %d: %s", rec.Code, rec.Body.String())
 	}
 	v = s.buildPolicyView()
-	if len(v.BaseSpec.Allow) != 1 || v.BaseSpec.Allow[0] != "2001:db8::7/128" {
-		t.Fatalf("移除结果不对: %+v", v.BaseSpec.Allow)
+	if len(v.BaseSpec.AllowEntries) != 1 || v.BaseSpec.AllowEntries[0].CIDRs[0] != "2001:db8::7/128" {
+		t.Fatalf("移除结果不对: %+v", v.BaseSpec.AllowEntries)
 	}
 }
 

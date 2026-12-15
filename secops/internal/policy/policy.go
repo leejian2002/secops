@@ -105,6 +105,18 @@ func CompileWithGeo(s Spec, defaultTable string, idx GeoIndex) (Compiled, error)
 	if table == "" {
 		table = defaultTable
 	}
+	// 旧字段与新条目同时出现时，一律以条目为准：同一份数据不能两条路径都生效，
+	// 否则界面删了条目、旧 CIDR 还在封，用户会以为“删了还在生效”。
+	if len(s.AllowEntries) > 0 && len(s.Allow) > 0 {
+		c.Warnings = append(c.Warnings, fmt.Sprintf(
+			"策略里同时有 allow（%d 条旧 CIDR）与 allow_entries：已忽略旧 allow，只按条目执行；保存时管理台会自动清空旧字段", len(s.Allow)))
+		s.Allow = nil
+	}
+	if len(s.DenyEntries) > 0 && len(s.ManualDeny) > 0 {
+		c.Warnings = append(c.Warnings, fmt.Sprintf(
+			"策略里同时有 manual_deny（%d 条旧 CIDR）与 deny_entries：已忽略旧 manual_deny，只按条目执行；保存时管理台会自动清空旧字段", len(s.ManualDeny)))
+		s.ManualDeny = nil
+	}
 	allow, err := netutil.ParseList(s.Allow)
 	if err != nil {
 		return c, fmt.Errorf("allow 解析失败: %w", err)
@@ -113,6 +125,7 @@ func CompileWithGeo(s Spec, defaultTable string, idx GeoIndex) (Compiled, error)
 	if err != nil {
 		return c, fmt.Errorf("manual_deny 解析失败: %w", err)
 	}
+
 	geo, err := netutil.ParseList(s.Geo)
 	if err != nil {
 		return c, fmt.Errorf("geo 解析失败: %w", err)
@@ -163,15 +176,17 @@ func CompileWithGeo(s Spec, defaultTable string, idx GeoIndex) (Compiled, error)
 
 	entryAllowAgg := netutil.Aggregate(append(append([]netip.Prefix{}, allowEntries...), allowASN...))
 	if len(entryAllowAgg) > 0 && len(denyAllAgg) > 0 {
-		if covers, _ := netutil.CheckConflicts(entryAllowAgg, denyAllAgg); len(covers) > 0 {
+		aCover, dCover := netutil.CheckConflicts(entryAllowAgg, denyAllAgg)
+		if n := len(aCover) + len(dCover); n > 0 {
 			c.Warnings = append(c.Warnings, fmt.Sprintf(
-				"白名单条目与黑名单有 %d 处重叠：白名单优先（accept 在 priority -200，drop 在 -100），重叠部分不会被封；要真正禁止请从 allow_entries 移除", len(covers)))
+				"白名单条目与黑名单有 %d 处重叠：白名单优先（accept 在 priority -200，drop 在 -100），重叠部分不会被封；要真正禁止请从白名单里移除", n))
 		}
 	}
 	if len(denyASN) > 0 && len(allowAgg) > 0 {
-		if covers, _ := netutil.CheckConflicts(allowAgg, denyASN); len(covers) > 0 {
+		aCover, dCover := netutil.CheckConflicts(allowAgg, denyASN)
+		if n := len(aCover) + len(dCover); n > 0 {
 			c.Warnings = append(c.Warnings, fmt.Sprintf(
-				"按 ASN 的封禁里有 %d 条网段同时落在白名单内：白名单优先，这些地址不会被封", len(covers)))
+				"按 ASN 的封禁里有 %d 条网段同时落在白名单内：白名单优先，这些地址不会被封", n))
 		}
 	}
 
@@ -187,6 +202,10 @@ func CompileWithGeo(s Spec, defaultTable string, idx GeoIndex) (Compiled, error)
 	gv6 = netutil.Aggregate(append(gv6, dev6...))
 
 	// --- 端口级白名单（FR-14）---
+	// 回退集合 = 旧 allow + 白名单条目展开后的前缀；迁移把旧 allow 折成条目后，
+	// 这里仍然等价，不会因为“旧字段清空”而让端口白名单失去来源。
+	portFallback := append(append([]netip.Prefix{}, allow...), allowEntries...)
+	portFallback = append(portFallback, allowASN...)
 	var portAllows []fw.PortAllow
 	for i, pa := range s.AllowPorts {
 		src := pa.CIDRs
@@ -194,18 +213,20 @@ func CompileWithGeo(s Spec, defaultTable string, idx GeoIndex) (Compiled, error)
 		if err != nil {
 			return c, fmt.Errorf("allow_ports[%d]: %w", i, err)
 		}
+		var ps []netip.Prefix
 		if len(src) == 0 {
-			// 回退全局白名单：这是最常用的写法，"22 端口只给 allow 里的运维 IP"
-			src = s.Allow
-			if len(src) == 0 {
-				return c, fmt.Errorf("allow_ports[%d] 未写 cidrs 且全局 allow 为空：该端口将对所有人关闭，拒绝应用", i)
+			// 回退全局白名单：这是最常用的写法，"22 端口只给白名单里的运维 IP"
+			if len(portFallback) == 0 {
+				return c, fmt.Errorf("allow_ports[%d] 未写 cidrs 且全局白名单为空：该端口将对所有人关闭，拒绝应用", i)
 			}
 			c.Warnings = append(c.Warnings, fmt.Sprintf(
-				"端口 %d/%s 未指定 cidrs，已回退为全局 allow 集（%d 条）", pa.Port, proto, len(src)))
-		}
-		ps, err := netutil.ParseList(src)
-		if err != nil {
-			return c, fmt.Errorf("allow_ports[%d] cidrs 解析失败: %w", i, err)
+				"端口 %d/%s 未指定 cidrs，已回退为全局白名单（%d 条）", pa.Port, proto, len(portFallback)))
+			ps = append([]netip.Prefix{}, portFallback...)
+		} else {
+			ps, err = netutil.ParseList(src)
+			if err != nil {
+				return c, fmt.Errorf("allow_ports[%d] cidrs 解析失败: %w", i, err)
+			}
 		}
 		agg := netutil.Aggregate(ps)
 		// 端口白名单被黑名单覆盖同样致命：该源在此端口永远进不来
