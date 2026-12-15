@@ -7,6 +7,7 @@ package policy
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -48,15 +49,19 @@ type DockerSpec struct {
 
 // Spec 是 fw 策略文件的内容（etc/policy/fw.json）。
 type Spec struct {
-	Table      string          `json:"table"`
-	Allow      []string        `json:"allow"`
-	ManualDeny []string        `json:"manual_deny"`
-	Geo        []string        `json:"geo"`
-	GeoMode    string          `json:"geo_mode"`   // deny-only | allow-only
-	AllowOnly  bool            `json:"allow_only"` // true = 只允许 allow 集，其余丢弃
-	AllowPorts []PortAllowSpec `json:"allow_ports,omitempty"`
-	DenyPorts  []PortDenySpec  `json:"deny_ports,omitempty"`
-	Docker     DockerSpec      `json:"docker,omitempty"`
+	Table      string   `json:"table"`
+	Allow      []string `json:"allow"`
+	ManualDeny []string `json:"manual_deny"`
+	Geo        []string `json:"geo"`
+	// AllowEntries / DenyEntries 是条目级来源条件（CIDR/国家/ASN）。
+	// 与上面的纯 CIDR 列表并存：旧配置原样可用，新配置可以写"按国家/ASN"。
+	AllowEntries []SourceEntry   `json:"allow_entries,omitempty"`
+	DenyEntries  []SourceEntry   `json:"deny_entries,omitempty"`
+	GeoMode      string          `json:"geo_mode"`   // deny-only | allow-only
+	AllowOnly    bool            `json:"allow_only"` // true = 只允许 allow 集，其余丢弃
+	AllowPorts   []PortAllowSpec `json:"allow_ports,omitempty"`
+	DenyPorts    []PortDenySpec  `json:"deny_ports,omitempty"`
+	Docker       DockerSpec      `json:"docker,omitempty"`
 }
 
 // Compiled 是编译结果。
@@ -84,8 +89,18 @@ func Load(path string) (Spec, error) {
 }
 
 // Compile 解析 → 聚合 → 冲突检查。不做任何系统变更，可安全用于预览。
+// 不带 GeoIP 索引：只适用于没有 allow_entries / deny_entries 的旧策略。
 func Compile(s Spec, defaultTable string) (Compiled, error) {
+	return CompileWithGeo(s, defaultTable, NewGeoIndex())
+}
+
+// CompileWithGeo 同 Compile，但会用 idx 展开条目里的国家/ASN。
+// 引用了库里没有的国家/ASN 时返回错误——绝不静默生成空集合。
+func CompileWithGeo(s Spec, defaultTable string, idx GeoIndex) (Compiled, error) {
 	var c Compiled
+	if idx.Countries == nil || idx.ASNs == nil {
+		idx = NewGeoIndex()
+	}
 	table := s.Table
 	if table == "" {
 		table = defaultTable
@@ -103,10 +118,32 @@ func Compile(s Spec, defaultTable string) (Compiled, error) {
 		return c, fmt.Errorf("geo 解析失败: %w", err)
 	}
 
-	if s.AllowOnly && len(allow) == 0 {
+	// --- 条目级来源条件（CIDR/国家/ASN）---
+	var allowEntries, allowASN, denyEntries, denyASN []netip.Prefix
+	for i, e := range s.AllowEntries {
+		src, err := idx.resolveEntry(e, "allow_entries", i)
+		if err != nil {
+			return c, err
+		}
+		allowEntries = append(allowEntries, src.plain...)
+		allowASN = append(allowASN, src.asn...)
+	}
+	for i, e := range s.DenyEntries {
+		src, err := idx.resolveEntry(e, "deny_entries", i)
+		if err != nil {
+			return c, err
+		}
+		denyEntries = append(denyEntries, src.plain...)
+		denyASN = append(denyASN, src.asn...)
+	}
+	// 白名单条目单独成集（allow_geo/allow_asn），不再并入 allow4/6：
+	// 否则同一批前缀会被渲染两次，计数也会翻倍。
+	allowTotal := len(allow) + len(allowEntries) + len(allowASN)
+
+	if s.AllowOnly && allowTotal == 0 {
 		return c, fmt.Errorf("allow_only 已开启但 allow 为空（等价于拒绝所有入站），拒绝应用")
 	}
-	if s.AllowOnly && len(allow) < 2 {
+	if s.AllowOnly && allowTotal < 2 {
 		c.Warnings = append(c.Warnings, "allow_only 只配了 1 条白名单：这条地址失效将无法远程登录，请确认已保留应急通道")
 	}
 	// geo allow-only = "只允许这些国家"：把国家集合并入 allow，再由规则末尾丢弃其余
@@ -116,14 +153,38 @@ func Compile(s Spec, defaultTable string) (Compiled, error) {
 	}
 
 	allowAgg := netutil.Aggregate(allow)
-	denyAgg := netutil.Aggregate(deny)
+	manualAgg := netutil.Aggregate(deny)
+	denyAllAgg := netutil.Aggregate(append(append([]netip.Prefix{}, deny...), denyEntries...))
 	geoAgg := netutil.Aggregate(geo)
 
-	c.AllowCoversDeny, c.DenyCoversAllow = netutil.CheckConflicts(allowAgg, denyAgg)
+	// 旧字段（allow vs manual_deny）保持原来的阻断语义；
+	// 条目级白名单与黑名单重叠时白名单赢（accept 链 -200 先于 drop 链 -100），只提示不阻断。
+	c.AllowCoversDeny, c.DenyCoversAllow = netutil.CheckConflicts(allowAgg, manualAgg)
+
+	entryAllowAgg := netutil.Aggregate(append(append([]netip.Prefix{}, allowEntries...), allowASN...))
+	if len(entryAllowAgg) > 0 && len(denyAllAgg) > 0 {
+		if covers, _ := netutil.CheckConflicts(entryAllowAgg, denyAllAgg); len(covers) > 0 {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"白名单条目与黑名单有 %d 处重叠：白名单优先（accept 在 priority -200，drop 在 -100），重叠部分不会被封；要真正禁止请从 allow_entries 移除", len(covers)))
+		}
+	}
+	if len(denyASN) > 0 && len(allowAgg) > 0 {
+		if covers, _ := netutil.CheckConflicts(allowAgg, denyASN); len(covers) > 0 {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"按 ASN 的封禁里有 %d 条网段同时落在白名单内：白名单优先，这些地址不会被封", len(covers)))
+		}
+	}
 
 	av4, av6 := netutil.SplitFamilies(allowAgg)
-	dv4, dv6 := netutil.SplitFamilies(denyAgg)
+	dv4, dv6 := netutil.SplitFamilies(manualAgg)
 	gv4, gv6 := netutil.SplitFamilies(geoAgg)
+	aeg4, aeg6 := netutil.SplitFamilies(netutil.Aggregate(allowEntries))
+	aeas4, aeas6 := netutil.SplitFamilies(netutil.Aggregate(allowASN))
+	deas4, deas6 := netutil.SplitFamilies(netutil.Aggregate(denyASN))
+	// 条目里的 CIDR/国家并入 geo 封禁集；ASN 单独成集，命中计数才能区分来源。
+	dev4, dev6 := netutil.SplitFamilies(netutil.Aggregate(denyEntries))
+	gv4 = netutil.Aggregate(append(gv4, dev4...))
+	gv6 = netutil.Aggregate(append(gv6, dev6...))
 
 	// --- 端口级白名单（FR-14）---
 	var portAllows []fw.PortAllow
@@ -148,7 +209,7 @@ func Compile(s Spec, defaultTable string) (Compiled, error) {
 		}
 		agg := netutil.Aggregate(ps)
 		// 端口白名单被黑名单覆盖同样致命：该源在此端口永远进不来
-		aCover, dCover := netutil.CheckConflicts(agg, denyAgg)
+		aCover, dCover := netutil.CheckConflicts(agg, manualAgg)
 		c.AllowCoversDeny = append(c.AllowCoversDeny, aCover...)
 		c.DenyCoversAllow = append(c.DenyCoversAllow, dCover...)
 		p4, p6 := netutil.SplitFamilies(agg)
@@ -215,8 +276,11 @@ func Compile(s Spec, defaultTable string) (Compiled, error) {
 	c.RS = fw.Ruleset{
 		Table:  table,
 		Allow4: av4, Allow6: av6,
+		AllowGeo4: aeg4, AllowGeo6: aeg6,
+		AllowASN4: aeas4, AllowASN6: aeas6,
 		Manual4: dv4, Manual6: dv6,
 		Geo4: gv4, Geo6: gv6,
+		DenyASN4: deas4, DenyASN6: deas6,
 		AllowOnly:  s.AllowOnly,
 		PortAllows: portAllows,
 		PortDenies: portDenies,

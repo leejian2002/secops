@@ -57,8 +57,38 @@ func TestRenderAllowOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(text, "ip  saddr != @allow4 counter drop") {
+	if !strings.Contains(text, "ip  saddr != @allow4 ip  saddr != @allow_geo4 ip  saddr != @allow_asn4 counter drop") {
 		t.Errorf("allow_only 应追加兜底丢弃规则\n%s", text)
+	}
+}
+
+func TestRenderGeoASNPriority(t *testing.T) {
+	rs := Ruleset{
+		Table:     "secops",
+		AllowGeo4: []netip.Prefix{pf("1.0.4.0/24")},
+		AllowASN4: []netip.Prefix{pf("203.0.113.0/24")},
+		Geo4:      []netip.Prefix{pf("198.51.100.0/24")},
+		DenyASN4:  []netip.Prefix{pf("203.0.113.0/24")},
+		AllowOnly: true,
+	}
+	text, err := Render(rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ip  saddr @allow_geo4 counter accept",
+		"ip  saddr @allow_asn4 counter accept",
+		"ip  saddr @deny_asn4 counter drop",
+		"set allow_geo4",
+		"set deny_asn4",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("缺少 %q", want)
+		}
+	}
+	// 白名单 accept 必须出现在任何一个 drop 之前：accept 链 priority -200 先于 -100
+	if strings.Index(text, "@allow_geo4 counter accept") > strings.Index(text, "@geo4    counter drop") {
+		t.Error("白名单 accept 必须先于 geo drop 出现")
 	}
 }
 

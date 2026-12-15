@@ -74,7 +74,12 @@ func SaveMaxMind(stateDir string, m MaxMind) error {
 	return os.Rename(tmp, dst)
 }
 
-// GeoDataFile 返回默认的 GeoLite2 转换结果路径。
+// GeoDataFile 返回默认的 GeoLite2 转换结果路径（country 库，兼容旧调用）。
 func GeoDataFile(stateDir string) string {
-	return filepath.Join(stateDir, "geo", "geolite2-country.csv")
+	return GeoLibraryFile(stateDir, "country")
+}
+
+// GeoLibraryFile 返回指定库的安装路径；kind 只取 country|city|asn。
+func GeoLibraryFile(stateDir, kind string) string {
+	return filepath.Join(stateDir, "geo", "geolite2-"+kind+".csv")
 }

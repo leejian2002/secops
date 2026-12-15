@@ -56,6 +56,8 @@ type GeoSettings struct {
 	Granularity *string   `json:"granularity,omitempty"`
 	Countries   *[]string `json:"countries,omitempty"`
 	Provinces   *[]string `json:"provinces,omitempty"`
+	Cities      *[]string `json:"cities,omitempty"`
+	ASNs        *[]int    `json:"asns,omitempty"`
 }
 
 // AISettings 是 AI 模型接入的覆盖项（协议 / Base URL / key / 模型列表）。
@@ -248,6 +250,12 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if r.Geo.Provinces != nil {
 		c.Geo.Provinces = append([]string(nil), (*r.Geo.Provinces)...)
+	}
+	if r.Geo.Cities != nil {
+		c.Geo.Cities = append([]string(nil), (*r.Geo.Cities)...)
+	}
+	if r.Geo.ASNs != nil {
+		c.Geo.ASNs = append([]int(nil), (*r.Geo.ASNs)...)
 	}
 
 	// AI：先覆盖协议/Base URL，再覆盖模型列表，最后覆盖默认模型。

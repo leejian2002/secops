@@ -346,14 +346,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 type planReq struct {
-	Policy     string                 `json:"policy_yaml"`
-	Allow      []string               `json:"allow"`
-	Deny       []string               `json:"deny"`
-	Geo        []string               `json:"geo"`
-	AllowOnly  bool                   `json:"allow_only"`
-	AllowPorts []policy.PortAllowSpec `json:"allow_ports"`
-	DenyPorts  []policy.PortDenySpec  `json:"deny_ports"`
-	Docker     *policy.DockerSpec     `json:"docker"`
+	Policy       string                 `json:"policy_yaml"`
+	Allow        []string               `json:"allow"`
+	Deny         []string               `json:"deny"`
+	Geo          []string               `json:"geo"`
+	AllowEntries []policy.SourceEntry   `json:"allow_entries"`
+	DenyEntries  []policy.SourceEntry   `json:"deny_entries"`
+	AllowOnly    bool                   `json:"allow_only"`
+	AllowPorts   []policy.PortAllowSpec `json:"allow_ports"`
+	DenyPorts    []policy.PortDenySpec  `json:"deny_ports"`
+	Docker       *policy.DockerSpec     `json:"docker"`
 }
 
 func (s *Server) decodePolicy(r *http.Request) (policy.Spec, error) {
@@ -365,13 +367,15 @@ func (s *Server) decodePolicy(r *http.Request) (policy.Spec, error) {
 		return policy.Spec{}, fmt.Errorf("请求体解析失败: %w", err)
 	}
 	sp := policy.Spec{
-		Table:      s.Cfg.Firewall.Table,
-		Allow:      req.Allow,
-		ManualDeny: req.Deny,
-		Geo:        req.Geo,
-		AllowOnly:  req.AllowOnly,
-		AllowPorts: req.AllowPorts,
-		DenyPorts:  req.DenyPorts,
+		Table:        s.Cfg.Firewall.Table,
+		Allow:        req.Allow,
+		ManualDeny:   req.Deny,
+		Geo:          req.Geo,
+		AllowEntries: req.AllowEntries,
+		DenyEntries:  req.DenyEntries,
+		AllowOnly:    req.AllowOnly,
+		AllowPorts:   req.AllowPorts,
+		DenyPorts:    req.DenyPorts,
 	}
 	if req.Docker != nil {
 		sp.Docker = *req.Docker
@@ -389,7 +393,12 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	c, err := policy.Compile(spec, s.Cfg.Firewall.Table)
+	idx, err := s.loadGeoIndex()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取地理集合失败: "+err.Error())
+		return
+	}
+	c, err := policy.CompileWithGeo(spec, s.Cfg.Firewall.Table, idx)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -419,7 +428,12 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	c, err := policy.Compile(spec, s.Cfg.Firewall.Table)
+	idx, err := s.loadGeoIndex()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取地理集合失败: "+err.Error())
+		return
+	}
+	c, err := policy.CompileWithGeo(spec, s.Cfg.Firewall.Table, idx)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

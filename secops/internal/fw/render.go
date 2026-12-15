@@ -61,6 +61,16 @@ type Ruleset struct {
 	Manual6 []netip.Prefix
 	Geo4    []netip.Prefix
 	Geo6    []netip.Prefix
+	// AllowGeo* / AllowASN* 是白名单条目里按国家/ASN 展开的前缀。
+	// 它们和 Allow4/6 一样在 -200 的 accept 链里，先于任何 drop：
+	// 白名单的语义是"永不封"，优先级最高。
+	AllowGeo4 []netip.Prefix
+	AllowGeo6 []netip.Prefix
+	AllowASN4 []netip.Prefix
+	AllowASN6 []netip.Prefix
+	// DenyASN* 是按 ASN 的封禁（与按国家的 geo 分开，便于看命中计数）。
+	DenyASN4 []netip.Prefix
+	DenyASN6 []netip.Prefix
 	// AllowOnly 为 true 时链末尾追加"不在 allow 集内一律丢弃"（严格白名单模式）。
 	AllowOnly bool
 	// PortAllows / PortDenies 是端口维度的白名单与封禁。
@@ -86,6 +96,9 @@ func (rs Ruleset) Counts() map[string]int {
 		"intel4": len(rs.Intel4), "intel6": len(rs.Intel6),
 		"manual4": len(rs.Manual4), "manual6": len(rs.Manual6),
 		"geo4": len(rs.Geo4), "geo6": len(rs.Geo6),
+		"allow_geo4": len(rs.AllowGeo4), "allow_geo6": len(rs.AllowGeo6),
+		"allow_asn4": len(rs.AllowASN4), "allow_asn6": len(rs.AllowASN6),
+		"deny_asn4": len(rs.DenyASN4), "deny_asn6": len(rs.DenyASN6),
 		"port_allow": len(rs.PortAllows), "port_deny": len(rs.PortDenies),
 	}
 	if rs.Docker != nil {
@@ -104,7 +117,8 @@ func (rs Ruleset) validate() error {
 	if !tableRe.MatchString(rs.Table) {
 		return fmt.Errorf("非法表名 %q", rs.Table)
 	}
-	v4 := map[string][]netip.Prefix{"allow4": rs.Allow4, "intel4": rs.Intel4, "manual4": rs.Manual4, "geo4": rs.Geo4}
+	v4 := map[string][]netip.Prefix{"allow4": rs.Allow4, "intel4": rs.Intel4, "manual4": rs.Manual4, "geo4": rs.Geo4,
+		"allow_geo4": rs.AllowGeo4, "allow_asn4": rs.AllowASN4, "deny_asn4": rs.DenyASN4}
 	for name, ps := range v4 {
 		for _, p := range ps {
 			if !p.Addr().Is4() {
@@ -112,7 +126,8 @@ func (rs Ruleset) validate() error {
 			}
 		}
 	}
-	v6 := map[string][]netip.Prefix{"allow6": rs.Allow6, "intel6": rs.Intel6, "manual6": rs.Manual6, "geo6": rs.Geo6}
+	v6 := map[string][]netip.Prefix{"allow6": rs.Allow6, "intel6": rs.Intel6, "manual6": rs.Manual6, "geo6": rs.Geo6,
+		"allow_geo6": rs.AllowGeo6, "allow_asn6": rs.AllowASN6, "deny_asn6": rs.DenyASN6}
 	for name, ps := range v6 {
 		for _, p := range ps {
 			if p.Addr().Is4() {
@@ -239,6 +254,12 @@ func Render(rs Ruleset) (string, error) {
 	b.WriteString(set("manual6", "ipv6_addr", rs.Manual6))
 	b.WriteString(set("geo4", "ipv4_addr", rs.Geo4))
 	b.WriteString(set("geo6", "ipv6_addr", rs.Geo6))
+	b.WriteString(set("allow_geo4", "ipv4_addr", rs.AllowGeo4))
+	b.WriteString(set("allow_geo6", "ipv6_addr", rs.AllowGeo6))
+	b.WriteString(set("allow_asn4", "ipv4_addr", rs.AllowASN4))
+	b.WriteString(set("allow_asn6", "ipv6_addr", rs.AllowASN6))
+	b.WriteString(set("deny_asn4", "ipv4_addr", rs.DenyASN4))
+	b.WriteString(set("deny_asn6", "ipv6_addr", rs.DenyASN6))
 	for _, pa := range rs.PortAllows {
 		if len(pa.Prefix4) > 0 {
 			b.WriteString(set(fmt.Sprintf("ap_%d_%s4", pa.Port, pa.Proto), "ipv4_addr", pa.Prefix4))
@@ -281,7 +302,12 @@ func Render(rs Ruleset) (string, error) {
 	b.WriteString("\n  chain ingress_allow {\n    type filter hook input priority -200; policy accept;\n    iif lo accept\n")
 	b.WriteString("    ct state established,related accept\n")
 	b.WriteString("    ip  saddr @allow4 accept\n")
-	b.WriteString("    ip6 saddr @allow6 accept\n  }\n")
+	b.WriteString("    ip6 saddr @allow6 accept\n")
+	b.WriteString("    # 白名单条目里按国家/ASN 展开的部分：同样在 drop 之前 accept（白名单=永不封）\n")
+	b.WriteString("    ip  saddr @allow_geo4 counter accept\n")
+	b.WriteString("    ip6 saddr @allow_geo6 counter accept\n")
+	b.WriteString("    ip  saddr @allow_asn4 counter accept\n")
+	b.WriteString("    ip6 saddr @allow_asn6 counter accept\n  }\n")
 	b.WriteString("\n  chain ingress_deny {\n    type filter hook input priority -100; policy accept;\n")
 	b.WriteString("    ip  saddr @intel4  counter drop\n")
 	b.WriteString("    ip6 saddr @intel6  counter drop\n")
@@ -289,10 +315,12 @@ func Render(rs Ruleset) (string, error) {
 	b.WriteString("    ip6 saddr @manual6 counter drop\n")
 	b.WriteString("    ip  saddr @geo4    counter drop\n")
 	b.WriteString("    ip6 saddr @geo6    counter drop\n")
+	b.WriteString("    ip  saddr @deny_asn4 counter drop\n")
+	b.WriteString("    ip6 saddr @deny_asn6 counter drop\n")
 	if rs.AllowOnly {
-		b.WriteString("    # allow_only 模式：白名单之外一律丢弃\n")
-		b.WriteString("    ip  saddr != @allow4 counter drop\n")
-		b.WriteString("    ip6 saddr != @allow6 counter drop\n")
+		b.WriteString("    # allow_only 模式：白名单之外一律丢弃（含按国家/ASN 的白名单条目）\n")
+		b.WriteString("    ip  saddr != @allow4 ip  saddr != @allow_geo4 ip  saddr != @allow_asn4 counter drop\n")
+		b.WriteString("    ip6 saddr != @allow6 ip6 saddr != @allow_geo6 ip6 saddr != @allow_asn6 counter drop\n")
 	}
 	b.WriteString("  }\n")
 
@@ -302,16 +330,23 @@ func Render(rs Ruleset) (string, error) {
 		b.WriteString("\n  # 容器入向：DNAT 后走 forward，input 链看不到，必须单独一条链\n")
 		b.WriteString("  chain fwd_in {\n    type filter hook forward priority -10; policy accept;\n")
 		b.WriteString("    ct state established,related accept\n")
+		// 白名单同样优先：accept 放在所有 drop 之前，容器转发流量也不会误封白名单来源。
+		fmt.Fprintf(&b, "    oifname %s ip  saddr @allow_geo4 counter accept\n", ifs)
+		fmt.Fprintf(&b, "    oifname %s ip6 saddr @allow_geo6 counter accept\n", ifs)
+		fmt.Fprintf(&b, "    oifname %s ip  saddr @allow_asn4 counter accept\n", ifs)
+		fmt.Fprintf(&b, "    oifname %s ip6 saddr @allow_asn6 counter accept\n", ifs)
 		fmt.Fprintf(&b, "    oifname %s ip  saddr @intel4  counter drop\n", ifs)
 		fmt.Fprintf(&b, "    oifname %s ip6 saddr @intel6  counter drop\n", ifs)
 		fmt.Fprintf(&b, "    oifname %s ip  saddr @manual4 counter drop\n", ifs)
 		fmt.Fprintf(&b, "    oifname %s ip6 saddr @manual6 counter drop\n", ifs)
 		fmt.Fprintf(&b, "    oifname %s ip  saddr @geo4    counter drop\n", ifs)
 		fmt.Fprintf(&b, "    oifname %s ip6 saddr @geo6    counter drop\n", ifs)
+		fmt.Fprintf(&b, "    oifname %s ip  saddr @deny_asn4 counter drop\n", ifs)
+		fmt.Fprintf(&b, "    oifname %s ip6 saddr @deny_asn6 counter drop\n", ifs)
 		if rs.Docker.AllowOnly {
 			b.WriteString("    # 严格白名单只作用于入向，出向仍放行（否则容器断网断 DNS）\n")
-			fmt.Fprintf(&b, "    oifname %s ip  saddr != @allow4 counter drop\n", ifs)
-			fmt.Fprintf(&b, "    oifname %s ip6 saddr != @allow6 counter drop\n", ifs)
+			fmt.Fprintf(&b, "    oifname %s ip  saddr != @allow4 ip  saddr != @allow_geo4 ip  saddr != @allow_asn4 counter drop\n", ifs)
+			fmt.Fprintf(&b, "    oifname %s ip6 saddr != @allow6 ip6 saddr != @allow_geo6 ip6 saddr != @allow_asn6 counter drop\n", ifs)
 		}
 		if len(rs.Docker.PortDenies) > 0 {
 			// 显式豁免同宿主容器互访/网桥来源：直接 accept，而不是指望"规则碰巧不匹配"。
@@ -330,12 +365,18 @@ func Render(rs Ruleset) (string, error) {
 		if rs.Docker.EgressDeny {
 			b.WriteString("\n  # 容器出向：只封黑名单（挡挖矿回连 C2；误报代价=容器访问该对端失败）\n")
 			b.WriteString("  chain fwd_out {\n    type filter hook forward priority -10; policy accept;\n")
+			fmt.Fprintf(&b, "    iifname %s ip  daddr @allow_geo4 counter accept\n", ifs)
+			fmt.Fprintf(&b, "    iifname %s ip6 daddr @allow_geo6 counter accept\n", ifs)
+			fmt.Fprintf(&b, "    iifname %s ip  daddr @allow_asn4 counter accept\n", ifs)
+			fmt.Fprintf(&b, "    iifname %s ip6 daddr @allow_asn6 counter accept\n", ifs)
 			fmt.Fprintf(&b, "    iifname %s ip  daddr @intel4  counter drop\n", ifs)
 			fmt.Fprintf(&b, "    iifname %s ip6 daddr @intel6  counter drop\n", ifs)
 			fmt.Fprintf(&b, "    iifname %s ip  daddr @manual4 counter drop\n", ifs)
 			fmt.Fprintf(&b, "    iifname %s ip6 daddr @manual6 counter drop\n", ifs)
 			fmt.Fprintf(&b, "    iifname %s ip  daddr @geo4    counter drop\n", ifs)
 			fmt.Fprintf(&b, "    iifname %s ip6 daddr @geo6    counter drop\n", ifs)
+			fmt.Fprintf(&b, "    iifname %s ip  daddr @deny_asn4 counter drop\n", ifs)
+			fmt.Fprintf(&b, "    iifname %s ip6 daddr @deny_asn6 counter drop\n", ifs)
 			b.WriteString("  }\n")
 		}
 	}

@@ -21,6 +21,7 @@ import (
 	"secops/internal/audit"
 	"secops/internal/av"
 	"secops/internal/config"
+	"secops/internal/geo"
 	"secops/internal/report"
 	"secops/internal/scansched"
 )
@@ -618,6 +619,8 @@ type geoSettingsReq struct {
 	Granularity *string   `json:"granularity"`
 	Countries   *[]string `json:"countries"`
 	Provinces   *[]string `json:"provinces"`
+	Cities      *[]string `json:"cities"`
+	ASNs        *[]int    `json:"asns"`
 }
 
 func (s *Server) handleGeoSettings(w http.ResponseWriter, r *http.Request) {
@@ -658,19 +661,20 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// 粒度只放后端真能生成的：GeoLite2-Country CSV 没有 ASN 列，所以不提供 asn。
+	// 粒度：省/市字段只有 City 库才有，所以 province/city 都必须装 City 库。
 	gran := ""
 	if req.Granularity != nil {
 		gran = strings.ToLower(strings.TrimSpace(*req.Granularity))
 		switch gran {
-		case "country", "province":
+		case "country", "province", "city":
 		default:
 			writeErr(w, http.StatusBadRequest,
-				"geo.granularity 只支持 country|province（ASN 粒度不可用：当前库是 GeoLite2-Country CSV，没有 ASN 列）")
+				"geo.granularity 只支持 country|province|city（ASN 请通过策略条目或 ASN 构建面板处理）")
 			return
 		}
 	}
-	var countries, provinces []string
+	var countries, provinces, cities []string
+	var asns []int
 	if req.Countries != nil {
 		v, err := cleanGeoCountries(*req.Countries)
 		if err != nil {
@@ -695,6 +699,34 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.Cities != nil {
+		for _, p := range *req.Cities {
+			v, err := cleanHeaderValue(p, 64, "市名", false)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if v != "" {
+				cities = append(cities, v)
+			}
+		}
+		if len(cities) > 20 {
+			writeErr(w, http.StatusBadRequest, "市名最多 20 个")
+			return
+		}
+	}
+	if req.ASNs != nil {
+		if len(*req.ASNs) == 0 {
+			asns = []int{}
+		} else {
+			v, err := cleanASNs(*req.ASNs, nil)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			asns = v
+		}
+	}
 
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
@@ -710,7 +742,7 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	if mode != "" {
 		enabled = mode != "off"
 	}
-	// 省份粒度必须有具体州名，否则生成出来的集合筛选不到任何行。
+	// 省/市粒度必须有具体名称，否则生成出来的集合筛选不到任何行。
 	effGran := s.Cfg.Geo.Granularity
 	if gran != "" {
 		effGran = gran
@@ -719,9 +751,18 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	if req.Provinces != nil {
 		effProvinces = provinces
 	}
+	effCities := s.Cfg.Geo.Cities
+	if req.Cities != nil {
+		effCities = cities
+	}
 	if effGran == "province" && len(effProvinces) == 0 {
 		writeErr(w, http.StatusBadRequest,
 			"粒度选了『省份』但没填省/州名：填一个州名（如 Guangdong，按库里的写法精确匹配），或把粒度改回『国家』")
+		return
+	}
+	if effGran == "city" && len(effCities) == 0 {
+		writeErr(w, http.StatusBadRequest,
+			"粒度选了『城市』但没填市名：填一个市名（如 Shenzhen，按 City 库里的写法精确匹配），或把粒度改回『省份/国家』")
 		return
 	}
 
@@ -742,6 +783,14 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	if req.Provinces != nil {
 		s.Cfg.Geo.Provinces = provinces
 		rt.Geo.Provinces = &provinces
+	}
+	if req.Cities != nil {
+		s.Cfg.Geo.Cities = cities
+		rt.Geo.Cities = &cities
+	}
+	if req.ASNs != nil {
+		s.Cfg.Geo.ASNs = asns
+		rt.Geo.ASNs = &asns
 	}
 	if req.Source != nil {
 		s.Cfg.Geo.Source = source
@@ -769,19 +818,30 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	case len(s.Cfg.Geo.Countries) == 0:
 		warnings = append(warnings, "还没选国家：勾选常用国家或手填两位国家码，再保存一次就会按当前库生成集合")
 	default:
-		dataFile := s.geoFile()
+		buildKind := geo.KindCountry
+		if s.Cfg.Geo.Granularity == "province" || s.Cfg.Geo.Granularity == "city" {
+			// 省/市字段只有 City 库才有；用 Country 库生成会一条都匹配不到。
+			buildKind = geo.KindCity
+		}
+		dataFile := s.geoFileForKind(buildKind)
 		fi, statErr := os.Stat(dataFile)
 		if statErr != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-			warnings = append(warnings, "未装库：先在上面完成『③ 保存并下载』（或配置本地 CSV），再回来保存生成；当前找不到 "+dataFile)
+			warnings = append(warnings, fmt.Sprintf(
+				"未装库：当前粒度 %s 需要 %s 库，先在上面下载（或配置本地 CSV）再回来保存；找不到 %s",
+				s.Cfg.Geo.Granularity, geo.EditionFor(buildKind), dataFile))
 			break
 		}
-		province := ""
+		province, city := "", ""
 		if s.Cfg.Geo.Granularity == "province" && len(s.Cfg.Geo.Provinces) > 0 {
 			province = s.Cfg.Geo.Provinces[0]
 		}
+		if s.Cfg.Geo.Granularity == "city" && len(s.Cfg.Geo.Cities) > 0 {
+			city = s.Cfg.Geo.Cities[0]
+		}
 		// 表头行会因为 IP 解析失败被自然跳过，所以固定 skip_header=false，
 		// 免得不带表头的本地 CSV 被吃掉第一行真实数据。
-		job, jerr := s.launchGeoBuild(remoteActor(r), dataFile, s.Cfg.Geo.Countries, "", province, false, s.Cfg.Geo.Mode)
+		job, jerr := s.launchGeoBuild(remoteActor(r), dataFile, buildKind, s.Cfg.Geo.Countries, nil,
+			"", province, city, false, s.Cfg.Geo.Mode)
 		if jerr != nil {
 			warnings = append(warnings, "设置已保存，但没能启动生成："+jerr.Error())
 			break

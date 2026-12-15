@@ -96,7 +96,7 @@ func TestRenderDockerForward(t *testing.T) {
 		"chain fwd_out",
 		"hook forward priority -10",
 		`oifname { "docker0", "br-1a2b3c" } ip  saddr @intel4  counter drop`,
-		`oifname { "docker0", "br-1a2b3c" } ip  saddr != @allow4 counter drop`,
+		`oifname { "docker0", "br-1a2b3c" } ip  saddr != @allow4 ip  saddr != @allow_geo4 ip  saddr != @allow_asn4 counter drop`,
 		`iifname { "docker0", "br-1a2b3c" } ip  daddr @manual4 counter drop`,
 	} {
 		if !strings.Contains(text, want) {

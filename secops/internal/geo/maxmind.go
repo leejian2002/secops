@@ -19,7 +19,6 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -101,8 +100,13 @@ func Download(ctx context.Context, a Account, edition string) ([]byte, error) {
 }
 
 // ConvertZip 把官方 CSV 包转成我们自己的列序。
+// kind 决定列结构：country/city 是十列（含国家与省/市），asn 是四列（含自治域号）。
 // 返回 CSV 内容、写入的网段条数、数据构建日期（取自包内目录名的 YYYYMMDD）。
-func ConvertZip(zipBytes []byte) ([]byte, int, string, error) {
+func ConvertZip(zipBytes []byte, kind string) ([]byte, int, string, error) {
+	k, err := NormalizeKind(kind)
+	if err != nil {
+		return nil, 0, "", err
+	}
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, 0, "", fmt.Errorf("不是合法的 zip: %w", err)
@@ -130,13 +134,21 @@ func ConvertZip(zipBytes []byte) ([]byte, int, string, error) {
 			}
 		}
 	}
-	if locName == "" || (v4Name == "" && v6Name == "") {
-		return nil, 0, "", fmt.Errorf("压缩包里没找到 Locations-en.csv 或 Blocks-*.csv，可能不是 GeoLite2-Country-CSV")
+	if v4Name == "" && v6Name == "" {
+		return nil, 0, "", fmt.Errorf("压缩包里没找到 Blocks-IPv4/IPv6.csv，可能不是 %s", EditionFor(k))
+	}
+	if k == KindASN {
+		return convertASNBlocks(zr, v4Name, v6Name, buildDate)
+	}
+	if locName == "" {
+		return nil, 0, "", fmt.Errorf("压缩包里没找到 Locations-en.csv，可能不是 %s", EditionFor(k))
 	}
 
-	// geoname_id → 国家信息
-	type country struct{ cc, name, continentCode, continentName string }
-	countries := map[string]country{}
+	// geoname_id → 地点信息；City 库才有省/市字段，Country 库里它们恒为空。
+	type place struct {
+		cc, name, continentCode, continentName, province, city string
+	}
+	places := map[string]place{}
 	lb, err := readZipFile(zr, locName)
 	if err != nil {
 		return nil, 0, "", err
@@ -163,13 +175,18 @@ func ConvertZip(zipBytes []byte) ([]byte, int, string, error) {
 		if id == "" {
 			continue
 		}
-		countries[id] = country{
+		p := place{
 			cc: get(r, "country_iso_code"), name: get(r, "country_name"),
 			continentCode: get(r, "continent_code"), continentName: get(r, "continent_name"),
 		}
+		if k == KindCity {
+			p.province = get(r, "subdivision_1_name")
+			p.city = get(r, "city_name")
+		}
+		places[id] = p
 	}
-	if len(countries) == 0 {
-		return nil, 0, "", fmt.Errorf("Locations-en.csv 里没有国家记录")
+	if len(places) == 0 {
+		return nil, 0, "", fmt.Errorf("Locations-en.csv 里没有地点记录")
 	}
 
 	var out bytes.Buffer
@@ -211,11 +228,11 @@ func ConvertZip(zipBytes []byte) ([]byte, int, string, error) {
 			}
 			// 优先 represented_country（如军事基地/海外领地），没有再用 geoname_id，
 			// 最后退到注册国——官方文档也是这个顺序。
-			var c country
-			for _, k := range []string{"represented_country_geoname_id", "geoname_id", "registered_country_geoname_id"} {
-				if id := bget(r, k); id != "" && id != "0" {
-					if cc, ok := countries[id]; ok && cc.cc != "" {
-						c = cc
+			var c place
+			for _, key := range []string{"represented_country_geoname_id", "geoname_id", "registered_country_geoname_id"} {
+				if id := bget(r, key); id != "" && id != "0" {
+					if got, ok := places[id]; ok && got.cc != "" {
+						c = got
 						break
 					}
 				}
@@ -225,7 +242,12 @@ func ConvertZip(zipBytes []byte) ([]byte, int, string, error) {
 			}
 			first := p.Masked().Addr()
 			last := lastAddr(p)
-			w.Write([]string{first.String(), last.String(), c.continentCode, c.continentName, c.cc, c.name, "", "", "", ""})
+			lat, lon := "", ""
+			if k == KindCity {
+				lat, lon = bget(r, "latitude"), bget(r, "longitude")
+			}
+			w.Write([]string{first.String(), last.String(), c.continentCode, c.continentName, c.cc, c.name,
+				c.province, c.city, lat, lon})
 			written++
 		}
 	}
@@ -292,37 +314,68 @@ func lastAddr(p netip.Prefix) netip.Addr {
 	return netip.AddrFrom16(u)
 }
 
-// InstallCSV 原子写入转换结果，返回落盘路径。
-// 权限 0644：这是公共地理数据，不含凭据。
+// convertASNBlocks 处理 GeoLite2-ASN-CSV：没有 Locations 文件，每行自带自治域号。
+func convertASNBlocks(zr *zip.Reader, v4Name, v6Name, buildDate string) ([]byte, int, string, error) {
+	var out bytes.Buffer
+	w := csv.NewWriter(&out)
+	w.Write([]string{"first_ip", "last_ip", "asn", "as_name"})
+	written := 0
+	for _, name := range []string{v4Name, v6Name} {
+		if name == "" {
+			continue
+		}
+		bb, err := readZipFile(zr, name)
+		if err != nil {
+			return nil, 0, "", err
+		}
+		br := csv.NewReader(bytes.NewReader(bb))
+		br.FieldsPerRecord = -1
+		brows, err := br.ReadAll()
+		if err != nil && len(brows) == 0 {
+			return nil, 0, "", fmt.Errorf("解析 %s 失败: %w", filepath.Base(name), err)
+		}
+		if len(brows) == 0 {
+			continue
+		}
+		bidx := map[string]int{}
+		for i, h := range brows[0] {
+			bidx[strings.TrimSpace(h)] = i
+		}
+		bget := func(r []string, key string) string {
+			i, ok := bidx[key]
+			if !ok || i >= len(r) {
+				return ""
+			}
+			return strings.TrimSpace(r[i])
+		}
+		for _, r := range brows[1:] {
+			p, err := netip.ParsePrefix(bget(r, "network"))
+			if err != nil {
+				continue
+			}
+			asn := bget(r, "autonomous_system_number")
+			if asn == "" || asn == "0" {
+				continue
+			}
+			first := p.Masked().Addr()
+			last := lastAddr(p)
+			w.Write([]string{first.String(), last.String(), asn, bget(r, "autonomous_system_organization")})
+			written++
+		}
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return nil, 0, "", err
+	}
+	if written == 0 {
+		return nil, 0, "", fmt.Errorf("ASN 包解析出 0 条网段，包结构与预期不符")
+	}
+	return out.Bytes(), written, buildDate, nil
+}
+
+// InstallCSV 保留旧调用：等价于安装 country 库。
 func InstallCSV(dir string, data []byte) (string, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", err
-	}
-	dst := filepath.Join(dir, "geolite2-country.csv")
-	tmp := dst + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return "", err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return "", err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return "", err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return "", err
-	}
-	return dst, nil
+	return Install(dir, KindCountry, data)
 }
 
 // SortedCountries 只是给界面回显用：把库里的国家代码排好序。

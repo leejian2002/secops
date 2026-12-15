@@ -623,7 +623,7 @@ mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS�
 
 在线下载固定写 `<state>/geo/geolite2-country.csv`；`geo.source=auto` 时会**优先使用这份在线库**，`geo.data_file`（如 DB-IP City Lite）只作本地备用——否则会出现"下载成功但仍显示未装库"。管理台下载最长等 4 分钟，反代写超时已放宽到 6 分钟，成功后会显示库版本、文件大小、网段数与已生成集合数。
 
-**生成口径也能在管理台改**：GeoLite2 卡片里的「模式 / 粒度 / 国家」是可直接编辑的控件（此前只是只读文字，库装好了也没地方生成集合）。保存后立刻按当前库生成集合并回显本次生成了多少前缀、落在哪些集合键、被当前策略的 `geo` 引用了几条（按条目精确比对）；没装库、没勾国家、策略没引用时都会写明下一步，不静默。粒度只提供后端真能生成的两档：**国家 / 省份**（州名精确匹配）——ASN 不支持，因为 GeoLite2-Country CSV 没有 ASN 列，所以界面不提供该选项。
+**生成口径也能在管理台改**：GeoLite2 卡片里的「模式 / 粒度 / 国家 / 省 / 市」是可直接编辑的控件。保存后立刻按当前库生成集合并回显本次生成了多少前缀、落在哪些集合键、被当前策略的 `geo` 引用了几条（按条目精确比对）；没装库、没勾国家、策略没引用时都会写明下一步，不静默。粒度提供 **国家 / 省份 / 城市** 三档：省、市字段只有 City 库才有，选这两档却没装 City 库时会明确提示缺哪份库（详见 §6.34）。
 
 许可：GeoLite2 需免费账号，使用与再分发受 MaxMind EULA 约束，界面与文档保留 `GeoLite2 data created by MaxMind, available from https://www.maxmind.com`。对方有每日下载次数限制，界面文案明说"点一次就够"。
 
@@ -633,13 +633,15 @@ mail 通道（假 SMTP 不宣告 STARTTLS）   → 拒绝："不支持 STARTTLS�
 GET  /api/v1/intel/feeds       源清单（含 has_key / key_hint / 条数 / 上次错误）
 POST /api/v1/intel/key         {name, auth_key?, enabled?}  回填并落盘 0600
 POST /api/v1/intel/sync        {name}  立即拉一次（受 min_interval_minutes 约束）
-GET  /api/v1/geo/status        库文件、凭据状态、已生成集合（含每条集合的前缀数与生成时间）
-GET  /api/v1/geo/settings      同上（开关 / 数据源 / 模式 / 粒度 / 国家）
-POST /api/v1/geo/settings      {enabled?, source?, mode?, granularity?, countries?, provinces?}
+GET  /api/v1/geo/status        库文件、凭据状态、已生成集合（含每条集合的前缀数与生成时间）、三份库的安装/版本
+GET  /api/v1/geo/settings      同上（开关 / 数据源 / 模式 / 粒度 / 国家 / 省 / 市 / ASN）
+POST /api/v1/geo/settings      {enabled?, source?, mode?, granularity?, countries?, provinces?, cities?, asns?}
                                有库且选了国家时顺手启动一次生成，返回 job
 POST /api/v1/geo/key           {account_id?, license_key}
-POST /api/v1/geo/download      下载 + 解包 + 转 CSV + 按国家生成集合
-POST /api/v1/geo/build         {csv_path?, countries?, province?, key?, skip_header?} 本地 CSV 构建（异步任务）
+POST /api/v1/geo/download      {kind?} 下载 + 解包 + 转 CSV + 按配置生成集合；kind=country|city|asn
+POST /api/v1/geo/build         {kind?, csv_path?, countries?, asns?, province?, city?, key?, skip_header?} 本地 CSV 构建（异步任务）
+POST /api/v1/fw/policy/entries {list:"allow_entries"|"deny_entries", add_entries?, remove_entries?, apply?}
+                               条目级来源条件（cidrs/countries/asns/note），保存后按需应用
 GET  /api/v1/geo/build/status  构建进度与结果（含 policy_refs：被策略引用的条数）
 ```
 
@@ -2800,12 +2802,140 @@ ufw         运行中
 
 ---
 
+## 6.34 GeoIP 多库（Country / City / ASN）与按国家/ASN 的条目级封禁（2026-12-15）
+
+### 6.34.1 为什么拆三份库
+
+GeoLite2 的 Country 与 City 都是"网段 + 地点"十列，但 **只有 City 有省/市字段**；ASN 库则是"网段 + 自治域号"四列，结构完全不同。把三份合成一份会逼着下游每行判类型，也没法在缺库时指出"到底缺哪份"。现在按 `kind=country|city|asn` 各自下载、各自安装、各自记录元数据：
+
+```
+<state>/geo/geolite2-country.csv     + geolite2-country.csv.meta.json
+<state>/geo/geolite2-city.csv        + geolite2-city.csv.meta.json
+<state>/geo/geolite2-asn.csv         + geolite2-asn.csv.meta.json
+```
+
+元数据含 `edition / build_date / blocks / size_bytes / installed_at`，`/api/v1/geo/status` 的 `libraries[]` 直接回显"装没装、哪天的数据、多少条"，与 Country 的状态口径一致。
+
+下载接口接受 `{"kind":"city"}`（缺省 country），MaxMind edition 分别对应 `GeoLite2-Country-CSV / GeoLite2-City-CSV / GeoLite2-ASN-CSV`。转换后：
+
+- country：十列，省/市为空（库里本来没有）；
+- city：十列，`state_prov` / `city_name` 取自 Locations 的 `subdivision_1_name` / `city_name`，坐标取自 Blocks；
+- asn：四列 `first_ip,last_ip,asn,as_name`。
+
+**明确报错而不是空集合**：压缩包缺 `Locations-en.csv` / `Blocks-*.csv`、ASN 列缺失、筛选结果为 0 条、引用的国家/ASN 在 state 里没有集合，都会返回可直接照做的错误（例如"省/市字段只有 City 库才有，Country 库请改用国家筛选"、"先装 GeoLite2-ASN-CSV 并生成 ASN 13335"）。旧配置、旧 `state.geo` 键（小写国家码）与已生成的集合都不受影响。
+
+### 6.34.2 条目级来源条件（禁止侧）
+
+旧字段 `allow / manual_deny / geo` 仍然只接受 CIDR，语义不变。新增：
+
+```json
+"deny_entries": [
+  {"asns": [13335], "note": "禁止 Cloudflare ASN"},
+  {"countries": ["RU"], "cidrs": ["198.51.100.0/24"], "note": "国家 + 手工网段"}
+]
+```
+
+一条条目里 `cidrs / countries / asns` 是 **OR**，编译时从 state 展开：
+
+- 国家键沿用旧版小写国家码（`cn`），City 库构建出的集合也用同一键，因此"按国家"不区分数据来自哪份库；
+- ASN 键为 `asn:<号>`（如 `asn:13335`）。
+
+展开结果落到不同 nft 集合，命中计数可以分开看：
+
+| 集合 | 来源 | 规则位置 |
+|------|------|----------|
+| `geo4/geo6` | `geo` 旧列表 + `deny_entries` 的 CIDR/国家 | `ingress_deny`、`fwd_in`、`fwd_out` 的 drop |
+| `deny_asn4/deny_asn6` | `deny_entries` 的 ASN | 同上，单独一行 counter drop |
+
+`deny_ports` 的优先级不变（-300 端口守卫链先于一切）；`deny_entries` 只作用于来源地址，不改变端口维度语义。
+
+### 6.34.3 dev-122 实库验证（2026-12-15，Ubuntu 24.04）
+
+用 MaxMind 免费账号真实下载并构建：
+
+- ASN 库：`build_date=20261214`，1,063,852 条网段，74 MB；
+- City 库：`build_date=20261211`，5,678,228 条网段，566 MB；
+- 生成集合：`cn` 19,780 条前缀；`asn:13335` 2,863 条；`asn:4134` 15,390 条。
+
+策略（经管理台 `POST /api/v1/fw/policy`，走 60 秒确认窗口）：
+
+```json
+"allow_entries": [{"countries": ["CN"], "note": "允许中国（永不封）"}],
+"deny_entries":  [{"asns": [13335], "note": "禁止 Cloudflare ASN"}]
+```
+
+应用后的计数（`counts`）：`allow_geo4=7977`、`allow_geo6=11803`、`deny_asn4=1129`、`deny_asn6=1734`，`allow4/allow6` 仍是原来的 1+1（条目不再重复并入 allow，避免了同一批前缀被渲染两次）。
+
+netns + veth 冒充外部来源（宿主 veth 10.99.99.1/24）：
+
+- 源 `1.1.1.1`（AS13335）ping 宿主：`ip saddr @deny_asn4 counter packets 3 bytes 252 drop`，连通性 100% 丢包，证明命中的是 ASN 封禁规则；
+- 源 `1.0.1.1`（从 `state.geo['cn']` 里取的真实 CN 前缀）：`ip saddr @allow_geo4 counter packets 1 bytes 84 accept`，证明按国家允许的 accept 计数会增长。
+
+清理：`secops fw rollback <apply 前快照>` 回到验证前内核与 `fw.json`（`allow_entries` 消失、`geo: []`），删除 netns/veth 与临时文件；WeKnora 5 个容器与 redis/postgres 仍 Up，未重启任何容器。
+
+### 6.34.4 未验证 / 边界（如实记录）
+
+- 没有用真实公网源验证：netns 来源地址是手工加在 veth 上的，云安全组这一层未参与；
+- 只对 IPv4 做了流量取证；IPv6 的 `deny_asn6/allow_geo6` 仅有渲染与计数单测；
+- City 库的省/市字段是库商推断，准确率低于国家级；按市生成可能漏/误，界面未做地理精度提示之外的保障；
+- MaxMind 免费账号有每日下载次数限制，三份库不要反复点；
+- ASN 库每条目展开后的 set 体积不小（CN 约 7,977 条、ASN 4134 约 1.5 万条），大量国家/ASN 同时引用会拉长 `nft -f` 应用时间，尚未做大集合压测。
+
+---
+
+## 6.35 允许侧语义：白名单（永不封）与 allow_only 是两件事（2026-12-15）
+
+### 6.35.1 两种"允许"必须分开
+
+- **白名单 `allow` / `allow_entries`**：这些来源 **永不封**。渲染在 `ingress_allow`（priority **-200**）里 accept，先于任何 drop（-100），因此即使同一地址命中情报/手工/geo/ASN 黑名单，白名单也赢。
+- **`allow_only`**：严格白名单模式，白名单之外一律丢弃，是"默认拒绝"而不是"白名单不封"。它不改变白名单优先级，只是把兜底动作从 accept 改成 drop。
+
+管理台把两者拆成不同卡片并写明区别；`allow_entries` 支持 `cidrs/countries/asns`，与 `deny_entries` 同一套条目结构。编译与渲染关系：
+
+| 来源 | nft 集合 | 规则 |
+|------|----------|------|
+| `allow`（旧 CIDR） | `allow4/6` | `ingress_allow` accept |
+| `allow_entries` 国家/城市 | `allow_geo4/6` | `ingress_allow` counter accept；`fwd_in/fwd_out` 也先 accept |
+| `allow_entries` ASN | `allow_asn4/6` | 同上 |
+| `allow_entries` 裸 CIDR | `allow_geo4/6` | 同上（与 deny_entries 的 CIDR 区分，便于看计数） |
+
+`allow_only` 的兜底规则同时排除三组白名单集合：
+
+```
+ip saddr != @allow4 ip saddr != @allow_geo4 ip saddr != @allow_asn4 counter drop
+```
+
+容器 forward 侧同样先 accept 白名单（`oifname ... saddr @allow_geo4/allow_asn4 accept`），出向黑名单也不封白名单目的地址；否则"白名单"在容器流量上名不副实。
+
+### 6.35.2 冲突时谁赢
+
+- 旧字段 `allow` 与 `manual_deny` 重叠：保持原有行为——`deny_covers_allow` 视作阻断级冲突，拒绝应用（防失联）。
+- 新的条目级白名单与任何黑名单（含 ASN）重叠：**不阻断**，因为内核里 accept 在 -200 先执行，白名单实际获胜。编译返回 warning 说明"重叠 N 处、白名单优先，要真正禁止请从 allow_entries 移除"，界面原样展示，避免用户误以为封禁生效。
+
+### 6.35.3 验证
+
+- 单测：`internal/policy` 覆盖按国家封禁展开、按 ASN 白名单、缺库报错、空条目拒绝、`allow_only` 下仅靠条目也能通过；`internal/fw` 断言 `allow_geo4` accept 出现在 `geo4` drop 之前、`allow_only` 兜底同时排除三组集合。
+- dev-122 流量：CN 来源 `1.0.1.1` 命中 `allow_geo4` 的 accept 计数（packets 1）；AS13335 来源 `1.1.1.1` 被 `deny_asn4` 丢弃（packets 3），两者同时存在时白名单来源不受影响。
+- `make check` 在 dev-122 全绿（gofmt / vet / `go test -race ./...`）。
+
+### 6.35.4 未验证 / 边界（如实记录）
+
+- 未在真机上开启 `allow_only` 做连通性验证（开了就可能切断远端 SSH），只做了渲染与编译单测；生产开启前务必保留应急通道。
+- 容器 forward 的白名单 accept 与出向豁免只有渲染单测，没有容器真实流量取证。
+- IPv6 的 `allow_geo6/allow_asn6` accept 计数未做流量验证。
+- 白名单/黑名单重叠的 warning 只按前缀祖先关系计算，不做"同一条目"去重后的更细解释。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
 make check                                  # 格式 + vet + 单测（-race）
 make arm64                                  # GOOS=linux GOARCH=arm64 交叉编译
 go test ./internal/netutil -run TestRange -v # 区间转前缀（GeoIP 正确性）
+go test ./internal/geo -v                     # GeoLite2 Country/City/ASN 转换、安装与元数据、按省/市/ASN 筛选
+go test ./internal/policy -run 'Geo|Entry' -v # 条目级国家/ASN 展开、缺库报错、白名单优先警示
+go test ./internal/api -run 'TestPolicySourceEntries|TestGeoBuildASN' -v # 条目接口与 ASN 构建
 go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 / 端口白名单 / docker 段
 go test ./internal/distro ./internal/fw -v   # 发行版家族映射、nftables 安装计划、快照表名
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现

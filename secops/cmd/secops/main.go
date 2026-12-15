@@ -378,7 +378,11 @@ func fwPlan(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	comp, err := policy.Compile(spec, b.cfg.Firewall.Table)
+	idx, err := policy.LoadGeoIndex(b.p.StatePath)
+	if err != nil {
+		return die(err)
+	}
+	comp, err := policy.CompileWithGeo(spec, b.cfg.Firewall.Table, idx)
 	if err != nil {
 		return die(err)
 	}
@@ -461,7 +465,11 @@ func fwApply(args []string) int {
 	if err != nil {
 		return die(err)
 	}
-	comp, err := policy.Compile(spec, b.cfg.Firewall.Table)
+	idx, err := policy.LoadGeoIndex(b.p.StatePath)
+	if err != nil {
+		return die(err)
+	}
+	comp, err := policy.CompileWithGeo(spec, b.cfg.Firewall.Table, idx)
 	if err != nil {
 		return die(err)
 	}
@@ -1741,7 +1749,11 @@ func cmdSuggest(args []string) int {
 			if err != nil {
 				return die(err)
 			}
-			c, err := policy.Compile(policy.ApplyOverlay(base, newOv), b.cfg.Firewall.Table)
+			idx, err := policy.LoadGeoIndex(b.p.StatePath)
+			if err != nil {
+				return die(err)
+			}
+			c, err := policy.CompileWithGeo(policy.ApplyOverlay(base, newOv), b.cfg.Firewall.Table, idx)
 			if err != nil {
 				return die(err)
 			}

@@ -65,20 +65,27 @@ type policyView struct {
 
 func (s *Server) defaultPolicyRaw() []byte {
 	b, _ := json.MarshalIndent(map[string]any{
-		"table":       s.Cfg.Firewall.Table,
-		"allow":       []string{},
-		"manual_deny": []string{},
-		"geo":         []string{},
-		"geo_mode":    "deny-only",
-		"allow_only":  false,
-		"allow_ports": []any{},
-		"deny_ports":  []any{},
+		"table":         s.Cfg.Firewall.Table,
+		"allow":         []string{},
+		"manual_deny":   []string{},
+		"geo":           []string{},
+		"geo_mode":      "deny-only",
+		"allow_only":    false,
+		"allow_entries": []any{},
+		"deny_entries":  []any{},
+		"allow_ports":   []any{},
+		"deny_ports":    []any{},
 		"docker": map[string]any{
 			"enabled": false, "ifaces": []string{}, "egress_deny": true,
 			"deny_forward_ports": false,
 		},
 	}, "", "  ")
 	return append(b, '\n')
+}
+
+// loadGeoIndex 把状态库里的地理集合交给策略编译（条目引用国家/ASN 时必需）。
+func (s *Server) loadGeoIndex() (policy.GeoIndex, error) {
+	return policy.LoadGeoIndex(s.Paths.StatePath)
 }
 
 func (s *Server) buildPolicyView() policyView {
@@ -120,7 +127,12 @@ func (s *Server) buildPolicyView() policyView {
 		eff.Table = s.Cfg.Firewall.Table
 	}
 	v.Effective = eff
-	comp, err := policy.Compile(eff, s.Cfg.Firewall.Table)
+	idx, err := s.loadGeoIndex()
+	if err != nil {
+		v.CompileError = "读取地理集合失败: " + err.Error()
+		return v
+	}
+	comp, err := policy.CompileWithGeo(eff, s.Cfg.Firewall.Table, idx)
 	if err != nil {
 		v.CompileError = "编译失败: " + err.Error()
 	} else {
@@ -181,7 +193,11 @@ func (s *Server) commitPolicy(raw []byte, apply bool, actor, action string) (map
 			"Web 管理台只允许操作 firewall.table=%q（策略里写的是 %q）；改表名请用 CLI 并同步 config.json",
 			s.Cfg.Firewall.Table, spec.Table)
 	}
-	comp, err := policy.Compile(spec, s.Cfg.Firewall.Table)
+	idx, err := s.loadGeoIndex()
+	if err != nil {
+		return nil, httpErr(http.StatusInternalServerError, "读取地理集合失败: %v", err)
+	}
+	comp, err := policy.CompileWithGeo(spec, s.Cfg.Firewall.Table, idx)
 	if err != nil {
 		return nil, httpErr(http.StatusBadRequest, "策略校验失败: %v", err)
 	}
@@ -262,10 +278,13 @@ func (s *Server) commitPolicy(raw []byte, apply bool, actor, action string) (map
 // ---------- 黑白名单 / geo 条目 ----------
 
 type policyEntriesReq struct {
-	List   string   `json:"list"` // allow | deny | geo
+	List   string   `json:"list"` // allow | deny | geo | allow_entries | deny_entries
 	Add    []string `json:"add"`
 	Remove []string `json:"remove"`
-	Apply  *bool    `json:"apply"`
+	// AddEntries / RemoveEntries 用于条目级来源条件（CIDR/国家/ASN）。
+	AddEntries    []policy.SourceEntry `json:"add_entries"`
+	RemoveEntries []policy.SourceEntry `json:"remove_entries"`
+	Apply         *bool                `json:"apply"`
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -286,15 +305,19 @@ func (s *Server) handlePolicyEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var key, action string
-	switch strings.ToLower(strings.TrimSpace(req.List)) {
+	list := strings.ToLower(strings.TrimSpace(req.List))
+	switch list {
 	case "allow":
 		key, action = "allow", "fw.allow.update"
 	case "deny", "manual_deny":
 		key, action = "manual_deny", "fw.deny.update"
 	case "geo":
 		key, action = "geo", "fw.geo.update"
+	case "allow_entries", "deny_entries":
+		s.handlePolicySourceEntries(w, r, list, req)
+		return
 	default:
-		writeErr(w, http.StatusBadRequest, "list 只支持 allow|deny|geo")
+		writeErr(w, http.StatusBadRequest, "list 只支持 allow|deny|geo|allow_entries|deny_entries")
 		return
 	}
 	if len(req.Add) == 0 && len(req.Remove) == 0 {
@@ -350,6 +373,244 @@ func (s *Server) handlePolicyEntries(w http.ResponseWriter, r *http.Request) {
 	out["added"] = added
 	out["removed"] = removed
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handlePolicySourceEntries 维护 allow_entries / deny_entries：
+// 一条条目可以同时写 CIDR、国家与 ASN，编译时才展开成 nft 集合。
+func (s *Server) handlePolicySourceEntries(w http.ResponseWriter, r *http.Request, list string, req policyEntriesReq) {
+	if len(req.AddEntries) == 0 && len(req.RemoveEntries) == 0 {
+		writeErr(w, http.StatusBadRequest, "add_entries 与 remove_entries 至少给一个")
+		return
+	}
+	doc, err := s.loadPolicyDoc()
+	if err != nil {
+		writePolicyErr(w, err)
+		return
+	}
+	cur, err := docSourceEntries(doc[list])
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, list+" 结构不合法: "+err.Error())
+		return
+	}
+	add, err := normalizeSourceEntries(req.AddEntries, list)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	remove, err := normalizeSourceEntries(req.RemoveEntries, list)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	next, added, removed, err := editSourceEntries(cur, add, remove)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	doc[list] = sourceEntriesDoc(next)
+	raw, err := marshalPolicyDoc(doc)
+	if err != nil {
+		writePolicyErr(w, err)
+		return
+	}
+	action := "fw.allow_entries.update"
+	if list == "deny_entries" {
+		action = "fw.deny_entries.update"
+	}
+	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), action)
+	if err != nil {
+		writePolicyErr(w, err)
+		return
+	}
+	out["list"] = list
+	out["entries"] = next
+	out["added"] = added
+	out["removed"] = removed
+	writeJSON(w, http.StatusOK, out)
+}
+
+// normalizeSourceEntries 校验并归一化条目；空条目直接拒绝（否则会静默不封）。
+func normalizeSourceEntries(in []policy.SourceEntry, list string) ([]policy.SourceEntry, error) {
+	out := make([]policy.SourceEntry, 0, len(in))
+	for i, e := range in {
+		if len(e.CIDRs) == 0 && len(e.Countries) == 0 && len(e.ASNs) == 0 {
+			return nil, fmt.Errorf("%s[%d] 没有任何来源条件（cidrs/countries/asns 全空）", list, i+1)
+		}
+		cidrs, err := normalizeCIDRs(e.CIDRs)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d] cidrs 不合法: %v", list, i+1, err)
+		}
+		var countries []string
+		seenCC := map[string]bool{}
+		for _, raw := range e.Countries {
+			cc := strings.ToUpper(strings.TrimSpace(raw))
+			if cc == "" {
+				continue
+			}
+			if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
+				return nil, fmt.Errorf("%s[%d] 国家代码必须是两位字母（ISO-3166 alpha-2）：%q", list, i+1, raw)
+			}
+			if !seenCC[cc] {
+				seenCC[cc] = true
+				countries = append(countries, cc)
+			}
+		}
+		var asns []int
+		seenASN := map[int]bool{}
+		for _, n := range e.ASNs {
+			if n <= 0 || n > 4294967295 {
+				return nil, fmt.Errorf("%s[%d] ASN 必须是 1..4294967295 的整数：%d", list, i+1, n)
+			}
+			if !seenASN[n] {
+				seenASN[n] = true
+				asns = append(asns, n)
+			}
+		}
+		if len(cidrs)+len(countries)+len(asns) > 200 {
+			return nil, fmt.Errorf("%s[%d] 条件过多（>200），请拆成多条", list, i+1)
+		}
+		note, err := cleanNote(e.Note)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d] %v", list, i+1, err)
+		}
+		out = append(out, policy.SourceEntry{CIDRs: cidrs, Countries: countries, ASNs: asns, Note: note})
+	}
+	return out, nil
+}
+
+// sourceEntryKey 是条目的比较键：集合内部排序后拼接，顺序不同但内容相同视为同一条。
+func sourceEntryKey(e policy.SourceEntry) string {
+	cs := append([]string{}, e.CIDRs...)
+	sort.Strings(cs)
+	cc := append([]string{}, e.Countries...)
+	sort.Strings(cc)
+	as := append([]int{}, e.ASNs...)
+	sort.Ints(as)
+	parts := []string{strings.Join(cs, ","), strings.Join(cc, ",")}
+	for _, n := range as {
+		parts = append(parts, fmt.Sprintf("asn:%d", n))
+	}
+	return strings.Join(parts, "|")
+}
+
+func editSourceEntries(cur, add, remove []policy.SourceEntry) (next, added, removed []policy.SourceEntry, err error) {
+	seen := map[string]bool{}
+	for _, e := range cur {
+		seen[sourceEntryKey(e)] = true
+	}
+	for _, e := range add {
+		k := sourceEntryKey(e)
+		if seen[k] {
+			return nil, nil, nil, fmt.Errorf("条目已存在: %s", describeEntry(e))
+		}
+		seen[k] = true
+		added = append(added, e)
+	}
+	wantRemove := map[string]bool{}
+	for _, e := range remove {
+		k := sourceEntryKey(e)
+		if !seen[k] {
+			return nil, nil, nil, fmt.Errorf("条目不存在: %s", describeEntry(e))
+		}
+		wantRemove[k] = true
+		removed = append(removed, e)
+	}
+	next = make([]policy.SourceEntry, 0, len(cur)+len(added))
+	for _, e := range cur {
+		if wantRemove[sourceEntryKey(e)] {
+			continue
+		}
+		next = append(next, e)
+	}
+	next = append(next, added...)
+	return next, added, removed, nil
+}
+
+func describeEntry(e policy.SourceEntry) string {
+	var parts []string
+	if len(e.CIDRs) > 0 {
+		parts = append(parts, strings.Join(e.CIDRs, ","))
+	}
+	if len(e.Countries) > 0 {
+		parts = append(parts, "国家 "+strings.Join(e.Countries, ","))
+	}
+	if len(e.ASNs) > 0 {
+		for _, n := range e.ASNs {
+			parts = append(parts, fmt.Sprintf("ASN %d", n))
+		}
+	}
+	return strings.Join(parts, " + ")
+}
+
+func docSourceEntries(v any) ([]policy.SourceEntry, error) {
+	if v == nil {
+		return nil, nil
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("期望数组")
+	}
+	out := make([]policy.SourceEntry, 0, len(arr))
+	for i, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("第 %d 项不是对象", i+1)
+		}
+		var e policy.SourceEntry
+		if raw, ok := m["cidrs"]; ok && raw != nil {
+			v, err := docStrings(raw)
+			if err != nil {
+				return nil, fmt.Errorf("第 %d 项 cidrs 不是字符串数组", i+1)
+			}
+			e.CIDRs = v
+		}
+		if raw, ok := m["countries"]; ok && raw != nil {
+			v, err := docStrings(raw)
+			if err != nil {
+				return nil, fmt.Errorf("第 %d 项 countries 不是字符串数组", i+1)
+			}
+			e.Countries = v
+		}
+		if raw, ok := m["asns"]; ok && raw != nil {
+			nums, ok := raw.([]any)
+			if !ok {
+				return nil, fmt.Errorf("第 %d 项 asns 不是数组", i+1)
+			}
+			for _, x := range nums {
+				f, ok := x.(float64)
+				if !ok || f <= 0 || f != float64(int(f)) {
+					return nil, fmt.Errorf("第 %d 项 asns 含非整数", i+1)
+				}
+				e.ASNs = append(e.ASNs, int(f))
+			}
+		}
+		if raw, ok := m["note"].(string); ok {
+			e.Note = raw
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+func sourceEntriesDoc(in []policy.SourceEntry) []any {
+	out := make([]any, 0, len(in))
+	for _, e := range in {
+		m := map[string]any{}
+		if len(e.CIDRs) > 0 {
+			m["cidrs"] = e.CIDRs
+		}
+		if len(e.Countries) > 0 {
+			m["countries"] = e.Countries
+		}
+		if len(e.ASNs) > 0 {
+			m["asns"] = e.ASNs
+		}
+		if e.Note != "" {
+			m["note"] = e.Note
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 func (s *Server) loadPolicyDoc() (map[string]any, error) {

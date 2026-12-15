@@ -9,7 +9,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,11 +49,29 @@ type geoStatus struct {
 	ModifiedAt     string   `json:"modified_at"`
 	Countries      []string `json:"countries"`
 	Provinces      []string `json:"provinces"`
+	Cities         []string `json:"cities"`
+	ASNs           []int    `json:"asns"`
 	Granularity    string   `json:"granularity"`
 	Mode           string   `json:"mode"`
 	BuiltKeys      []string `json:"built_keys"`
 	// Built 是已生成集合的明细（前缀条数/生成时间/来源），界面据此显示"生成了多少条"。
 	Built []geoBuiltKey `json:"built"`
+	// Libraries 是 country/city/asn 三份库的安装状态（版本、条数）。
+	Libraries []geoLibrary `json:"libraries"`
+}
+
+// geoLibrary 描述一份可安装的 GeoLite2 CSV 库。
+type geoLibrary struct {
+	Kind        string `json:"kind"`
+	Edition     string `json:"edition"`
+	File        string `json:"file"`
+	Present     bool   `json:"present"`
+	SizeBytes   int64  `json:"size_bytes"`
+	BuildDate   string `json:"build_date,omitempty"`
+	Blocks      int    `json:"blocks,omitempty"`
+	InstalledAt string `json:"installed_at,omitempty"`
+	// Note 说明该库能做什么（省/市只有 City 有，ASN 用于按自治域封禁/放行）。
+	Note string `json:"note,omitempty"`
 }
 
 type geoBuiltKey struct {
@@ -70,15 +90,42 @@ func (s *Server) geoStatusView() geoStatus {
 		Enabled:         s.Cfg.GeoEnabled(),
 		Source:          s.Cfg.Geo.Source,
 		DownloadAllowed: s.Cfg.GeoEnabled() && s.Cfg.Geo.Source != "local",
-		Edition:         "GeoLite2-Country-CSV",
+		Edition:         geo.EditionFor(geo.KindCountry),
 		DataFile:        s.geoFile(),
 		InstallPath:     managed,
 		ManagedFile:     managed,
 		LocalFile:       s.Cfg.Geo.DataFile,
 		Countries:       s.Cfg.Geo.Countries,
 		Provinces:       s.Cfg.Geo.Provinces,
+		Cities:          s.Cfg.Geo.Cities,
+		ASNs:            s.Cfg.Geo.ASNs,
 		Granularity:     s.Cfg.Geo.Granularity,
 		Mode:            s.Cfg.Geo.Mode,
+	}
+	for _, lib := range []struct {
+		kind, note string
+	}{
+		{geo.KindCountry, "按国家筛选，不含省/市字段"},
+		{geo.KindCity, "含省/市字段：省/市粒度必须用这份库"},
+		{geo.KindASN, "按自治域（ASN）封禁/放行，列格式与前两份不同"},
+	} {
+		file := config.GeoLibraryFile(s.Paths.StateDir, lib.kind)
+		item := geoLibrary{
+			Kind: lib.kind, Edition: geo.EditionFor(lib.kind),
+			File: file, Note: lib.note,
+		}
+		if fi, err := os.Stat(file); err == nil && fi.Size() > 0 {
+			item.Present = true
+			item.SizeBytes = fi.Size()
+		}
+		if m, err := geo.LoadMeta(filepath.Dir(file), lib.kind); err == nil {
+			item.BuildDate = m.BuildDate
+			item.Blocks = m.Blocks
+			if !m.InstalledAt.IsZero() {
+				item.InstalledAt = m.InstalledAt.UTC().Format(time.RFC3339)
+			}
+		}
+		v.Libraries = append(v.Libraries, item)
 	}
 	if m, err := config.LoadMaxMind(s.Paths.StateDir); err == nil {
 		v.HasKey = m.LicenseKey != ""
@@ -116,6 +163,12 @@ func (s *Server) geoStatusView() geoStatus {
 	}
 	if v.Provinces == nil {
 		v.Provinces = []string{}
+	}
+	if v.Cities == nil {
+		v.Cities = []string{}
+	}
+	if v.ASNs == nil {
+		v.ASNs = []int{}
 	}
 	return v
 }
@@ -209,6 +262,11 @@ type geoDownloadResp struct {
 	Extra      map[string]string `json:"extra,omitempty"`
 }
 
+type geoDownloadReq struct {
+	// Kind 是库类型：country（默认）|city|asn。
+	Kind string `json:"kind"`
+}
+
 func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
@@ -220,6 +278,16 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Cfg.Geo.Source == "local" {
 		writeErr(w, http.StatusBadRequest, "当前数据源是本地 CSV（geo.source=local），不允许在线下载；需要在线下载请把数据源改为 auto 或 maxmind")
+		return
+	}
+	var req geoDownloadReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<10)).Decode(&req); err != nil {
+		// 旧界面发空体/无 body：按 country 处理
+		req.Kind = ""
+	}
+	kind, err := geo.NormalizeKind(req.Kind)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	m, err := config.LoadMaxMind(s.Paths.StateDir)
@@ -234,21 +302,22 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
 	defer cancel()
 
-	zipBytes, err := geo.Download(ctx, geo.Account{AccountID: m.AccountID, LicenseKey: m.LicenseKey}, m.Edition)
+	edition := geo.EditionFor(kind)
+	zipBytes, err := geo.Download(ctx, geo.Account{AccountID: m.AccountID, LicenseKey: m.LicenseKey}, edition)
 	if err != nil {
 		s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.download", Target: "maxmind", Result: "error",
-			Detail: map[string]any{"error": err.Error()}})
+			Detail: map[string]any{"kind": kind, "error": err.Error()}})
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	csvBytes, blocks, buildDate, err := geo.ConvertZip(zipBytes)
+	csvBytes, blocks, buildDate, err := geo.ConvertZip(zipBytes, kind)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "下载成功但解析失败: "+err.Error())
 		return
 	}
 	// 永远写到 secops 自己的位置，绝不覆盖用户配置里那份（可能是 DB-IP 的）
-	installTo := config.GeoDataFile(s.Paths.StateDir)
-	path, err := geo.InstallCSV(filepath.Dir(installTo), csvBytes)
+	installTo := config.GeoLibraryFile(s.Paths.StateDir, kind)
+	path, err := geo.Install(filepath.Dir(installTo), kind, csvBytes)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "写入地理库失败: "+err.Error())
 		return
@@ -259,14 +328,51 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 	if fi, err := os.Stat(path); err == nil {
 		resp.SizeBytes = fi.Size()
 	}
-	if s.Cfg.Geo.DataFile != "" && s.Cfg.Geo.DataFile != installTo {
+	meta := geo.Meta{Kind: kind, Edition: edition, BuildDate: buildDate, Blocks: blocks,
+		SizeBytes: resp.SizeBytes, InstalledAt: time.Now().UTC()}
+	if err := geo.SaveMeta(filepath.Dir(installTo), meta); err != nil {
+		resp.Warnings = append(resp.Warnings, "元数据写入失败（不影响库本身）："+err.Error())
+	}
+	if kind == geo.KindCountry && s.Cfg.Geo.DataFile != "" && s.Cfg.Geo.DataFile != installTo {
 		// auto 模式下在线库已经优先；本地库保留但不影响本次结果，只做提示。
 		resp.Warnings = append(resp.Warnings, "本地库 "+s.Cfg.Geo.DataFile+
 			" 仍保留，但 auto 模式会优先使用本次下载的 "+installTo)
 	}
 
-	// 配置里已经点名要封哪些国家，就顺手把集合生成好；没点名只装库。
-	if len(s.Cfg.Geo.Countries) > 0 {
+	// 配置里已经点名要封哪些国家/ASN，就顺手把集合生成好；没点名只装库。
+	buildTitle := "国家"
+	kindLabel := map[string]string{geo.KindCountry: "Country", geo.KindCity: "City", geo.KindASN: "ASN"}[kind]
+	sourceLabel := "MaxMind GeoLite2 " + kindLabel + " (" + buildDate + ")"
+	switch {
+	case kind == geo.KindASN && len(s.Cfg.Geo.ASNs) > 0:
+		st, err := store.Load(s.Paths.StatePath)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取状态库失败: "+err.Error())
+			return
+		}
+		for _, asn := range s.Cfg.Geo.ASNs {
+			pref, _, _, berr := geo.BuildASN(strings.NewReader(string(csvBytes)), geo.ASNOptions{ASN: asn, MaxEntries: 500000})
+			key := fmt.Sprintf("asn:%d", asn)
+			if berr != nil {
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("ASN %d：%v", asn, berr))
+				continue
+			}
+			st.Geo[key] = store.GeoState{Key: key, Mode: s.Cfg.Geo.Mode,
+				Source: sourceLabel, BuiltAt: time.Now().UTC(), Entries: prefixStrings(pref)}
+			resp.Matches[key] = len(pref)
+			resp.Built = append(resp.Built, key)
+		}
+		if err := st.Save(s.Paths.StatePath); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存地理集合失败: "+err.Error())
+			return
+		}
+		if len(resp.Built) > 0 {
+			resp.Warnings = append(resp.Warnings, "集合已写入 state，规则要重新应用一次才真正生效")
+		}
+	case kind == geo.KindASN:
+		resp.Warnings = append(resp.Warnings,
+			"ASN 库已装好，但还没配置 ASN：在 geo.asns 里写上自治域号（或在策略条目里引用后按提示构建）")
+	case len(s.Cfg.Geo.Countries) > 0:
 		st, err := store.Load(s.Paths.StatePath)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取状态库失败: "+err.Error())
@@ -274,21 +380,16 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, cc := range s.Cfg.Geo.Countries {
 			key := strings.ToLower(cc)
-			pref, _, _, err := geo.Build(strings.NewReader(string(csvBytes)), geo.Options{
+			pref, _, _, berr := geo.Build(strings.NewReader(string(csvBytes)), geo.Options{
 				Country: strings.ToUpper(cc), MaxEntries: 500000,
 			})
-			if err != nil {
-				resp.Warnings = append(resp.Warnings, cc+"："+err.Error())
+			if berr != nil {
+				resp.Warnings = append(resp.Warnings, cc+"："+berr.Error())
 				continue
 			}
-			var entries []string
-			for _, p := range pref {
-				entries = append(entries, p.String())
-			}
 			st.Geo[key] = store.GeoState{Key: key, Mode: s.Cfg.Geo.Mode,
-				Source: "MaxMind GeoLite2 Country (" + buildDate + ")", BuiltAt: time.Now().UTC(),
-				Entries: entries}
-			resp.Matches[cc] = len(entries)
+				Source: sourceLabel, BuiltAt: time.Now().UTC(), Entries: prefixStrings(pref)}
+			resp.Matches[cc] = len(pref)
 			resp.Built = append(resp.Built, key)
 		}
 		if err := st.Save(s.Paths.StatePath); err != nil {
@@ -299,12 +400,21 @@ func (s *Server) handleGeoDownload(w http.ResponseWriter, r *http.Request) {
 			resp.Warnings = append(resp.Warnings,
 				"集合已写入 state，规则要重新应用一次才真正生效")
 		}
-	} else {
+	default:
 		resp.Warnings = append(resp.Warnings,
-			"还没选国家：库已装好，在 GeoLite2 卡片的『国家』里勾选后点『保存并生成集合』（或写 config.json 的 geo.countries 再点一次下载）")
+			"还没选"+buildTitle+"：库已装好，在 GeoLite2 卡片的『国家』里勾选后点『保存并生成集合』（或写 config.json 的 geo.countries 再点一次下载）")
 	}
 	resp.BuiltCount = len(resp.Built)
 	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "geo.download", Target: "maxmind", Result: "ok",
-		Detail: map[string]any{"blocks": blocks, "build_date": buildDate, "built": resp.Built}})
+		Detail: map[string]any{"kind": kind, "blocks": blocks, "build_date": buildDate, "built": resp.Built}})
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// prefixStrings 把前缀列表转成 state 里保存的文本形式。
+func prefixStrings(ps []netip.Prefix) []string {
+	out := make([]string, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, p.String())
+	}
+	return out
 }

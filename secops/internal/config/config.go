@@ -160,7 +160,9 @@ type Config struct {
 		Mode        string   `json:"mode"` // deny-only|allow-only
 		Countries   []string `json:"countries"`
 		Provinces   []string `json:"provinces"`
-		Granularity string   `json:"granularity"` // country|province
+		Cities      []string `json:"cities,omitempty"`
+		ASNs        []int    `json:"asns,omitempty"`
+		Granularity string   `json:"granularity"` // country|province|city
 	} `json:"geo"`
 
 	F2B struct {
@@ -738,6 +740,22 @@ func (c *Config) Validate() error {
 	case "deny-only", "allow-only":
 	default:
 		return fmt.Errorf("geo.mode 必须是 deny-only|allow-only: %q", c.Geo.Mode)
+	}
+	if c.Geo.Granularity == "" {
+		c.Geo.Granularity = "country"
+	}
+	switch c.Geo.Granularity {
+	case "country", "province", "city":
+	default:
+		return fmt.Errorf("geo.granularity 必须是 country|province|city: %q", c.Geo.Granularity)
+	}
+	for _, n := range c.Geo.ASNs {
+		if n <= 0 || n > 4294967295 {
+			return fmt.Errorf("geo.asns 里的 ASN 越界（1..4294967295）: %d", n)
+		}
+	}
+	if len(c.Geo.ASNs) > 50 {
+		return fmt.Errorf("geo.asns 最多 50 个（当前 %d）", len(c.Geo.ASNs))
 	}
 	if c.Report.KeepDays < 0 || c.Report.KeepDays > 3650 {
 		return fmt.Errorf("report.keep_days 必须在 0..3650（0 = 不清理）")

@@ -521,7 +521,11 @@ func AcceptAndApply(cfg *config.Config, paths config.Paths, lg *audit.Log, id st
 		return res, ov, err
 	}
 	merged := policy.ApplyOverlay(base, newOv)
-	c, err := policy.Compile(merged, cfg.Firewall.Table)
+	idx, err := policy.LoadGeoIndex(paths.StatePath)
+	if err != nil {
+		return res, ov, fmt.Errorf("读取地理集合失败: %w", err)
+	}
+	c, err := policy.CompileWithGeo(merged, cfg.Firewall.Table, idx)
 	if err != nil {
 		return res, ov, fmt.Errorf("编译失败: %w", err)
 	}
@@ -596,7 +600,11 @@ func ApplyOverlayChange(cfg *config.Config, paths config.Paths, lg *audit.Log, a
 		return res, ov, err
 	}
 	merged := policy.ApplyOverlay(base, next)
-	c, err := policy.Compile(merged, cfg.Firewall.Table)
+	idx, err := policy.LoadGeoIndex(paths.StatePath)
+	if err != nil {
+		return res, ov, fmt.Errorf("读取地理集合失败: %w", err)
+	}
+	c, err := policy.CompileWithGeo(merged, cfg.Firewall.Table, idx)
 	if err != nil {
 		return res, ov, fmt.Errorf("编译失败: %w", err)
 	}

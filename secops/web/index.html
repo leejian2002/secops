@@ -262,6 +262,36 @@
         </div>
         <p class="msg">这里编辑的是 fw.json 的 geo 前缀集合，不是国家代码。</p>
       </div>
+      <div class="rptcard">
+        <h3>白名单条目 allow_entries <span class="meta">永不封 · 优先级最高</span></h3>
+        <div id="allowentries" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="ae-cidrs" placeholder="CIDR（可留空）">
+          <input type="text" id="ae-countries" placeholder="国家代码，如 CN,US" style="width:140px">
+          <input type="text" id="ae-asns" placeholder="ASN，如 4134" style="width:110px">
+          <input type="text" id="ae-note" placeholder="备注">
+          <button class="primary" id="ae-add">添加并应用</button>
+        </div>
+        <p class="msg">白名单=永不封：accept 在 priority -200，先于所有 drop（-100）。与黑名单重叠时白名单赢，编译会给出提示。国家/ASN 需要先装库并生成集合。</p>
+      </div>
+      <div class="rptcard">
+        <h3>禁止条目 deny_entries <span class="meta">按 CIDR / 国家 / ASN</span></h3>
+        <div id="denyentries" class="iplist">（空）</div>
+        <div class="row">
+          <input type="text" id="de-cidrs" placeholder="CIDR（可留空）">
+          <input type="text" id="de-countries" placeholder="国家代码，如 RU" style="width:140px">
+          <input type="text" id="de-asns" placeholder="ASN，如 4134" style="width:110px">
+          <input type="text" id="de-note" placeholder="备注">
+          <button class="primary" id="de-add">添加并应用</button>
+        </div>
+        <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。</p>
+      </div>
+      <div class="rptcard">
+        <h3>只允许模式 allow_only <span class="meta">与白名单不是一回事</span></h3>
+        <label><input type="checkbox" id="ao-enabled"> 只允许白名单，其余入站一律丢弃</label>
+        <div class="row"><button class="primary" id="ao-save">保存并应用</button><span id="ao-msg" class="msg"></span></div>
+        <p class="msg">allow_only 不是"永不封"：它把白名单当作唯一允许集，其余全部拒绝。白名单条目（allow_entries）同样被视为允许来源。两者冲突时，accept 链先执行，白名单始终赢。</p>
+      </div>
     </div>
 
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">端口规则</h3>
@@ -675,12 +705,22 @@
     <div class="row"><button id="georefresh">刷新</button></div>
     <div class="rptcard" style="margin-top:10px">
       <h3>本地 CSV 构建（不联网）</h3>
-      <label>CSV 路径（留空 = 当前数据源指向的文件）</label>
+      <label>库类型（决定列格式：Country/City 十列，ASN 四列）</label>
+      <select id="geo-build-kind">
+        <option value="country">Country（按国家）</option>
+        <option value="city">City（可按省/市）</option>
+        <option value="asn">ASN（按自治域）</option>
+      </select>
+      <label>CSV 路径（留空 = 当前数据源/托管库）</label>
       <input type="text" id="geo-csv-path" placeholder="/var/lib/secops/geo/geolite2-country.csv">
       <label>国家代码（逗号/空格分隔；留空 = config.json 的 geo.countries）</label>
       <input type="text" id="geo-build-countries" placeholder="CN,US">
-      <label>省/州（可选，精确匹配）</label>
+      <label>ASN（ASN 库时使用，逗号分隔；留空 = config.json 的 geo.asns）</label>
+      <input type="text" id="geo-build-asns" placeholder="4134,64500">
+      <label>省/州（可选，精确匹配，仅 City 库）</label>
       <input type="text" id="geo-build-province">
+      <label>市（可选，精确匹配，仅 City 库）</label>
+      <input type="text" id="geo-build-city">
       <label><input type="checkbox" id="geo-build-skip-header"> CSV 首行是表头</label>
       <div class="row">
         <button class="primary" id="geo-build-btn">开始构建</button>
@@ -1242,6 +1282,83 @@ async function policyEntry(list, add, remove) {
   }
 }
 
+async function policyEntrySource(list, addEntries, removeEntries) {
+  const label = list === 'allow_entries' ? '白名单条目（永不封）' : '禁止条目';
+  if (!confirm(policyConfirmText((addEntries && addEntries.length ? '添加' : '移除') + label))) return false;
+  try {
+    const r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
+      body: JSON.stringify({ list: list, add_entries: addEntries || [], remove_entries: removeEntries || [], apply: true }) });
+    showPolicyResult(r);
+    await loadPolicy(); await loadStatus();
+    return true;
+  } catch (e) {
+    $('planmsg').textContent = '操作失败：' + e.message;
+    $('planmsg').className = 'msg bad';
+    return false;
+  }
+}
+
+function entryText(e) {
+  const parts = [];
+  if ((e.cidrs || []).length) parts.push(e.cidrs.join(', '));
+  if ((e.countries || []).length) parts.push('国家 ' + e.countries.join(','));
+  if ((e.asns || []).length) parts.push('ASN ' + e.asns.join(','));
+  return parts.join(' + ') + (e.note ? '  # ' + e.note : '');
+}
+
+function renderPolicyEntries(id, items, list) {
+  const box = $(id);
+  box.innerHTML = '';
+  if (!items || !items.length) { box.textContent = '（空）'; return; }
+  for (const it of items.slice(0, 500)) {
+    const row = document.createElement('div');
+    row.className = 'pitem';
+    const code = document.createElement('code');
+    code.textContent = entryText(it);
+    const btn = document.createElement('button');
+    btn.textContent = '移除';
+    btn.onclick = () => policyEntrySource(list, [], [it]);
+    row.appendChild(code); row.appendChild(btn); box.appendChild(row);
+  }
+}
+
+function readSourceEntry(prefix) {
+  const cidrs = $(prefix + '-cidrs').value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+  const countries = $(prefix + '-countries').value.split(/[\s,]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+  const asns = $(prefix + '-asns').value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean).map(function (x) {
+    return parseInt(x.replace(/^AS/i, ''), 10);
+  }).filter(function (n) { return !isNaN(n) && n > 0; });
+  const note = $(prefix + '-note').value.trim();
+  return { cidrs: cidrs, countries: countries, asns: asns, note: note };
+}
+
+async function addSourceEntry(prefix, list) {
+  const e = readSourceEntry(prefix);
+  if (!e.cidrs.length && !e.countries.length && !e.asns.length) {
+    setMsg('planmsg', '至少填 CIDR、国家或 ASN 之一', 'bad');
+    return;
+  }
+  if (await policyEntrySource(list, [e], [])) {
+    ['-cidrs', '-countries', '-asns', '-note'].forEach(function (s) { $(prefix + s).value = ''; });
+  }
+}
+
+async function saveAllowOnly(on) {
+  let spec;
+  try { spec = specFromEditor(); } catch (e) { setMsg('ao-msg', e.message, 'bad'); return; }
+  spec.allow_only = on;
+  $('spec').value = JSON.stringify(spec, null, 2);
+  if (!confirm(policyConfirmText(on ? '开启 allow_only' : '关闭 allow_only'))) return;
+  try {
+    const r = await api('/api/v1/fw/policy', { method: 'POST', json: true,
+      body: JSON.stringify({ policy: spec, apply: true }) });
+    showPolicyResult(r);
+    setMsg('ao-msg', on ? '已开启：白名单之外一律丢弃' : '已关闭：恢复只封黑名单', 'ok');
+    await loadPolicy(); await loadStatus();
+  } catch (e) { setMsg('ao-msg', '保存失败：' + e.message, 'bad'); }
+}
+
+
 async function policyPort(kind, add, remove) {
   const label = kind === 'allow_ports' ? '端口白名单' : '端口封禁';
   if (!confirm(policyConfirmText((add && add.length ? '添加' : '移除') + label))) return false;
@@ -1337,6 +1454,12 @@ async function loadPolicy() {
   renderPolicyList('allowlist', b.allow, 'allow');
   renderPolicyList('denylist', b.manual_deny, 'deny');
   renderPolicyList('geolist', b.geo, 'geo');
+  renderPolicyEntries('allowentries', b.allow_entries || [], 'allow_entries');
+  renderPolicyEntries('denyentries', b.deny_entries || [], 'deny_entries');
+  $('ao-enabled').checked = !!b.allow_only;
+  $('ao-msg').textContent = b.allow_only
+    ? '当前：只允许白名单（allow_only 已开启）'
+    : '当前：只封黑名单（allow_only 关闭）';
   renderPolicyPorts('allowports', b.allow_ports, 'allow_ports');
   renderPolicyPorts('denyports', b.deny_ports, 'deny_ports');
 }
@@ -2407,12 +2530,12 @@ function geoCard(g) {
 
   const granSel = document.createElement('select');
   granSel.style.width = '160px';
-  [['country', '粒度：国家'], ['province', '粒度：省份']].forEach(function (pair) {
+  [['country', '粒度：国家'], ['province', '粒度：省份'], ['city', '粒度：城市']].forEach(function (pair) {
     const o = document.createElement('option');
     o.value = pair[0]; o.textContent = pair[1];
     granSel.appendChild(o);
   });
-  granSel.value = g.granularity === 'province' ? 'province' : 'country';
+  granSel.value = g.granularity === 'province' ? 'province' : (g.granularity === 'city' ? 'city' : 'country');
 
   modeRow.appendChild(modeSel);
   modeRow.appendChild(granSel);
@@ -2455,15 +2578,26 @@ function geoCard(g) {
   form.appendChild(quick);
 
   const provWrap = document.createElement('div');
-  provWrap.style.display = granSel.value === 'province' ? 'block' : 'none';
+  provWrap.style.display = (granSel.value === 'province' || granSel.value === 'city') ? 'block' : 'none';
   const provInp = document.createElement('input');
   provInp.type = 'text';
-  provInp.placeholder = '省/州名（按库里的写法精确匹配，如 Guangdong）';
+  provInp.placeholder = '省/州名（按 City 库里的写法精确匹配，如 Guangdong）';
   provInp.value = (g.provinces || []).join(' ');
   provWrap.appendChild(provInp);
   form.appendChild(provWrap);
+
+  const cityWrap = document.createElement('div');
+  cityWrap.style.display = granSel.value === 'city' ? 'block' : 'none';
+  const cityInp = document.createElement('input');
+  cityInp.type = 'text';
+  cityInp.placeholder = '市名（按 City 库里的写法精确匹配，如 Shenzhen）';
+  cityInp.value = (g.cities || []).join(' ');
+  cityWrap.appendChild(cityInp);
+  form.appendChild(cityWrap);
+
   granSel.onchange = function () {
-    provWrap.style.display = granSel.value === 'province' ? 'block' : 'none';
+    provWrap.style.display = (granSel.value === 'province' || granSel.value === 'city') ? 'block' : 'none';
+    cityWrap.style.display = granSel.value === 'city' ? 'block' : 'none';
   };
 
   const builtLine = document.createElement('div');
@@ -2508,24 +2642,32 @@ function geoCard(g) {
 
   const granHint = document.createElement('div');
   granHint.style.cssText = 'color:var(--muted);font-size:11.5px;margin-top:4px';
-  granHint.textContent = '粒度只提供后端真的能生成的两档：国家、省份（州名精确匹配）。ASN 不可用——当前库是 GeoLite2-Country CSV，没有 ASN 列。';
+  granHint.textContent = '省/市两档只有 City 库才有对应字段；Country 库只能按国家生成。ASN 是独立的一份库，通过下面的『ASN 构建』或策略条目使用。';
   form.appendChild(granHint);
 
   card.appendChild(form);
 
   genBtn.onclick = async function () {
     const mode = modeSel.value;
-    const isProvince = granSel.value === 'province';
+    const gran = granSel.value;
+    const isProvince = gran === 'province';
+    const isCity = gran === 'city';
     const body = {
       enabled: mode !== 'off',
       mode: mode,
-      granularity: granSel.value,
+      granularity: gran,
       countries: curCountries(),
-      provinces: isProvince ? splitLines(provInp.value) : []
+      provinces: isProvince ? splitLines(provInp.value) : [],
+      cities: isCity ? splitLines(cityInp.value) : []
     };
     if (isProvince && !body.provinces.length) {
       genMsg.style.color = 'var(--danger)';
       genMsg.textContent = '粒度选了『省份』但没填省/州名：填一个州名，或把粒度改回『国家』。';
+      return;
+    }
+    if (isCity && !body.cities.length) {
+      genMsg.style.color = 'var(--danger)';
+      genMsg.textContent = '粒度选了『城市』但没填市名：填一个市名，或把粒度改回『省份/国家』。';
       return;
     }
     genBtn.disabled = true;
@@ -2587,7 +2729,29 @@ function geoCard(g) {
   btn.textContent = '③ 保存并下载';
   btn.disabled = !g.download_allowed;
   row.appendChild(btn);
+  const libSel = document.createElement('select');
+  libSel.style.width = '170px';
+  [['country', 'Country（国家）'], ['city', 'City（省/市）'], ['asn', 'ASN（自治域）']]
+    .forEach(function (pair) {
+      const o = document.createElement('option');
+      o.value = pair[0]; o.textContent = pair[1];
+      libSel.appendChild(o);
+    });
+  row.appendChild(libSel);
   card.appendChild(row);
+
+  // 三份库各自的状态：装没装、哪天的数据、多少条。省/市只有 City 有，ASN 单独一份。
+  const libBox = document.createElement('div');
+  libBox.style.cssText = 'color:var(--muted);font-size:12px;margin-top:6px;white-space:pre-line';
+  libBox.textContent = (g.libraries || []).map(function (l) {
+    const name = { country: 'Country', city: 'City', asn: 'ASN' }[l.kind] || l.kind;
+    if (!l.present) return name + '：未安装（' + l.edition + '）';
+    const parts = [name + '：已安装 ' + (l.size_bytes / 1048576).toFixed(1) + ' MB'];
+    if (l.build_date) parts.push('数据 ' + l.build_date);
+    if (l.blocks) parts.push(l.blocks + ' 条网段');
+    return parts.join(' · ') + (l.note ? '　— ' + l.note : '');
+  }).join('\n');
+  card.appendChild(libBox);
 
   const msg = document.createElement('div');
   msg.style.cssText = 'margin-top:8px;font-size:12.5px;color:var(--muted)';
@@ -2606,11 +2770,12 @@ function geoCard(g) {
   btn.onclick = async () => {
     const key = inp.value.trim();
     const accountId = acc.value.trim();
+    const kind = libSel.value;
     if (!key && !g.has_key) { alert('先粘 License Key'); return; }
     btn.disabled = true;
     btn.textContent = '下载中…';
     msg.style.color = 'var(--muted)';
-    msg.textContent = '正在保存凭据并下载（GeoLite2 约几十 MB，最长等 4 分钟）…';
+    msg.textContent = '正在保存凭据并下载 ' + kind + ' 库（GeoLite2 约几十 MB，最长等 4 分钟）…';
     try {
       if (key) {
         await api('/api/v1/geo/key', { method: 'POST', json: true,
@@ -2618,7 +2783,7 @@ function geoCard(g) {
         inp.value = '';
       }
       const t0 = Date.now();
-      const r = await api('/api/v1/geo/download', { method: 'POST', json: true, body: '{}' });
+      const r = await api('/api/v1/geo/download', { method: 'POST', json: true, body: JSON.stringify({ kind: kind }) });
       const secs = ((Date.now() - t0) / 1000).toFixed(1);
       const mb = ((r.size_bytes || 0) / 1048576).toFixed(1);
       let t = '完成（' + secs + ' 秒）：库已装好，版本 ' + (r.build_date || '未知')
@@ -3656,9 +3821,12 @@ $('geo-build-btn').onclick = async () => {
   setMsg('geo-build-msg', '启动中…', '');
   try {
     const body = {
+      kind: $('geo-build-kind').value,
       csv_path: $('geo-csv-path').value.trim(),
       countries: splitLines($('geo-build-countries').value),
+      asns: splitLines($('geo-build-asns').value).map(function (x) { return parseInt(x.replace(/^AS/i, ''), 10); }).filter(function (n) { return !isNaN(n) && n > 0; }),
       province: $('geo-build-province').value.trim(),
+      city: $('geo-build-city').value.trim(),
       skip_header: $('geo-build-skip-header').checked
     };
     const r = await api('/api/v1/geo/build', { method: 'POST', json: true, body: JSON.stringify(body) });
@@ -3995,6 +4163,9 @@ $('geo-add-btn').onclick = async () => {
   if (!v) { setMsg('planmsg', '先填一个 CIDR', 'bad'); return; }
   if (await policyEntry('geo', [v], [])) $('geo-add').value = '';
 };
+$('ae-add').onclick = () => addSourceEntry('ae', 'allow_entries');
+$('de-add').onclick = () => addSourceEntry('de', 'deny_entries');
+$('ao-save').onclick = () => saveAllowOnly($('ao-enabled').checked);
 $('ap-add').onclick = async () => {
   const port = parseInt($('ap-port').value, 10);
   if (isNaN(port)) { setMsg('planmsg', '端口必须是数字', 'bad'); return; }
@@ -4026,6 +4197,7 @@ $('plan').onclick = async () => {
     const spec = specFromEditor();
     const r = await api('/api/v1/fw/plan', { method: 'POST', json: true, body: JSON.stringify({
       allow: spec.allow || [], deny: spec.manual_deny || spec.deny || [], geo: spec.geo || [],
+      allow_entries: spec.allow_entries || [], deny_entries: spec.deny_entries || [],
       allow_only: !!spec.allow_only, allow_ports: spec.allow_ports || [],
       deny_ports: spec.deny_ports || [], docker: spec.docker || undefined }) });
     $('planmsg').textContent = r.blocking ? '存在阻断级冲突' : '可应用';

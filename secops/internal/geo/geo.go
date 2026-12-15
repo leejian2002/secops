@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"secops/internal/netutil"
@@ -21,6 +22,7 @@ import (
 type Options struct {
 	Country    string // ISO-3166 alpha-2，大写；空表示不限
 	Province   string // 州/省名，精确匹配（大小写不敏感）；空表示不限
+	City       string // 市名，精确匹配（大小写不敏感）；只有 City 库才有该列
 	SkipHeader bool
 	// MaxEntries 安全上限，防止把 /0 之类的坏行塞进集合
 	MaxEntries int
@@ -34,6 +36,7 @@ func Build(r io.Reader, o Options) ([]netip.Prefix, int, int, error) {
 	}
 	country := strings.ToUpper(strings.TrimSpace(o.Country))
 	province := strings.ToLower(strings.TrimSpace(o.Province))
+	city := strings.ToLower(strings.TrimSpace(o.City))
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
@@ -62,10 +65,17 @@ func Build(r io.Reader, o Options) ([]netip.Prefix, int, int, error) {
 		if len(f) > 6 {
 			prov = strings.ToLower(strings.TrimSpace(f[6]))
 		}
+		ct := ""
+		if len(f) > 7 {
+			ct = strings.ToLower(strings.TrimSpace(f[7]))
+		}
 		if country != "" && cc != country {
 			continue
 		}
 		if province != "" && prov != province {
+			continue
+		}
+		if city != "" && ct != city {
 			continue
 		}
 		matched++
@@ -85,7 +95,80 @@ func Build(r io.Reader, o Options) ([]netip.Prefix, int, int, error) {
 		return nil, matched, lines, err
 	}
 	if matched == 0 {
-		return nil, 0, lines, fmt.Errorf("没有任何行匹配（country=%q province=%q）；请检查 CSV 列顺序与筛选条件", o.Country, o.Province)
+		hint := ""
+		if province != "" || city != "" {
+			hint = "；省/市字段只有 City 库才有，Country 库请改用国家筛选"
+		}
+		return nil, 0, lines, fmt.Errorf("没有任何行匹配（country=%q province=%q city=%q）%s；请检查 CSV 列顺序与筛选条件",
+			o.Country, o.Province, o.City, hint)
+	}
+	return netutil.Aggregate(all), matched, lines, nil
+}
+
+// ASNOptions 控制 ASN 库的筛选。
+type ASNOptions struct {
+	ASN        int // 自治域号；0 表示不限
+	SkipHeader bool
+	MaxEntries int
+}
+
+// BuildASN 解析 ASN 库（first_ip,last_ip,asn,as_name），返回该 ASN 的全部前缀。
+func BuildASN(r io.Reader, o ASNOptions) ([]netip.Prefix, int, int, error) {
+	if o.MaxEntries <= 0 {
+		o.MaxEntries = 500000
+	}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	var all []netip.Prefix
+	lines, matched, added := 0, 0, 0
+	for sc.Scan() {
+		lines++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if o.SkipHeader && lines == 1 {
+			continue
+		}
+		f := splitCSV(line)
+		if len(f) < 3 {
+			continue
+		}
+		first, err1 := netip.ParseAddr(strings.TrimSpace(f[0]))
+		last, err2 := netip.ParseAddr(strings.TrimSpace(f[1]))
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		raw := strings.TrimSpace(f[2])
+		raw = strings.TrimPrefix(strings.ToUpper(raw), "AS")
+		asn, err := strconv.Atoi(raw)
+		if err != nil {
+			continue
+		}
+		if o.ASN != 0 && asn != o.ASN {
+			continue
+		}
+		matched++
+		ps, err := netutil.RangeToPrefixes(first, last)
+		if err != nil {
+			continue
+		}
+		for _, p := range ps {
+			if added >= o.MaxEntries {
+				break
+			}
+			all = append(all, p)
+			added++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, matched, lines, err
+	}
+	if matched == 0 {
+		if o.ASN != 0 {
+			return nil, 0, lines, fmt.Errorf("ASN %d 在库里没有任何网段；请确认库是 ASN CSV（列：first_ip,last_ip,asn,as_name）且该 ASN 存在", o.ASN)
+		}
+		return nil, 0, lines, fmt.Errorf("CSV 里没有可用的 ASN 行；请确认库是 ASN CSV（列：first_ip,last_ip,asn,as_name）")
 	}
 	return netutil.Aggregate(all), matched, lines, nil
 }

@@ -44,7 +44,7 @@ func TestConvertZip(t *testing.T) {
 		dir + "GeoLite2-Country-Blocks-IPv4.csv":  blocks,
 	})
 
-	csvBytes, blocksN, date, err := ConvertZip(z)
+	csvBytes, blocksN, date, err := ConvertZip(z, KindCountry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,12 +81,92 @@ func TestConvertZip(t *testing.T) {
 }
 
 func TestConvertZipRejectsGarbage(t *testing.T) {
-	if _, _, _, err := ConvertZip([]byte("not a zip")); err == nil {
+	if _, _, _, err := ConvertZip([]byte("not a zip"), KindCountry); err == nil {
 		t.Fatal("非 zip 应报错")
 	}
 	z := makeZip(t, map[string]string{"x/readme.txt": "hi"})
-	if _, _, _, err := ConvertZip(z); err == nil {
+	if _, _, _, err := ConvertZip(z, KindCountry); err == nil {
 		t.Fatal("缺少 CSV 应报错")
+	}
+}
+
+func TestConvertZipASN(t *testing.T) {
+	const dir = "GeoLite2-ASN-CSV_20261202/"
+	blocks := "network,autonomous_system_number,autonomous_system_organization\n" +
+		"203.0.113.0/24,4134,\"CHINANET-BACKBONE\"\n" +
+		"198.51.100.0/24,64500,\"TEST-AS\"\n"
+	z := makeZip(t, map[string]string{dir + "GeoLite2-ASN-Blocks-IPv4.csv": blocks})
+	csvBytes, n, date, err := ConvertZip(z, KindASN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 || date != "20261202" {
+		t.Fatalf("ASN 转换结果不对：n=%d date=%q", n, date)
+	}
+	pref, matched, _, err := BuildASN(strings.NewReader(string(csvBytes)), ASNOptions{ASN: 4134})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matched != 1 || len(pref) != 1 || pref[0].String() != "203.0.113.0/24" {
+		t.Fatalf("ASN 4134 应解析出 203.0.113.0/24：matched=%d pref=%v", matched, pref)
+	}
+	// 库里没有的 ASN 必须报错，而不是返回空集合
+	if _, _, _, err := BuildASN(strings.NewReader(string(csvBytes)), ASNOptions{ASN: 65001}); err == nil {
+		t.Fatal("不存在的 ASN 应报错")
+	}
+}
+
+func TestConvertZipCity(t *testing.T) {
+	const dir = "GeoLite2-City-CSV_20261203/"
+	loc := "geoname_id,locale_code,continent_code,continent_name,country_iso_code,country_name,subdivision_1_name,city_name\n" +
+		"1796236,en,AS,Asia,CN,China,Shanghai,Shanghai\n"
+	blocks := "network,geoname_id,registered_country_geoname_id,represented_country_geoname_id,latitude,longitude\n" +
+		"1.0.4.0/24,1796236,1796236,,31.2,121.5\n"
+	z := makeZip(t, map[string]string{
+		dir + "GeoLite2-City-Locations-en.csv": loc,
+		dir + "GeoLite2-City-Blocks-IPv4.csv":  blocks,
+	})
+	csvBytes, n, _, err := ConvertZip(z, KindCity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("应转换 1 条，实际 %d", n)
+	}
+	if _, _, _, err := Build(strings.NewReader(string(csvBytes)), Options{Country: "CN", Province: "Shanghai"}); err != nil {
+		t.Fatalf("City 库应能按省/州筛选：%v", err)
+	}
+	if _, _, _, err := Build(strings.NewReader(string(csvBytes)), Options{Country: "CN", City: "Shanghai"}); err != nil {
+		t.Fatalf("City 库应能按市筛选：%v", err)
+	}
+	// Country 库转换结果没有省/市列，按省筛选必须报错
+	countryCSV := "1.0.4.0,1.0.4.255,AS,Asia,CN,China,,,\n"
+	if _, _, _, err := Build(strings.NewReader(countryCSV), Options{Country: "CN", Province: "Shanghai"}); err == nil {
+		t.Fatal("Country 库按省筛选应报错（明确提示需要 City 库）")
+	}
+}
+
+func TestInstallAndMeta(t *testing.T) {
+	dir := t.TempDir()
+	path, err := Install(dir, KindASN, []byte("first_ip,last_ip,asn,as_name\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(path, FileName(KindASN)) {
+		t.Fatalf("ASN 库文件名不对：%s", path)
+	}
+	if err := SaveMeta(dir, Meta{Kind: KindASN, Edition: EditionFor(KindASN), BuildDate: "20261202", Blocks: 7}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := LoadMeta(dir, KindASN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.BuildDate != "20261202" || m.Blocks != 7 {
+		t.Fatalf("元数据回读不对：%+v", m)
+	}
+	if _, err := NormalizeKind("bogus"); err == nil {
+		t.Fatal("非法库类型应报错")
 	}
 }
 
