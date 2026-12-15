@@ -2635,6 +2635,94 @@ table inet f2b-table {
 
 ---
 
+## 6.32 管理台防火墙行改为按操作系统展示（2026-12-15）
+
+旧问题是状态面板固定写死一行 `ufw / firewalld`，在 Ubuntu 上也列出根本没装的
+firewalld，并且把"没安装"和"装了没启动"合并成"未启用"——这两种情况该做的动作
+完全不同（前者要装，后者要 start/enable）。
+
+### 6.32.1 展示规则
+
+| 发行版家族（`internal/distro.FamilyOf`） | 展示项 |
+|---|---|
+| `debian`（Ubuntu/Debian/Kali…） | `ufw` |
+| `rhel` / `fedora` / `suse` | `firewalld` |
+| 其它 / 识别失败 | 按"在跑的优先，其次已安装的"退化成其中一个；都没装则不显示 |
+
+每一项显示真实三态，不再合并：
+
+| `state` | 文案 | 前端样式 |
+|---|---|---|
+| `missing` | 未安装 | 默认 |
+| `stopped` | 已安装未运行 | `warn` |
+| `running` | 运行中 | `ok` |
+
+- 探测方式：安装 = `exec.LookPath`（`ufw` / `firewall-cmd`）；
+  运行 = `systemctl is-active ufw|firewalld`。
+- **冲突不隐藏**：在 debian 系上如果 `firewalld` 真在跑（或 rhel 系上 `ufw` 在跑），
+  额外渲染一行「防火墙冲突」提示"两套规则可能互相覆盖"，而不是静默只显示默认那个。
+
+### 6.32.2 接口与前端
+
+- `/api/v1/status` 的 `backend` 新增（`internal/fw.Backend`）：
+  `distro_id` / `distro_name` / `family`、`ufw` 与 `firewalld`（各含
+  `installed` / `running` / `state`）、`primary`（本次该展示哪个）、
+  `firewall_conflict`（有冲突时的提示）。原先的 `ufw_active` / `firewalld_active`
+  布尔字段被三态结构取代。
+- 前端 `web/index.html` 的 `loadStatus()` 只做渲染：新增「发行版」行、
+  按 `backend.primary` 渲染单个防火墙行、`backend.firewall_conflict` 非空时
+  追加一行黄色提示；没有前端判断家族的逻辑。
+- distro 识别复用已有 `internal/distro`（与 `av install` / `fw install` 同一份
+  `FamilyOf`），避免同一台机器上"安装器认为的发行版"和"面板显示的发行版"不一致。
+
+### 6.32.3 已验证（dev-122，Ubuntu 24.04，ufw active、firewalld 未装）
+
+`sudo curl --unix-socket /run/secops/api.sock http://localhost/api/v1/status`：
+
+```text
+distro_id = ubuntu
+distro_name = Ubuntu
+family = debian
+primary = ufw
+firewall_conflict = None
+manager = ufw
+ufw = {'installed': True, 'running': True, 'state': 'running'}
+firewalld = {'installed': False, 'running': False, 'state': 'missing'}
+```
+
+浏览器（登录后 `#status` 面板）实际渲染：
+
+```text
+防火墙后端  nft
+管理器      ufw
+发行版      Ubuntu（家族 debian）
+ufw         运行中
+告警        检测到 ufw active：本工具不碰 ufw 的表，只建自己的表（优先级更高）
+```
+
+- **不再出现 firewalld 行**（本机未安装）。
+- 1280 与 960 两个宽度分别截图核对：`document.scrollWidth - clientWidth = 0`、
+  `#status` 自身 `scrollWidth - clientWidth = 0`、所有值单元格 `overflow = 0`，
+  行数 14；网格列 1280 下 `130px / 1041px`、960 下 `130px / 721px`，长文本
+  （容器网桥列表）正常换行，没有塌行或横向滚动。
+- 单测 `TestFirewallState`、`TestPlanFirewallDisplay` 覆盖：三态归一、
+  debian→ufw（即使装了 firewalld 但没跑）、rhel/fedora/suse→firewalld、
+  冲突提示、未知家族退化、两个都没装时不展示。
+
+### 6.32.4 未验证 / 边界（如实记录）
+
+- 只在 Ubuntu 24.04 真机验证了 debian/ufw 分支；rhel/fedora/suse 的 firewalld
+  分支只有单测，没有 RHEL 系真机。
+- 「已安装」按可执行文件判断（`ufw` / `firewall-cmd`）；非 systemd 系统
+  （容器、Alpine/WSL）上 `systemctl` 不可用，运行态会显示"已安装未运行"，
+  需要人工确认。
+- 冲突提示只覆盖 ufw 与 firewalld 这一对；nftables 裸规则、iptables-legacy
+  与它们的并存仍靠「告警」notes 展示。
+- 面板每次刷新都读一次 `/etc/os-release` 并执行两次 `systemctl is-active`，
+  开销可忽略；未做缓存。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
