@@ -152,6 +152,11 @@
   .ippanel .pitem { min-width: 0; }
   .ippanel .pitem code { min-width: 0; }
   .ippanel .pitem > span:last-child { flex-wrap: wrap; }
+  /* 集合条数体检：偏小的集合给徽标 + 一行原因，重建按钮变主按钮 */
+  .warnbadge { font-size: 11.5px; padding: 1px 7px; border-radius: 999px;
+        border: 1px solid #6a5522; color: var(--warn); white-space: nowrap; }
+  .whysmall { flex: 0 0 100%; font-size: 12px; color: var(--warn);
+        overflow-wrap: anywhere; }
   /* 条目编辑器：先选类型再填值；国家/ASN 用可搜索多选，窄窗口也不允许横向溢出 */
   .entryform { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
   .entryrow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -3374,6 +3379,19 @@ function collectionRow(c) {
   code.textContent = c.label + (c.name ? ' ' + c.name : '') + ' [' + c.key + '] · '
     + c.entries + ' 条 · ' + fmtTime(c.built_at);
   row.appendChild(code);
+  if (c.suspicious) {
+    const badge = document.createElement('span');
+    badge.className = 'warnbadge';
+    badge.textContent = '⚠ 条数偏低';
+    badge.title = c.suspicion || '条数明显少于库内该目标';
+    row.appendChild(badge);
+  }
+  if (c.suspicious) {
+    const why = document.createElement('span');
+    why.className = 'whysmall';
+    why.textContent = (c.suspicion || '条数明显少于库内该目标') + (c.rebuildable ? '；点「重建」生成完整集合' : '');
+    row.appendChild(why);
+  }
   const refs = document.createElement('span');
   refs.style.cssText = 'flex:0 0 100%;font-size:12px;color:var(--muted);overflow-wrap:anywhere';
   refs.textContent = (c.refs || []).length
@@ -3385,9 +3403,10 @@ function collectionRow(c) {
   const ops = document.createElement('span');
   ops.style.cssText = 'margin-left:auto;display:flex;gap:6px';
   const rb = document.createElement('button');
-  rb.textContent = '重建';
+  rb.textContent = c.suspicious ? '重建（补全）' : '重建';
   rb.disabled = !c.rebuildable;
   rb.title = c.rebuildable ? '按当前库重新生成这个集合' : '缺库或自定义键，不能一键重建';
+  if (c.suspicious && c.rebuildable) rb.className = 'primary';
   rb.onclick = function () { rebuildCollection(c, rb); };
   const del = document.createElement('button');
   del.className = 'danger';

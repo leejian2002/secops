@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -169,6 +170,93 @@ func TestGeoCollectionDeleteNeedsConfirmWhenReferenced(t *testing.T) {
 	if _, ok := st.Geo["cn"]; ok {
 		t.Fatalf("cn 应已从状态库删除: %+v", st.Geo)
 	}
+}
+
+func TestCollectionSuspicionThresholds(t *testing.T) {
+	cases := []struct {
+		name     string
+		expected int
+		entries  int
+		want     bool
+	}{
+		{"江苏 CN 实测 766/19824", 19824, 766, true},
+		{"全国 CN 19780/19824", 19824, 19780, false},
+		{"库内行数太小不判异常", 199, 1, false},
+		{"刚过 5% 不判异常", 1000, 60, false},
+		{"低于 5% 判异常", 1000, 40, true},
+		{"空集合不判异常", 19824, 0, false},
+	}
+	for _, c := range cases {
+		got, why := collectionSuspicion(c.expected, c.entries, geo.KindCountry)
+		if got != c.want {
+			t.Fatalf("%s：suspicious=%v，期望 %v（%s）", c.name, got, c.want, why)
+		}
+		if got && !strings.Contains(why, "%") {
+			t.Fatalf("%s：说明里应带占比，实际 %q", c.name, why)
+		}
+	}
+}
+
+// TestGeoCollectionsFlagsPartialCountryCollection 复现线上场景：
+// 库里 CN 有 1000 行（全国），state 里的 cn 只有 10 条（按省筛过），
+// 且被白名单引用 —— 必须给出 suspicious 标记与顶格警告。
+func TestGeoCollectionsFlagsPartialCountryCollection(t *testing.T) {
+	s := newSettingsTestServer(t)
+	var rows strings.Builder
+	for i := 0; i < 1000; i++ {
+		rows.WriteString("1.0.0.0,1.0.0.255,AS,Asia,CN,China,JIANGSU,Nanjing,32.0,118.8\n")
+	}
+	rows.WriteString("2.0.0.0,2.0.0.255,AS,Asia,JP,Japan,Tokyo,Tokyo,35.6,139.6\n")
+	writeGeoLibrary(t, s, geo.KindCountry, rows.String())
+	seedGeoState(t, s, map[string][]string{"cn": {"1.0.0.0/24"}})
+	writePolicyFile(t, s, map[string]any{
+		"table":         s.Cfg.Firewall.Table,
+		"allow_entries": []any{map[string]any{"countries": []string{"CN"}}},
+	})
+
+	v := s.geoCollectionsView("")
+	var cn geoCollectionItem
+	for _, c := range v.Collections {
+		if c.Key == "cn" {
+			cn = c
+		}
+	}
+	if !cn.Suspicious || cn.Expected != 1000 || cn.ExpectedLibrary != geo.KindCountry {
+		t.Fatalf("cn 应被标记条数偏低且带库内行数: %+v", cn)
+	}
+	if !strings.Contains(cn.Suspicion, "0.1%") {
+		t.Fatalf("说明应给出占比 0.1%%，实际 %q", cn.Suspicion)
+	}
+	if len(cn.Refs) != 1 {
+		t.Fatalf("cn 应被白名单引用: %+v", cn.Refs)
+	}
+	found := false
+	for _, w := range v.Warnings {
+		if strings.Contains(w, "条数偏低") && strings.Contains(w, "重建") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("被引用的残缺集合应产生顶格警告: %+v", v.Warnings)
+	}
+
+	// 全国规模（接近库内行数）不应误报。
+	seedGeoState(t, s, map[string][]string{"cn": buildCNEntries(999)})
+	v = s.geoCollectionsView("")
+	for _, c := range v.Collections {
+		if c.Key == "cn" && c.Suspicious {
+			t.Fatalf("全国规模集合不应被标记: %+v", c)
+		}
+	}
+}
+
+// buildCNEntries 造 n 条互不相同的 /24 前缀，模拟“全国集合”。
+func buildCNEntries(n int) []string {
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, "10."+strconv.Itoa(i/256)+"."+strconv.Itoa(i%256)+".0/24")
+	}
+	return out
 }
 
 func TestGeoCollectionRebuildFromLibrary(t *testing.T) {

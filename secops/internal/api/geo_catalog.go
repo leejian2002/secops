@@ -18,16 +18,25 @@ import (
 )
 
 // geoCatalog 是一份库的“可选项清单”：国家码→国家名、ASN→机构名。
+// Rows 是同一目标在库里出现多少行（网段记录），用来判断某个已生成集合
+// 是不是“只筛了省/市”的残缺集合：条数远小于库内行数时给出警告。
 type geoCatalog struct {
-	Countries map[string]string
-	ASNs      map[int]string
+	Countries   map[string]string
+	ASNs        map[int]string
+	CountryRows map[string]int
+	ASNRows     map[int]int
 	// file / sig 用于缓存失效：路径、大小、修改时间任一变化都重新解析。
 	file string
 	sig  string
 }
 
 func emptyGeoCatalog() geoCatalog {
-	return geoCatalog{Countries: map[string]string{}, ASNs: map[int]string{}}
+	return geoCatalog{
+		Countries:   map[string]string{},
+		ASNs:        map[int]string{},
+		CountryRows: map[string]int{},
+		ASNRows:     map[int]int{},
+	}
 }
 
 // geoCatalogFor 返回指定库的选项清单（有缓存）。库不存在时返回空清单而不是错误：
@@ -105,6 +114,7 @@ func readGeoCatalog(path, kind string) (geoCatalog, error) {
 			if err != nil || n <= 0 {
 				continue
 			}
+			c.ASNRows[n]++
 			if _, ok := c.ASNs[n]; !ok {
 				c.ASNs[n] = get(rec, ni)
 			}
@@ -129,6 +139,7 @@ func readGeoCatalog(path, kind string) (geoCatalog, error) {
 		if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
 			continue
 		}
+		c.CountryRows[cc]++
 		if _, ok := c.Countries[cc]; ok {
 			continue
 		}

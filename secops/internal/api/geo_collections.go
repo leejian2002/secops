@@ -46,6 +46,12 @@ type geoCollectionItem struct {
 	HasLib  bool               `json:"library_present"`
 	Rebuild bool               `json:"rebuildable"`
 	Refs    []geoCollectionRef `json:"refs"`
+	// 条数体检：Expected 是库内该国家/ASN 的网段行数，Suspicious 表示集合明显偏小
+	// （典型原因：按省/市筛过却仍以国家键保存，应用后只覆盖一小块）。
+	Expected        int    `json:"expected,omitempty"`
+	ExpectedLibrary string `json:"expected_library,omitempty"`
+	Suspicious      bool   `json:"suspicious"`
+	Suspicion       string `json:"suspicion,omitempty"`
 }
 
 // geoCountryOption 是国家下拉的一项：有集合就带条数，没集合置灰但仍在列表里。
@@ -189,12 +195,14 @@ func (s *Server) geoCollectionsView(q string) geoCollectionsView {
 	cityLib := s.geoLibraryUsable(geo.KindCity)
 
 	countryCat, err := s.geoCatalogFor(geo.KindCountry)
+	catKind := geo.KindCountry
 	if err != nil {
 		v.Warnings = append(v.Warnings, "读取国家库失败："+err.Error())
 	}
 	if len(countryCat.Countries) == 0 && cityLib {
 		if c, err := s.geoCatalogFor(geo.KindCity); err == nil && len(c.Countries) > 0 {
 			countryCat = c
+			catKind = geo.KindCity
 		} else if err != nil {
 			v.Warnings = append(v.Warnings, "读取 City 库失败："+err.Error())
 		}
@@ -246,9 +254,16 @@ func (s *Server) geoCollectionsView(q string) geoCollectionsView {
 		if kind == "country" {
 			item.Name = countryCat.Countries[strings.ToUpper(cc)]
 			item.Refs = refs[strings.ToLower(cc)]
+			item.Expected, item.ExpectedLibrary = countryCat.CountryRows[strings.ToUpper(cc)], catKind
 		} else if kind == "asn" {
 			item.Name = asnCat.ASNs[asn]
 			item.Refs = refs[key]
+			item.Expected, item.ExpectedLibrary = asnCat.ASNRows[asn], geo.KindASN
+		}
+		if item.Expected > 0 {
+			if bad, why := collectionSuspicion(item.Expected, item.Entries, item.ExpectedLibrary); bad {
+				item.Suspicious, item.Suspicion = true, why
+			}
 		}
 		if item.Refs == nil {
 			item.Refs = []geoCollectionRef{}
@@ -267,6 +282,15 @@ func (s *Server) geoCollectionsView(q string) geoCollectionsView {
 		}
 		return a.Label < b.Label
 	})
+	// 被策略引用却明显偏小的集合最危险：应用后只会覆盖一小块，界面要顶格提醒。
+	for _, c := range v.Collections {
+		if !c.Suspicious || len(c.Refs) == 0 {
+			continue
+		}
+		v.Warnings = append(v.Warnings, fmt.Sprintf(
+			"集合 %s 条数偏低（%d 条，%s）：仍被 %d 条策略条目引用，应用后只会覆盖这一部分；确认后请点「重建」生成完整集合并重新应用",
+			c.Label, c.Entries, c.Suspicion, len(c.Refs)))
+	}
 
 	// ---------- 国家候选 ----------
 	codes := map[string]bool{}
@@ -381,6 +405,38 @@ func matchASNs(q string, base map[int]bool, catalog map[int]string) map[int]bool
 		out = trimmed
 	}
 	return out
+}
+
+// 条数体检的门槛：库内目标至少 200 行才比较（小国/小 ASN 行数天然少，不判异常），
+// 集合条数不足库内行数的 5% 视为“疑似按省/市筛过”，与实测的江苏 CN（766/19824≈3.9%）一致。
+const (
+	suspicionMinExpected = 200
+	suspicionRatio       = 0.05
+)
+
+func geoLibLabel(kind string) string {
+	switch kind {
+	case geo.KindCity:
+		return "City"
+	case geo.KindASN:
+		return "ASN"
+	default:
+		return "Country"
+	}
+}
+
+// collectionSuspicion 判断集合条数是否明显小于库内该目标的行数。
+// 返回的说明只陈述可核对的事实，具体原因（省/市筛选）留给用户确认。
+func collectionSuspicion(expected, entries int, libKind string) (bool, string) {
+	if expected < suspicionMinExpected || entries <= 0 {
+		return false, ""
+	}
+	ratio := float64(entries) / float64(expected)
+	if ratio >= suspicionRatio {
+		return false, ""
+	}
+	return true, fmt.Sprintf("库内该目标共 %d 条网段记录，本集合只有 %d 条（%.1f%%），可能按省/市或单城市筛选生成",
+		expected, entries, ratio*100)
 }
 
 // ---------- 删除 / 重建 ----------
