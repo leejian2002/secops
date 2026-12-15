@@ -141,6 +141,17 @@
         flex-wrap: wrap; margin-top: 9px; }
   .sugitem .sugops button { min-width: 96px; white-space: nowrap; }
   .sugitem .sugops .sugmanual { color: var(--muted); font-size: 12.5px; margin-right: auto; }
+  /* 策略区第三列「地理库与集合仓库」：库行 + 集合清单，窄列里靠换行而不是横向滚动 */
+  .geolibs { display: flex; flex-direction: column; gap: 2px; font-size: 12px;
+        color: var(--muted); margin-top: 2px; }
+  .geolibrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        padding: 3px 0; border-bottom: 1px solid var(--line); }
+  .geolibrow .gname { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+  .geolibrow button { padding: 3px 9px; font-size: 11.5px; white-space: nowrap; }
+  .ippanel { min-width: 0; }
+  .ippanel .pitem { min-width: 0; }
+  .ippanel .pitem code { min-width: 0; }
+  .ippanel .pitem > span:last-child { flex-wrap: wrap; }
   /* 条目编辑器：先选类型再填值；国家/ASN 用可搜索多选，窄窗口也不允许横向溢出 */
   .entryform { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
   .entryrow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -324,10 +335,15 @@
         <p class="msg">国家/ASN 在编译时从 state 集合展开；缺库/未生成会明确报错（不会生成空集合）。按 ASN 的封禁落在 <code>deny_asn4/6</code> 集合，命中计数可单独观察。旧的 manual_deny 会自动折算到这里。</p>
       </div>
       <div class="rptcard">
-        <h3>geo 集合 <span class="meta">只读查看 / 清理</span></h3>
-        <div id="geolist" class="iplist">（空）</div>
+        <h3>地理库与集合仓库 <span class="meta" id="georepo-state">加载中…</span></h3>
+        <div id="georepo-libs" class="geolibs">（库状态加载中…）</div>
+        <div id="georepo-colls" class="ippanel">（集合清单未加载）</div>
+        <details class="inline-details" style="margin-top:8px">
+          <summary>策略 geo 前缀（只读）<span id="geolist-count" class="meta"></span></summary>
+          <div id="geolist" class="iplist">（空）</div>
+        </details>
         <div id="geo-msg" class="msg" role="status" aria-live="polite"></div>
-        <p class="msg"><b>此卡只读：</b>GeoIP 构建/下载后写入 <code>fw.json</code> 的 geo 前缀只能在这里查看或逐条清理。要按国家/ASN 生效，请到上面的「白名单」或「禁止条目」里填写，不要在这里配。</p>
+        <p class="msg"><b>要按国家/ASN 生效：</b>在白名单或禁止条目里选择国家/ASN；缺集合时点下拉里的「生成」。这里负责看库、看集合、重建/删除；删除只改状态库，不动已生效的内核规则。</p>
       </div>
       <div class="rptcard">
         <h3>只允许模式 allow_only <span class="meta">默认拒绝，不是白名单</span></h3>
@@ -738,7 +754,7 @@
       </select>
       <div class="row">
         <button class="primary" id="geo-save">保存 GeoIP 配置</button>
-        <span id="geo-msg" class="msg"></span>
+        <span id="geo-src-msg" class="msg"></span>
       </div>
       <div style="color:var(--muted);font-size:12px;margin-top:6px">
         关闭开关或选择本地 CSV 后，界面禁止 MaxMind 在线下载；不会自动改动已有策略里的 geo 规则。
@@ -746,7 +762,6 @@
     </div>
     <div id="geobox" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="georefresh">刷新</button></div>
-    <div class="rptcard" id="geocollections" style="margin-top:10px;color:var(--muted)">（集合仓库未加载）</div>
     <div class="rptcard" style="margin-top:10px">
       <h3>本地 CSV 构建（不联网）</h3>
       <label>库类型（决定列格式：Country/City 十列，ASN 四列）</label>
@@ -1605,6 +1620,7 @@ async function loadPolicy() {
   kv($('polmeta'), rows);
   const b = r.base_spec || {};
   renderPolicyList('geolist', b.geo, 'geo');
+  $('geolist-count').textContent = '（' + ((b.geo || []).length) + ' 条）';
   renderPolicyEntries('allowentries', b.allow_entries || [], 'allow_entries');
   renderPolicyEntries('denyentries', b.deny_entries || [], 'deny_entries');
   $('ao-enabled').checked = !!b.allow_only;
@@ -2438,10 +2454,10 @@ $('aid-refresh').onclick = () => withBusy($('aid-refresh'), '刷新中…', () =
 $('geo-save').onclick = async () => {  try {
     await api('/api/v1/geo/settings', { method: 'POST', json: true,
       body: JSON.stringify({ enabled: $('geo-enabled').checked, source: $('geo-source').value }) });
-    setMsg('geo-msg', '已保存', 'ok');
+    setMsg('geo-src-msg', '已保存', 'ok');
     await loadGeo();
   } catch (e) {
-    setMsg('geo-msg', '保存失败：' + e.message, 'bad');
+    setMsg('geo-src-msg', '保存失败：' + e.message, 'bad');
   }
 };
 
@@ -2981,6 +2997,7 @@ function geoCard(g) {
 
 async function loadGeo() {
   const g = await api('/api/v1/geo/status');
+  geoStatusData = g;
   $('geo-enabled').checked = !!g.enabled;
   $('geo-source').value = g.source || 'auto';
   const box = $('geobox');
@@ -2993,15 +3010,17 @@ async function loadGeo() {
   refreshOverview();
   box.appendChild(geoCard(g));
   if (!$('geo-csv-path').value) $('geo-csv-path').value = g.data_file || '';
-  // 集合仓库与条目下拉共用同一份数据；失败不拖垮整个地理卡。
-  await loadGeoCollections().catch(function (e) {
-    if ($('geocollections')) $('geocollections').textContent = '集合仓库加载失败：' + e.message;
-  });
+  // 策略区第三列的「地理库与集合仓库」先按库状态渲染出来，集合清单再异步补。
+  renderGeoRepo();
+  await loadGeoCollections().catch(function () {});
 }
 
 // ---------- 集合仓库 + 国家/ASN 可搜索多选 ----------
 // geoCollData 是 /api/v1/geo/collections 的最近结果：条目下拉与集合清单都从它取数。
+// geoStatusData 是 /api/v1/geo/status 的最近结果，供策略区第三列渲染三库状态。
 let geoCollData = null;
+let geoStatusData = null;
+let geoCollsError = '';
 const entryPickers = {};
 
 function geoCountryOption(cc) {
@@ -3025,10 +3044,88 @@ function geoGeneratedASN(n) {
 
 async function loadGeoCollections(force) {
   if (geoCollData && !force) return geoCollData;
-  geoCollData = await api('/api/v1/geo/collections');
-  renderGeoCollections();
+  try {
+    geoCollData = await api('/api/v1/geo/collections');
+    geoCollsError = '';
+  } catch (e) {
+    // 接口失败要落在卡片里说清楚，不能留下一片空白或上一轮的数据。
+    geoCollsError = e.message;
+    renderGeoRepo();
+    throw e;
+  }
+  renderGeoRepo();
   refreshEntryPickers();
   return geoCollData;
+}
+
+// renderGeoRepo 负责策略区第三列：三库状态（版本/日期/网段数/下载）+ 集合清单。
+function renderGeoRepo() {
+  const state = $('georepo-state');
+  const libBox = $('georepo-libs');
+  if (!state || !libBox) return;
+  const g = geoStatusData;
+  const colls = (geoCollData && geoCollData.collections) || [];
+  if (geoCollsError) state.textContent = '集合清单加载失败';
+  else if (!geoCollData) state.textContent = '集合清单加载中…';
+  else state.textContent = colls.length + ' 个集合 · ' + (geoCollData.total_entries || 0) + ' 条前缀';
+
+  libBox.innerHTML = '';
+  if (!g) {
+    libBox.textContent = '（库状态加载中…）';
+  } else if (!(g.libraries || []).length) {
+    libBox.textContent = '接口没有返回库状态（后端版本可能过旧）：请刷新页面或检查 /api/v1/geo/status。';
+  } else {
+    (g.libraries || []).forEach(function (l) {
+      const row = document.createElement('div');
+      row.className = 'geolibrow';
+      const name = { country: 'Country（国家）', city: 'City（省/市）', asn: 'ASN（自治域）' }[l.kind] || l.kind;
+      const txt = document.createElement('span');
+      txt.className = 'gname';
+      if (!l.present) {
+        txt.textContent = name + ' · 未安装（' + l.edition + '）';
+      } else {
+        const parts = [name + ' · 已安装 ' + (l.size_bytes / 1048576).toFixed(1) + ' MB'];
+        if (l.build_date) parts.push('数据 ' + l.build_date);
+        if (l.blocks) parts.push(l.blocks + ' 条网段');
+        txt.textContent = parts.join(' · ');
+      }
+      const dl = document.createElement('button');
+      dl.textContent = l.present ? '重下' : '下载';
+      dl.disabled = !g.download_allowed;
+      dl.title = g.download_allowed ? '在线下载并安装该库' : '当前数据源/开关不允许在线下载';
+      dl.onclick = function () { downloadRepoKind(l.kind, dl); };
+      row.appendChild(txt);
+      row.appendChild(dl);
+      libBox.appendChild(row);
+    });
+  }
+  renderGeoCollections();
+}
+
+async function downloadRepoKind(kind, btn) {
+  const g = geoStatusData;
+  if (!g || !g.download_allowed) {
+    setMsg('geo-msg', '当前数据源/开关不允许在线下载：先到『地理与账号』里把数据源改为自动或 MaxMind。', 'bad');
+    return;
+  }
+  if (!g.has_key) {
+    setMsg('geo-msg', '还没有 License Key：先到『地理与账号』卡片粘贴并保存凭据，再回来下载。', 'bad');
+    return;
+  }
+  setBusy(btn, true, '下载中…');
+  setMsg('geo-msg', '正在下载 ' + kind + ' 库（GeoLite2 约几十 MB，最长等 4 分钟）…', '');
+  try {
+    const r = await api('/api/v1/geo/download', { method: 'POST', json: true,
+      body: JSON.stringify({ kind: kind }) });
+    let text = '下载完成：' + kind + ' 库 ' + (r.build_date || '未知版本')
+      + ' · ' + ((r.size_bytes || 0) / 1048576).toFixed(1) + ' MB · ' + r.blocks + ' 个网段';
+    if ((r.warnings || []).length) text += '；提示：' + r.warnings.join('；');
+    setMsg('geo-msg', text, 'ok');
+    await loadGeo();
+  } catch (e) {
+    setMsg('geo-msg', '下载 ' + kind + ' 库失败：' + e.message, 'bad');
+    setBusy(btn, false);
+  }
 }
 
 async function searchASNOptions(q) {
@@ -3339,43 +3436,40 @@ async function rebuildCollection(c, btn) {
 }
 
 function renderGeoCollections() {
-  const box = $('geocollections');
+  const box = $('georepo-colls');
   if (!box) return;
-  const d = geoCollData;
   box.innerHTML = '';
-  if (!d) { box.textContent = '（集合仓库未加载）'; return; }
-  const h = document.createElement('h3');
-  h.textContent = '集合仓库 ';
-  const meta = document.createElement('span');
-  meta.className = 'meta';
-  meta.textContent = (d.collections || []).length + ' 个集合 · 共 ' + (d.total_entries || 0) + ' 条前缀';
-  h.appendChild(meta);
-  box.appendChild(h);
-  const intro = document.createElement('div');
-  intro.className = 'msg';
-  intro.textContent = '库状态与下载在上面『地理解析库』卡片；这里管理已生成的集合：看条数、看被哪些策略条目引用、可重建或删除。';
-  box.appendChild(intro);
+  if (geoCollsError) {
+    const err = document.createElement('div');
+    err.className = 'msg bad';
+    err.style.whiteSpace = 'pre-line';
+    err.textContent = '集合清单加载失败：' + geoCollsError + '\n（后端未启动或 /api/v1/geo/collections 不可用；已生效的防火墙规则不受影响）';
+    box.appendChild(err);
+    const retry = document.createElement('button');
+    retry.textContent = '重试';
+    retry.style.marginTop = '8px';
+    retry.onclick = function () { loadGeoCollections(true).catch(function () {}); };
+    box.appendChild(retry);
+    return;
+  }
+  const d = geoCollData;
+  if (!d) { box.textContent = '（集合清单加载中…）'; return; }
   if ((d.warnings || []).length) {
     const w = document.createElement('div');
     w.className = 'msg warn';
     w.style.whiteSpace = 'pre-line';
-    w.style.marginTop = '6px';
     w.textContent = d.warnings.join('\n');
     box.appendChild(w);
   }
   const list = document.createElement('div');
   list.className = 'iplist';
-  list.style.maxHeight = '360px';
-  list.style.marginTop = '8px';
+  list.style.maxHeight = '260px';
+  list.style.marginTop = '6px';
   if (!(d.collections || []).length) {
-    list.textContent = '（还没有集合：在上面的卡片里选国家后点「保存并生成集合」，或在条目下拉里点「生成」）';
+    list.textContent = '（还没有集合：在下方『地理与账号』里选国家后点「保存并生成集合」，或在条目下拉里点「生成」）';
   }
   (d.collections || []).forEach(function (c) { list.appendChild(collectionRow(c)); });
   box.appendChild(list);
-  const tip = document.createElement('p');
-  tip.className = 'msg';
-  tip.textContent = '删除只改状态库、不动内核：已生效的规则不变，但引用它的条目下次应用会因缺集合被拒绝。重建完成后仍需重新应用策略才作用到内核。';
-  box.appendChild(tip);
 }
 
 // ---------- 手动扫描 / 隔离区 ----------
