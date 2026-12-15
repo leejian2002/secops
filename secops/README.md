@@ -199,8 +199,8 @@ secops/
 | `av.alert_channels` | 命中后的即时告警通道 `mail`/`webhook`；留空自动选已配置的通道 | 留空（配了 `notify.webhook` 就发 webhook，配了 SMTP+to 就发邮件） |
 | `av.scan_yara` | 第二引擎（YARA webshell 规则）：`auto`（有 yara/yr 就用）/`on`（缺引擎要报错）/`off` | `auto` |
 | `av.yara_rules_dirs` | 额外的自定义 YARA 规则目录（`*.yar`/`*.yara`）；内置 8 条 webshell 规则始终生效 | `[]`；编译失败会报出文件与行号 |
-| `av.realtime_enabled` | 实时监控开关（依赖 `inotify-tools` 的 `inotifywait`） | `false`；缺依赖时状态页明确提示，不会静默 |
-| `av.realtime_dirs` / `av.realtime_exclude` | 监控目录（留空回退 `incremental_roots`）与额外排除目录 | `[]` / `[]`（`exclude_dirs` 与隔离区始终排除） |
+| `av.realtime_enabled` | 实时监控开关（依赖 `inotify-tools` 的 `inotifywait`）；管理台可改，写运行期覆盖并热启停 | `false`；缺依赖时状态页明确提示，不会静默 |
+| `av.realtime_dirs` / `av.realtime_exclude` | 监控目录（留空回退 `incremental_roots`）与额外排除目录；目录也可在管理台增删 | `[]` / `[]`（`exclude_dirs` 与隔离区始终排除） |
 | `av.realtime_debounce_ms` / `av.realtime_max_queue` | 同一文件的事件合并窗口与待检队列上限（超限丢弃并计数） | 1500 ms / 512 |
 | `intel.min_prefix_bits` | 拒绝比该长度更短的网段（防 `/0` 全网封禁） | 8 |
 | `intel.feeds[].license` | 该源的许可备注，写进审计与导出 | 样例里两条默认 **disabled**，需自备 Auth-Key 并接受 ToS |
@@ -1692,7 +1692,8 @@ dev-122 实测（2026-12-11）：
   缺依赖时状态与审计都写明「需要安装 inotify-tools」，不会静默不监控。
 - 节流：同一文件的事件在 `realtime_debounce_ms`（默认 1.5s）内合并；待检队列上限
   `realtime_max_queue`（默认 512），超限**丢弃并计数**；每轮最多送检 64 个文件。
-- 进程异常退出自动重启（连续 5 次失败则停止并把原因写进状态与审计）。
+- 进程异常退出自动重启；连续 5 次失败后放慢到 30 秒一次，并把 stderr 原文（例如
+  `upper limit on inotify watches`）写进状态与审计，不吞掉真实原因。
 - 送检走 `Execute`（`mode=realtime`），因此隔离/告警/审计与定时扫描完全一致；
   命中文件立即隔离，不留到下一轮全盘。
 
@@ -1706,6 +1707,8 @@ dev-122 实测（2026-12-11）：
   会话/CSRF/unix socket 链路，写 `av.lmd.update` 审计。
 - CLI：`secops av engines`（三引擎 + 实时配置）、`secops av lmd-update [--timeout-seconds]`。
   实时监控的**运行计数只在 secopsd 里**，CLI 会提示去管理台看，不假装本地有数据。
+- 管理台可在「扫描与防护 → 实时监控」直接开关与编辑监控目录，热生效、不用重启；
+  见 [6.41](#641-管理台实时监控开关热启停目录校验与真机证据2026-12-15)。
 
 ### 6.19.6 dev-122 真机验证（2026-12-11）
 
@@ -3205,6 +3208,69 @@ ip saddr != @allow4 ip saddr != @allow_geo4 ip saddr != @allow_asn4 counter drop
 
 ---
 
+## 6.41 管理台实时监控开关：热启停、目录校验与真机证据（2026-12-15）
+
+### 6.41.1 改法
+
+之前实时监控只能改 `config.json` 的 `av.realtime_enabled` / `av.realtime_dirs` 再重启 secopsd，
+页面上只有一行只读状态。现在「扫描与防护 → 扫描引擎」卡片底部有完整入口：
+
+- **开关 + 监控目录编辑**：勾选「启用实时监控」，目录一行一个（留空回退增量/全盘/基础扫描根）；
+- **落盘位置**：只写数据目录的 `runtime-settings.json`（0600）的 `realtime` 段，
+  `config.json` 仍是只读基线，删掉该段即回基线；
+- **热生效**：`av.WatchRealtime` 从"启动一次就退出"改成 supervisor，每 2 秒比对一次
+  `enabled + dirs` 快照，按需启停/重启子 `inotifywait` 进程。关闭时先 `close(stop)` 再等
+  `done`，确认进程回收；目录变更则先停旧进程再按新目录起。**不需要手工重启 secopsd**；
+- **依赖与目录检查**（保存时就给出可行动原因，不静默）：
+  - 提交的目录必须是绝对路径、当下存在、是目录且可读（`av.ValidateRealtimeDirs`）；
+  - 开启时若一个可监控目录都没有 → 400「至少填一个绝对路径，或先设置扫描根」；
+  - 缺 `inotifywait` → 保存成功但返回安装引导（apt/dnf/zypper），装好后约 2 秒自动开始；
+- **状态回显**（`GET /api/v1/av/status` 的 `realtime` + 新接口 `GET/POST /api/v1/av/realtime`）：
+  运行中显示监控目录数、队列长度、已送检/命中/丢弃、**最近命中时间**（新增 `last_hit_at`，
+  只有真正命中才更新，队列里走过不算）与最近送检时间；未启用写明"只跑定时全盘/增量扫描"；
+- **真实失败原因**：inotifywait 的 stderr 收进 4KB 缓冲，退出时把原文带进 `last_error`；
+  watch 配额用尽会追加「调大 `fs.inotify.max_user_watches`（如 524288）或缩小监控目录」；
+  连续 5 次异常退出发慢到 30 秒重试并标 `running=false`，不再显示"正在重启"这种空话；
+- **审计**：开关变更写 `av.realtime.update`（enabled/dirs），子进程启停写 `av.realtime`
+  （start/stop，含原因与目录），依赖/目录预检失败按原因去重写入，不会每 2 秒刷一条。
+
+### 6.41.2 真机验证（dev-122，2026-12-15）
+
+环境：Ubuntu 24.04，ClamAV 1.5.5（clamd 在跑）、YARA 4.5.0、LMD 1.6.6、`inotify-tools` 已装，
+`max_user_watches=65536`，maldet 自己的 inotifywait 常驻。
+
+| 步骤 | 证据 |
+|------|------|
+| 页面开启 | 管理台（临时账号经 18443 隧道）勾选启用、目录 `/var/www/secops-rt-test`、点「保存实时监控」→ 提示"supervisor 每 2 秒比对一次配置…无需重启"；3 秒后卡片显示「运行中 · 监控 1 个目录 · 队列 0」，`ps` 可见 `inotifywait -m -r -q -e close_write,create,moved_to … /var/www/secops-rt-test` |
+| 投放样本 | EICAR（68 字节）落地 → 页面状态「已送检 3 · 命中 2」「最近命中 2026/12/15 22:36:12」；隔离区 2 条，签名 `{HEX}test.test.eicar.1040.UNOFFICIAL`，action=quarantine，原目录已空 |
+| 审计链路 | `av.detect`（路径/签名/id）→ `av.scan`（`mode=realtime`、`hits=1`、`quarantined=1`、`duration_ms=62`、`engine_note` 含 YARA）→ `av.alert`（mail/webhook 均尝试投递）→ 关闭时 `av.realtime stop` |
+| 告警 | `av.alert` 记为 `error`：本机到 `smtp.exmail.qq.com:587` DNS/连通超时、企微 webhook `context deadline exceeded`；链路已触发并留审计，投递失败是环境网络限制（与 6.19 一致） |
+| 页面关闭 | 取消勾选再保存 → 卡片「未启用 · 只跑定时全盘/增量扫描」，`ps` 中本功能的 `inotifywait` 已消失（`CHILD_GONE`），`runtime-settings.json` 为 0600、`realtime.enabled=false` |
+| 依赖/配额提示 | 用默认回退目录（`/home /root /tmp /var/www /opt /srv /usr/local`）开启时，与 maldet 的 inotify 相加超过 65536 watch → 状态直接显示「inotifywait 已退出：Failed to watch /home; upper limit on inotify watches reached!；…调大 max_user_watches 或缩小监控目录」 |
+
+验证后清理：测试样本 `purge` 回 0、测试目录删除、`realtime` 覆盖段删除（回 `config.json` 基线）、
+临时账号从 `users.json` 还原、临时工具与隧道停止；`secopsd`/`secops-web` 均为 active。
+
+### 6.41.3 单测
+
+- `TestRuntimeSettingsRealtimeApply`：开关/目录覆盖生效；只写开关不清空已配置目录；
+- `TestValidateRealtimeDirs`：不存在 / 不是目录 / 相对路径 / 不可读（root 下跳过）逐项给原因；
+- `TestRealtimeSupervisorStates`：关闭 → 目录不存在 → 没有可监控目录 → 缺依赖 → 关闭，
+  断言文案与"不启动子进程"（用空 PATH 让依赖检查确定性失败）；
+- `TestInotifyExitMessage`：stderr 原文保留、watch 配额引导、主动停止不报成错误；
+- `TestAVRealtimeGetAndUpdate`：GET 默认未启用；相对路径/不存在目录/无可监控目录均 400；
+  合法目录保存后内存与 `runtime-settings.json` 同步；只关开关保留目录；
+- `make check`（dev-122）全绿。
+
+### 6.41.4 已知限制
+
+- 实时监控仍是"发现即隔离"，不做写入拦截（要 fanotify/LSM）；
+- watch 配额是整机资源：装了 LMD/maldet 的机器上同时盯多个大目录容易触顶，
+  入口只负责把真实原因和调法显示出来，不会替用户改内核参数；
+- 保存接口只校验目录"当下可用"，目录后来被删/权限变化由 supervisor 每 2 秒复查并在状态里说明。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -3219,6 +3285,8 @@ go test ./internal/policy -v                 # 冲突阻断 / allow_only 校验 
 go test ./internal/distro ./internal/fw -v   # 发行版家族映射、nftables 安装计划、快照表名
 go test ./internal/docker -v                 # docker ps 端口映射解析、网桥发现
 go test ./internal/av -v                     # 隔离-还原往返、系统路径保护、安装计划、增量游标、告警通道
+                                            # 含实时监控 supervisor 状态、目录校验、inotify 退出原因
+go test ./internal/api -run 'TestAVRealtime' -v # 实时监控开关保存/目录校验/运行期文件回显
 go test ./internal/f2b -v                    # 11 个 jail 模板、自建 filter、一键安装计划（六家族）、失败诊断
                                             # 含 filter 与 deploy 一致性、ignoreip 校验、UA 名单对齐、real_ip 检测
 go test ./internal/scanwatch -v              # 滑窗阈值/节奏 CV、offset 持久化、日志轮转、半行拼接

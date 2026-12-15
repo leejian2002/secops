@@ -48,10 +48,12 @@ type avStatusView struct {
 	InstallRecent  []jobState               `json:"install_recent,omitempty"`
 
 	// Engines 是三把引擎的体检结果（ClamAV / YARA / LMD），实时监控状态一并带上。
-	Engines       av.EngineInventory `json:"engines"`
-	Realtime      av.RealtimeStatus  `json:"realtime"`
-	LMDJobRunning *jobState          `json:"lmd_running,omitempty"`
-	LMDJobRecent  []jobState         `json:"lmd_recent,omitempty"`
+	Engines  av.EngineInventory `json:"engines"`
+	Realtime av.RealtimeStatus  `json:"realtime"`
+	// RealtimeDirs 是用户在管理台配置的监控目录（空 = 回退增量/全盘/基础扫描根）。
+	RealtimeDirs  []string   `json:"realtime_dirs_configured"`
+	LMDJobRunning *jobState  `json:"lmd_running,omitempty"`
+	LMDJobRecent  []jobState `json:"lmd_recent,omitempty"`
 }
 
 // avRecommendation 缓存 1 分钟：安装路径探测要跑 apt-cache/dnf，不必每次状态刷新都跑。
@@ -98,6 +100,7 @@ func (s *Server) avStatusView() avStatusView {
 	v.InstallRecent = s.jobReg().listKind(avInstallJobKind, 3)
 	v.Engines = av.Inventory(s.Cfg.AV.YaraRulesDirs)
 	v.Realtime = av.RealtimeSnapshot(s.Cfg)
+	v.RealtimeDirs = append([]string{}, s.Cfg.AV.RealtimeDirs...)
 	if j, ok := s.jobReg().running(avLMDJobKind); ok {
 		v.LMDJobRunning = &j
 	}

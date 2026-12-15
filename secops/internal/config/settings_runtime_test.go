@@ -145,6 +145,49 @@ func TestRuntimeSettingsScanWatchApply(t *testing.T) {
 
 func strPtr(s string) *string { return &s }
 
+// TestRuntimeSettingsRealtimeApply 覆盖管理台对实时监控的覆盖值：
+// 开关与目录都以运行期文件为准，未提交的项保持 config.json 基线。
+func TestRuntimeSettingsRealtimeApply(t *testing.T) {
+	dir := t.TempDir()
+	on := true
+	dirs := []string{"/var/www", "/home"}
+	rt := &RuntimeSettings{Realtime: RealtimeSettings{Enabled: &on, Dirs: &dirs}}
+	if err := rt.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	if c.AV.RealtimeEnabled {
+		t.Fatal("默认应关闭实时监控")
+	}
+	if err := c.ApplyRuntimeSettings(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !c.AV.RealtimeEnabled {
+		t.Fatal("实时监控开关未被覆盖")
+	}
+	if len(c.AV.RealtimeDirs) != 2 || c.AV.RealtimeDirs[0] != "/var/www" {
+		t.Fatalf("实时监控目录未被覆盖: %v", c.AV.RealtimeDirs)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("覆盖后的配置应通过校验: %v", err)
+	}
+
+	// 只写开关时不能把已配置的目录清空。
+	dir2 := t.TempDir()
+	rt2 := &RuntimeSettings{Realtime: RealtimeSettings{Enabled: &on}}
+	if err := rt2.Save(dir2); err != nil {
+		t.Fatal(err)
+	}
+	d := Default()
+	d.AV.RealtimeDirs = []string{"/srv"}
+	if err := d.ApplyRuntimeSettings(dir2); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.AV.RealtimeDirs) != 1 || d.AV.RealtimeDirs[0] != "/srv" {
+		t.Fatalf("未提交的目录不应被清空: %v", d.AV.RealtimeDirs)
+	}
+}
+
 // TestRuntimeSettingsGeoScopeApply 覆盖管理台改的“模式/粒度/国家/省份”四项覆盖值。
 func TestRuntimeSettingsGeoScopeApply(t *testing.T) {
 	dir := t.TempDir()

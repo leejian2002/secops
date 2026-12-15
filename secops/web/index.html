@@ -504,7 +504,24 @@
         </div>
       </div>
       <div id="av-lmd-out" class="msg" style="margin-top:6px"></div>
-      <div id="av-realtime" class="msg" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">实时监控：检测中…</div>
+      <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+        <h3 style="margin:0 0 6px">实时监控（inotify 落地即检）
+          <span id="av-rt-state" class="msg" style="font-weight:400">检测中…</span>
+        </h3>
+        <div id="av-realtime" class="msg">检测中…</div>
+        <label style="margin-top:8px"><input type="checkbox" id="av-rt-en"> 启用实时监控（保存后约 2 秒生效，无需重启 secopsd）</label>
+        <label>监控目录（绝对路径，一行一个；留空回退到增量/全盘/基础扫描根）</label>
+        <textarea id="av-rt-dirs" rows="3" placeholder="/var/www&#10;/home"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="primary" id="av-rt-save">保存实时监控</button>
+        </div>
+        <div id="av-rt-msg" class="msg" style="margin-top:6px"></div>
+        <p style="color:var(--muted);margin:8px 0 0">
+          开关与目录写到数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>。
+          supervisor 每 2 秒比对一次配置：开启即拉起 <code>inotifywait</code>，关闭/改目录会停掉旧进程再按新目录重启，
+          不需要手工重启 secopsd。缺 <code>inotify-tools</code> 会明确提示，装好后自动开始。
+        </p>
+      </div>
     </div>
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">隔离区</h3>
     <div class="row" style="margin-top:0">
@@ -3805,21 +3822,37 @@ const avLmdErrKind = {
   verify: '签名校验失败', link: '签名链接失败', reload: '重载 clamd 失败'
 };
 
+// avRtDirty：用户正在改表单时，轮询回来的状态不能把输入覆盖掉。
+let avRtDirty = false;
+
+function avRtFillForm(rt) {
+  rt = rt || {};
+  if (avRtDirty) return;
+  $('av-rt-en').checked = !!rt.enabled;
+  const dirs = Array.isArray(rt.dirs) ? rt.dirs : [];
+  $('av-rt-dirs').value = dirs.join('\n');
+  const badge = $('av-rt-state');
+  badge.textContent = rt.enabled ? '已开启' : '已关闭';
+  badge.className = 'msg ' + (rt.enabled ? 'ok' : 'warn');
+}
+
 function renderAVRealtime(rt) {
   rt = rt || {};
   const dirs = Array.isArray(rt.dirs) ? rt.dirs : [];
   const lines = [];
   let cls = 'msg';
   if (!rt.enabled) {
-    lines.push('未启用 · ' + esc(rt.message || '要开启请设 av.realtime_enabled=true 后重启 secopsd'));
+    lines.push('未启用 · ' + esc(rt.message || '只跑定时全盘/增量扫描；保存开关后约 2 秒生效，无需重启 secopsd'));
   } else if (!rt.available) {
     cls = 'msg bad';
     lines.push('已启用但不可用 · ' + esc(rt.message || '缺 inotify-tools：apt install inotify-tools'));
   } else if (rt.running) {
     cls = 'msg ok';
-    lines.push('监控 ' + dirs.length + ' 个目录 · 队列 ' + (Number(rt.queued) || 0) +
+    lines.push('运行中 · 监控 ' + dirs.length + ' 个目录 · 队列 ' + (Number(rt.queued) || 0) +
       ' · 已送检 ' + (Number(rt.scanned) || 0) + ' · 命中 ' + (Number(rt.hits) || 0) +
       ' · 丢弃 ' + (Number(rt.dropped) || 0));
+    lines.push('最近命中 ' + fmtTime(String(rt.last_hit_at || '')) +
+      ' · 最近送检 ' + fmtTime(String(rt.last_scan_at || '')));
     if (rt.message) lines.push(esc(rt.message));
   } else {
     cls = 'msg warn';
@@ -3827,11 +3860,44 @@ function renderAVRealtime(rt) {
   }
   if (rt.last_error) lines.push('<span class="bad">最近错误：' + esc(rt.last_error) + '</span>');
   if (dirs.length) {
-    lines.push('<details data-key="av-realtime-dirs"><summary>监控目录（' + dirs.length + '）</summary>' +
+    lines.push('<details data-key="av-realtime-dirs"><summary>实际监控目录（' + dirs.length + '）</summary>' +
       dirs.map(d => '<code>' + esc(d) + '</code>').join('<br>') + '</details>');
   }
   avEngineFill('av-realtime', cls, lines.map((l, i) => (i === 0 ? '<b>实时监控</b>：' + l : l)));
 }
+
+['av-rt-en', 'av-rt-dirs'].forEach(id => {
+  const el = $(id);
+  if (!el) return;
+  el.oninput = () => { avRtDirty = true; };
+  el.onchange = () => { avRtDirty = true; };
+});
+
+$('av-rt-save').onclick = async () => {
+  const dirs = splitLines($('av-rt-dirs').value);
+  const bad = dirs.find(d => d.charAt(0) !== '/');
+  if (bad) {
+    setMsg('av-rt-msg', '监控目录必须是绝对路径（以 / 开头）：' + bad, 'bad');
+    return;
+  }
+  const enabled = $('av-rt-en').checked;
+  const btn = $('av-rt-save');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/v1/av/realtime', { method: 'POST', json: true,
+      body: JSON.stringify({ enabled, dirs }) });
+    avRtDirty = false;
+    avRtFillForm(r.settings);
+    const warn = (r.settings && r.settings.warnings) || [];
+    setMsg('av-rt-msg', (r.hint || '已保存') + (warn.length ? '；注意：' + warn.join('；') : ''),
+      warn.length ? 'warn' : 'ok');
+    await loadAV();
+  } catch (e) {
+    setMsg('av-rt-msg', '保存失败：' + e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 function renderAVEngines(r) {
   const eng = r.engines || {};
@@ -3983,6 +4049,7 @@ async function loadAV() {
   el.className = h.state === 'ready' ? 'ok' : (h.state === 'clamd_down' ? 'warn' : 'bad');
   renderAVHealth(r);
   renderAVEngines(r);
+  avRtFillForm({ enabled: (r.realtime || {}).enabled, dirs: r.realtime_dirs_configured || [] });
   if (r.install_running) watchAVInstall(r.install_running);
   // 刷新页面时接续 LMD 签名更新任务的轮询。
   if (r.lmd_running) watchAVLMD(r.lmd_running);

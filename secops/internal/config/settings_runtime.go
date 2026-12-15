@@ -89,6 +89,15 @@ type ScanWatchSettings struct {
 	ReadGzip        *bool     `json:"read_gzip,omitempty"`
 }
 
+// RealtimeSettings 是文件实时监控（inotify）的覆盖项。
+//
+// 与扫描计划同一层：只改"secopsd 用哪个开关、监控哪些目录"，
+// 由 av.WatchRealtime 的 supervisor 轮询后热启停 inotifywait，不需要重启服务。
+type RealtimeSettings struct {
+	Enabled *bool     `json:"enabled,omitempty"`
+	Dirs    *[]string `json:"dirs,omitempty"`
+}
+
 // RuntimeSettings 是 runtime-settings.json 的内容。
 type RuntimeSettings struct {
 	Version   int               `json:"version"`
@@ -97,6 +106,7 @@ type RuntimeSettings struct {
 	Geo       GeoSettings       `json:"geo"`
 	AI        AISettings        `json:"ai"`
 	ScanWatch ScanWatchSettings `json:"scanwatch"`
+	Realtime  RealtimeSettings  `json:"realtime"`
 }
 
 // RuntimeSettingsPath 返回运行期设置文件路径（放在数据目录，0600）。
@@ -316,6 +326,14 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if sw.ReadGzip != nil {
 		c.ScanWatch.ReadGzip = *sw.ReadGzip
+	}
+
+	// 实时监控：开关与目录都能热改，av.WatchRealtime 的 supervisor 轮询本结构。
+	if r.Realtime.Enabled != nil {
+		c.AV.RealtimeEnabled = *r.Realtime.Enabled
+	}
+	if r.Realtime.Dirs != nil {
+		c.AV.RealtimeDirs = append([]string(nil), (*r.Realtime.Dirs)...)
 	}
 	return nil
 }

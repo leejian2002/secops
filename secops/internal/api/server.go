@@ -190,6 +190,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/av/quarantine", s.auth(s.handleQuarantine))
 	mux.HandleFunc("/api/v1/av/quarantine/restore", s.auth(s.handleQuarantineRestore))
 	mux.HandleFunc("/api/v1/av/quarantine/purge", s.auth(s.handleQuarantinePurge))
+	mux.HandleFunc("/api/v1/av/realtime", s.auth(s.handleAVRealtime))
 	mux.HandleFunc("/api/v1/f2b/status", s.auth(s.handleF2BStatus))
 	mux.HandleFunc("/api/v1/f2b/jail", s.auth(s.handleF2BJail))
 	mux.HandleFunc("/api/v1/f2b/unban", s.auth(s.handleF2BUnban))
