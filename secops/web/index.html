@@ -960,13 +960,26 @@ async function loadStatus() {
   const st = await api('/api/v1/status');
   const b = st.backend || {};
   $('backend').textContent = '后端：' + (b.kind || '未就绪') + ' / 管理器 ' + (b.manager || '-');
-  const notes = (b.notes || []).join('；') || '无';
+  // 防火墙按发行版家族只展示一项（debian→ufw，rhel/fedora/suse→firewalld），
+  // 三态分开写：未安装 / 已安装未运行 / 运行中；非默认家族的防火墙真在跑时单独提一行。
+  const FW_TEXT = { missing: '未安装', stopped: '已安装未运行', running: '运行中' };
+  const FW_CLASS = { missing: '', stopped: 'warn', running: 'ok' };
   const rows = [
     ['防火墙后端', (b.kind || '未检测到 nft/ipset'), b.kind ? 'ok' : 'bad'],
     ['管理器', b.manager || '-'],
-    ['ufw / firewalld', `${b.ufw_active ? '启用' : '未启用'} / ${b.firewalld_active ? '启用' : '未启用'}`],
-    ['告警', notes, notes === '无' ? '' : 'warn'],
   ];
+  if (b.family || b.distro_name) {
+    rows.push(['发行版', `${b.distro_name || b.distro_id || '-'}（家族 ${b.family || '未知'}）`]);
+  }
+  const fwState = b.primary ? b[b.primary] : null;
+  if (fwState) {
+    rows.push([b.primary, FW_TEXT[fwState.state] || fwState.state, FW_CLASS[fwState.state] || '']);
+  }
+  const notes = (b.notes || []).join('；') || '无';
+  rows.push(['告警', notes, notes === '无' ? '' : 'warn']);
+  if (b.firewall_conflict) {
+    rows.push(['防火墙冲突', b.firewall_conflict, 'warn']);
+  }
   // 容器行：0.0.0.0 发布端口由 Docker 的 DNAT 直接放行，input 链管不到 —— 必须标红
   const dk = st.docker;
   if (dk) {
