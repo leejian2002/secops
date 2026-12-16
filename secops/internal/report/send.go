@@ -17,6 +17,7 @@ import (
 	"net/smtp"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -349,9 +350,17 @@ func SendWebhook(cfg *config.Config, url string, d Delivery) error {
 	return nil
 }
 
-// PruneArchives 按保留天数清理归档（keepDays<=0 表示不清理）。
-func PruneArchives(dir string, keepDays int, now time.Time) (int, error) {
-	if keepDays <= 0 {
+// ReportKeep 是每类报告（日报/周报/月报）各保留的最近归档份数。
+const ReportKeep = 36
+
+// PruneArchives 按"每类报告各保留最近 keep 份"清理归档（keep<=0 表示不清理）。
+//
+// 归档文件名为 <kind>-<safeName(window.Key)>.md（如 daily-2026-12-15.md）。
+// 按文件名前缀（daily-/weekly-/monthly-）分组，每组按修改时间倒序，保留最近
+// keep 份，删除更早的。相比按天数清理，按份数能保证"日报永远有最近 36 份可查"，
+// 不受窗口长度变化影响。
+func PruneArchives(dir string, keep int, now time.Time) (int, error) {
+	if keep <= 0 {
 		return 0, nil
 	}
 	entries, err := os.ReadDir(dir)
@@ -361,8 +370,8 @@ func PruneArchives(dir string, keepDays int, now time.Time) (int, error) {
 		}
 		return 0, err
 	}
-	cut := now.AddDate(0, 0, -keepDays)
-	n := 0
+	// 按 kind 前缀分组，记录每个 .md 的 ModTime。
+	groups := map[string][]os.FileInfo{}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 			continue
@@ -371,8 +380,22 @@ func PruneArchives(dir string, keepDays int, now time.Time) (int, error) {
 		if err != nil {
 			continue
 		}
-		if fi.ModTime().Before(cut) {
-			if os.Remove(filepath.Join(dir, e.Name())) == nil {
+		// 文件名形如 daily-2026-12-15.md，取第一个 "-" 之前的部分作为 kind。
+		idx := strings.Index(e.Name(), "-")
+		if idx <= 0 {
+			continue
+		}
+		kind := e.Name()[:idx]
+		groups[kind] = append(groups[kind], fi)
+	}
+	n := 0
+	for _, list := range groups {
+		sort.SliceStable(list, func(i, j int) bool {
+			return list[i].ModTime().After(list[j].ModTime())
+		})
+		for i := keep; i < len(list); i++ {
+			name := list[i].Name()
+			if os.Remove(filepath.Join(dir, name)) == nil {
 				n++
 			}
 		}

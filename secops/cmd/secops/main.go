@@ -1478,10 +1478,10 @@ func cmdDaemon(args []string) int {
 	if b.cfg.Suggest.Enabled {
 		go suggest.Watch(b.cfg, b.p, time.Duration(b.cfg.Suggest.ScanSeconds)*time.Second, nil)
 	}
-	// 报告调度：每 30 秒检查一次有没有到点没发的日报/周报/月报
-	if b.cfg.Report.Enabled {
-		go report.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
-	}
+	// 报告调度：每 30 秒检查一次有没有到点没发的日报/周报/月报。
+	// 与 av.Watch / scanwatch.Watch 一致：始终启动，由逐类 Schedule.Enabled 决定是否真正触发，
+	// 避免"Web 上设置了日报但 cfg.Report.Enabled=false 导致整条调度链不启动、收不到报告"。
+	go report.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)
 	// 病毒扫描调度：全盘（默认周日 03:00）+ 增量（默认 10 分钟）。
 	// 计划可在管理台随时改，所以始终启动调度器（未启用时每轮空转一次）。
 	go av.Watch(b.cfg, b.p, b.lg, 30*time.Second, nil)

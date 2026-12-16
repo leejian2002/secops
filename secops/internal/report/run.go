@@ -67,11 +67,10 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 		return res, err
 	}
 	sched := plan.Get(k)
-	if !o.DryRun && !o.Force && !cfg.Report.Enabled {
-		res.Skipped = true
-		res.SkipReason = "report.enabled=false（配置里关闭了报告功能）"
-		return res, nil
-	}
+	// 全局开关 cfg.Report.Enabled 不再作为运行门控：定时调度由 Watch 按逐类
+	// Schedule.Enabled 决定是否触发，手动触发（web/cli）是用户明确意图。
+	// 之前这里用全局开关直接跳过，导致"Web 上设置了日报但 config.json 里
+	// report.enabled=false"时整条链路不发，邮件/webhook 都收不到。
 
 	trig := o.TriggerAt
 	if trig.IsZero() {
@@ -187,8 +186,8 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 		})
 	}
 
-	// 5) 归档清理（失败不致命）
-	if n, err := PruneArchives(dir, cfg.Report.KeepDays, o.Now); err == nil && n > 0 {
+	// 5) 归档清理（失败不致命）：每类报告各保留最近 ReportKeep 份。
+	if n, err := PruneArchives(dir, ReportKeep, o.Now); err == nil && n > 0 {
 		fmt.Fprintf(os.Stderr, "已清理 %d 份过期报告归档\n", n)
 	}
 	res.Took = time.Since(start).Round(time.Millisecond).String()
@@ -281,9 +280,6 @@ func listArchives(dir string, limit int) []ArchiveInfo {
 func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, every time.Duration, stop <-chan struct{}) {
 	if every <= 0 {
 		every = 30 * time.Second
-	}
-	if !cfg.Report.Enabled {
-		return
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()

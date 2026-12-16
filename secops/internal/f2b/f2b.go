@@ -751,6 +751,38 @@ func RecentBans(path string, limit int) ([]BanEvent, error) {
 	return out, nil
 }
 
+// BansInWindow 统计 [start, end) 时间窗口内的封禁事件：封禁次数与去重 IP 数。
+//
+// IP 已脱敏（与 RecentBans 一致），避免把内网地址带进报告。
+// 封禁事件只来自 fail2ban.log（f2b 不写审计），所以报告里的"拦截了多少 IP 的多少次
+// 攻击"必须走这里，不能从 audit.jsonl 数。
+func BansInWindow(path string, start, end time.Time) (total int, uniqueIPs int, err error) {
+	if path == "" {
+		path = DefaultLogPath
+	}
+	b, err := tailBytes(path, 1<<20)
+	if err != nil {
+		return 0, 0, err
+	}
+	seen := map[string]struct{}{}
+	for _, line := range strings.Split(string(b), "\n") {
+		m := banLineRe.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		ts, perr := time.Parse("2006-01-02 15:04:05", m[1])
+		if perr != nil {
+			continue
+		}
+		if ts.Before(start) || !ts.Before(end) {
+			continue
+		}
+		total++
+		seen[MaskIP(m[3])] = struct{}{}
+	}
+	return total, len(seen), nil
+}
+
 // MaskIP 把 IP 脱敏成"网段可见、主机不可见"的形式。
 func MaskIP(ip string) string {
 	p := net.ParseIP(strings.TrimSpace(ip))

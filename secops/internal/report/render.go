@@ -104,7 +104,30 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 	row("隔离区", fmt.Sprintf("%d 文件 / %s", s.Quar.Files, humanBytes(s.Quar.Bytes)), "目录扫描")
 	b.WriteString("\n")
 
-	// 3) 防火墙细节
+	// 3) 安全工作统计
+	b.WriteString("## 安全工作统计\n\n")
+	sec := s.SecStat
+	if sec.Bans == 0 && sec.ScanDetects == 0 && sec.CrawlerDetects == 0 &&
+		sec.AVScans == 0 && sec.AVDetects == 0 && sec.IntelSyncs == 0 {
+		b.WriteString("本窗口没有记录到安全工作事件（拦截、扫描、发现、情报同步均为 0）。\n\n")
+	} else {
+		b.WriteString("| 事项 | 次数 | 去重 IP | 口径 |\n|---|---|---|---|\n")
+		row := func(k, v, ips, src string) {
+			b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n", k, v, ips, src))
+		}
+		row("拦截攻击（fail2ban 封禁）", fmt.Sprintf("%d 次", sec.Bans), fmt.Sprintf("%d 个", sec.BanIPs), "fail2ban.log 封禁事件")
+		row("可疑扫描", fmt.Sprintf("%d 次", sec.ScanDetects), fmt.Sprintf("%d 个", sec.ScanIPs), "scanwatch 审计（kind=scan）")
+		row("恶意爬虫/节奏异常", fmt.Sprintf("%d 次", sec.CrawlerDetects), fmt.Sprintf("%d 个", sec.CrawlerIPs), "scanwatch 审计（kind=rhythm）")
+		row("防病毒扫描", fmt.Sprintf("%d 轮", sec.AVScans), "-", "av.scan 审计")
+		row("防病毒发现问题", fmt.Sprintf("%d 次", sec.AVDetects), "-", "av.detect 审计")
+		row("情报同步", fmt.Sprintf("%d 轮", sec.IntelSyncs), "-", "intel.sync 审计")
+		if sec.BanErr != "" {
+			b.WriteString("\n- **封禁统计读取异常**：" + sec.BanErr + "\n")
+		}
+		b.WriteString("\n")
+	}
+
+	// 4) 防火墙细节
 	if s.FW.NftBin != "" {
 		b.WriteString("## 防火墙\n\n")
 		b.WriteString(fmt.Sprintf("- 后端：%s（管理器 %s）；secops 只维护自己的 `inet %s`，不接管默认策略。\n",
@@ -129,7 +152,7 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 		}
 	}
 
-	// 4) 策略规模
+	// 5) 策略规模
 	b.WriteString("## 策略规模（只出计数，不出地址）\n\n")
 	if !s.Policy.BasePresent {
 		b.WriteString("- " + strings.Join(s.Policy.Notes, "；") + "\n\n")
@@ -149,7 +172,7 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 		b.WriteString("\n")
 	}
 
-	// 5) 容器与网桥
+	// 6) 容器与网桥
 	if s.Docker.Installed {
 		b.WriteString("## 容器与网桥\n\n")
 		b.WriteString(fmt.Sprintf("- docker：可达 %v / 版本 %s / 网桥 %d / CNI %d / host 网络容器 %d\n",
@@ -166,7 +189,7 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 		b.WriteString("\n")
 	}
 
-	// 6) 待确认建议
+	// 7) 待确认建议
 	if s.Suggest.ByKind != nil && len(s.Suggest.ByKind) > 0 {
 		b.WriteString("## 待确认建议\n\n")
 		var kinds []string
@@ -184,7 +207,7 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 		b.WriteString("\n")
 	}
 
-	// 7) 审计
+	// 8) 审计
 	b.WriteString("## 审计\n\n")
 	b.WriteString(fmt.Sprintf("- 窗口内事件 %d 条，失败 %d 条；链校验：%s\n", s.Audit.InWindow, s.Audit.Failures, auditLine(s.Audit)))
 	if len(s.Audit.ByAction) > 0 {
@@ -205,7 +228,7 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 	}
 	b.WriteString("\n")
 
-	// 8) 需要处理（完整列表）
+	// 9) 需要处理（完整列表）
 	if len(s.Findings) > 0 {
 		b.WriteString("## 需要处理\n\n")
 		b.WriteString("| 级别 | 事项 | 说明 |\n|---|---|---|\n")
@@ -215,7 +238,7 @@ func Markdown(s Snapshot, sched Schedule, o RenderOpts) string {
 		b.WriteString("\n")
 	}
 
-	// 9) 口径
+	// 10) 口径
 	b.WriteString("## 口径与未覆盖\n\n")
 	for _, g := range s.Gaps {
 		b.WriteString("- " + g + "\n")

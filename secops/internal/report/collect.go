@@ -20,6 +20,7 @@ import (
 	"secops/internal/audit"
 	"secops/internal/config"
 	"secops/internal/docker"
+	"secops/internal/f2b"
 	"secops/internal/fw"
 	"secops/internal/policy"
 	"secops/internal/suggest"
@@ -37,6 +38,7 @@ type Snapshot struct {
 	Suggest     SuggestStat
 	Docker      DockerStat
 	Audit       AuditStat
+	SecStat     SecStat
 	Quar        QuarStat
 	Intel       IntelStat
 	Findings    []Finding `json:"findings"`
@@ -139,6 +141,34 @@ type IntelStat struct {
 	Enabled int `json:"enabled"`
 }
 
+// SecStat 是窗口内安全工作的统计：拦截、扫描、发现、情报同步等。
+//
+// 数据来源分两路：
+//   - 拦截（封禁）来自 fail2ban.log（封禁事件不写审计，必须从日志数）；
+//   - 可疑扫描/爬虫、防病毒扫描、发现问题、情报同步来自 audit.jsonl 的
+//     scanwatch.detect / av.scan / av.detect / intel.sync 动作。
+type SecStat struct {
+	// 拦截（fail2ban 封禁）
+	Bans   int    `json:"bans"`   // 窗口内封禁事件次数
+	BanIPs int    `json:"ban_ips"` // 窗口内被封禁的去重 IP 数
+	BanErr string `json:"ban_err,omitempty"`
+
+	// 可疑扫描（scanwatch kind=scan）
+	ScanDetects int `json:"scan_detects"`
+	ScanIPs     int `json:"scan_ips"`
+
+	// 恶意爬虫/节奏异常（scanwatch kind=rhythm）
+	CrawlerDetects int `json:"crawler_detects"`
+	CrawlerIPs     int `json:"crawler_ips"`
+
+	// 防病毒
+	AVScans   int `json:"av_scans"`   // 扫描轮数
+	AVDetects int `json:"av_detects"` // 发现问题次数
+
+	// 情报同步
+	IntelSyncs int `json:"intel_syncs"`
+}
+
 // Finding 是一条"看到就该处理"的结论。Level: high|medium|low。
 type Finding struct {
 	Level  string `json:"level"`
@@ -154,7 +184,14 @@ func Collect(cfg *config.Config, paths config.Paths, k Kind, w Window, now time.
 	s.Policy = collectPolicy(cfg, paths)
 	s.Suggest = collectSuggest(cfg, paths, includeNames)
 	s.Docker = collectDocker(paths, includeNames)
-	s.Audit = collectAudit(paths, w, now)
+	s.Audit = collectAudit(paths, w, now, &s.SecStat)
+	// 拦截统计来自 fail2ban.log（封禁事件不写审计，必须从日志数）。
+	if total, ips, err := f2b.BansInWindow(cfg.F2B.LogPath, w.Start, w.End); err != nil {
+		s.SecStat.BanErr = err.Error()
+	} else {
+		s.SecStat.Bans = total
+		s.SecStat.BanIPs = ips
+	}
 	s.Quar = collectQuar(cfg)
 	s.Intel = IntelStat{Feeds: len(cfg.Intel.Feeds)}
 	for _, f := range cfg.Intel.Feeds {
@@ -397,8 +434,10 @@ func anonymize(in []string, prefix string) []string {
 	return out
 }
 
-func collectAudit(paths config.Paths, w Window, now time.Time) AuditStat {
+func collectAudit(paths config.Paths, w Window, now time.Time, sec *SecStat) AuditStat {
 	as := AuditStat{ByAction: map[string]int{}}
+	secScanIPs := map[string]struct{}{}
+	secCrawlerIPs := map[string]struct{}{}
 	if _, err := os.Stat(paths.AuditPath); err != nil {
 		if os.IsNotExist(err) {
 			// 没有审计日志 ≠ 审计链断裂：新机器或从未做过变更时它本来就不存在。
@@ -432,6 +471,8 @@ func collectAudit(paths config.Paths, w Window, now time.Time) AuditStat {
 			TS     string `json:"ts"`
 			Action string `json:"action"`
 			Result string `json:"result"`
+			Target string `json:"target"`
+			Detail string `json:"detail"`
 		}
 		if json.Unmarshal([]byte(line), &e) != nil {
 			continue
@@ -459,7 +500,34 @@ func collectAudit(paths config.Paths, w Window, now time.Time) AuditStat {
 		case strings.HasPrefix(e.Action, "fw.rollback"):
 			as.Rollback++
 		}
+		// 安全工作统计：scanwatch.detect 按 detail.kind 区分可疑扫描(scan)与
+		// 恶意爬虫/节奏异常(rhythm)；target 字段是脱敏 IP，用于去重。
+		if e.Action == "scanwatch.detect" && e.Target != "" {
+			var det struct {
+				Kind string `json:"kind"`
+			}
+			if json.Unmarshal([]byte(e.Detail), &det) == nil {
+				if det.Kind == "rhythm" {
+					sec.CrawlerDetects++
+					secCrawlerIPs[e.Target] = struct{}{}
+				} else {
+					sec.ScanDetects++
+					secScanIPs[e.Target] = struct{}{}
+				}
+			}
+		} else {
+			switch e.Action {
+			case "av.scan":
+				sec.AVScans++
+			case "av.detect":
+				sec.AVDetects++
+			case "intel.sync":
+				sec.IntelSyncs++
+			}
+		}
 	}
+	sec.ScanIPs = len(secScanIPs)
+	sec.CrawlerIPs = len(secCrawlerIPs)
 	return as
 }
 
