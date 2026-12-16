@@ -142,6 +142,7 @@ type auditQueryResp struct {
 	Returned  int               `json:"returned"`
 	Offset    int               `json:"offset"`
 	Limit     int               `json:"limit"`
+	Order     string            `json:"order"`
 	Truncated bool              `json:"truncated"`
 	Entries   []json.RawMessage `json:"entries"`
 	Filters   map[string]string `json:"filters"`
@@ -171,21 +172,35 @@ func (s *Server) handleAuditQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entries := []json.RawMessage{}
-	idx := 0
+	// 审计文件按时间正序追加。倒序返回时，保留最后 offset+limit 条命中记录，
+	// 扫描结束后反转再切片，即可得到「最新在前、offset 从最新开始计数」的分页。
+	win := make([]json.RawMessage, 0, offset+limit)
 	total, truncated, err := scanAudit(s.Paths.AuditPath, f, 0, auditQueryMaxLines, func(e audit.Entry, raw string) error {
-		if idx >= offset && len(entries) < limit {
-			entries = append(entries, json.RawMessage(raw))
+		win = append(win, json.RawMessage(raw))
+		if len(win) > offset+limit {
+			win = win[1:]
 		}
-		idx++
 		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "读取审计失败: "+err.Error())
 		return
 	}
+	// 反转窗口：最新的排最前
+	for i, j := 0, len(win)-1; i < j; i, j = i+1, j-1 {
+		win[i], win[j] = win[j], win[i]
+	}
+	// 跳过 offset 后取 limit 条
+	if offset < len(win) {
+		end := offset + limit
+		if end > len(win) {
+			end = len(win)
+		}
+		entries = append(entries, win[offset:end]...)
+	}
 	resp := auditQueryResp{
 		Total: total, Returned: len(entries), Offset: offset, Limit: limit,
-		Truncated: truncated, Entries: entries,
+		Order: "desc", Truncated: truncated, Entries: entries,
 		Filters: map[string]string{
 			"action": f.Action, "actor": f.Actor, "result": f.Result, "q": f.Q,
 			"since": r.URL.Query().Get("since"), "until": r.URL.Query().Get("until"),

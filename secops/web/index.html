@@ -969,9 +969,11 @@ ignoreregex ="></textarea>
     </div>
     <div id="audittable" style="margin-top:10px;color:var(--muted)">（未加载）</div>
     <div class="row">
+      <button id="auditfirst">首页</button>
       <button id="auditprev">上一页</button>
-      <button id="auditnext">下一页</button>
       <span id="auditpage" class="msg"></span>
+      <button id="auditnext">下一页</button>
+      <button id="auditlast">末页</button>
     </div>
     <p style="color:var(--muted);margin:10px 0 0">
       审计是追加写 + 哈希链，任何一条被改动都会让后续校验失败。导出会把“谁在什么时候导出了审计”本身记进链里。
@@ -1326,11 +1328,14 @@ async function loadAudit(reset) {
     ? '审计行数过多已截断，请用动作/关键字收窄'
     : '匹配 ' + r.total + ' 条';
   $('auditmsg').className = 'msg ' + (r.truncated ? 'bad' : '');
+  // 倒序：第 1 页是最新一页，越往后越旧
   const from = r.total ? auditPage.offset + 1 : 0;
   const to = auditPage.offset + r.returned;
-  $('auditpage').textContent = '第 ' + from + '–' + to + ' 条 / 共 ' + r.total + ' 条';
+  $('auditpage').textContent = '第 ' + from + '–' + to + ' 条 / 共 ' + r.total + ' 条（时间倒序）';
+  $('auditfirst').disabled = auditPage.offset === 0;
   $('auditprev').disabled = auditPage.offset === 0;
   $('auditnext').disabled = auditPage.offset + r.returned >= auditPage.total;
+  $('auditlast').disabled = auditPage.offset + r.returned >= auditPage.total;
 }
 
 async function exportAudit(format) {
@@ -5311,9 +5316,18 @@ $('auditprev').onclick = () => {
   auditPage.offset = Math.max(0, auditPage.offset - auditPage.limit);
   loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
 };
+$('auditfirst').onclick = () => {
+  auditPage.offset = 0;
+  loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
+};
 $('auditnext').onclick = () => {
   if (auditPage.offset + auditPage.limit >= auditPage.total) return;
   auditPage.offset += auditPage.limit;
+  loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
+};
+$('auditlast').onclick = () => {
+  if (auditPage.offset + auditPage.limit >= auditPage.total) return;
+  auditPage.offset = Math.max(0, (Math.ceil(auditPage.total / auditPage.limit) - 1) * auditPage.limit);
   loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
 };
 $('auditverify').onclick = async () => {
