@@ -117,14 +117,18 @@ func usage() {
                                 单次扫描并处置；命中后按配置即时告警
   av list | av restore ID [--force] | av purge ID --yes
   f2b list | f2b status | f2b render NAME [--out F]\n  f2b filter --all --dir /etc/fail2ban/filter.d | f2b dryrun --log L --filter F\n  f2b unban <jail> <ip> --yes
+  f2b jail <模板名> --enable|--disable [--no-reload]
+                                按内置模板写 jail.d（安装脚本用它打开默认开启的蜜罐规则；
+                                日志不存在时跳过，避免 fail2ban 因 logpath 缺失起不来）
   scanwatch status | scanwatch list [-n N]
                                 常驻识别（secopsd 内）的运行态与近期可疑 IP；
                                 与 daemon 共用 scanwatch-*.json，不另存一份状态
   scanwatch [--log L] [--follow] [--rdns]
                                 手工回放 access log 识别疑似扫描/机器节奏（只输出事件，不封禁）
-  nginx-log [--dry-run] [--no-reload]
-                                让 nginx 产出 access.secops.log（安装脚本自动调用，幂等，
-                                没有 nginx 就跳过；改前备份，nginx -t 通过才 reload）
+  nginx-log [--dry-run] [--no-reload] [--no-trap]
+                                让 nginx 产出 access.secops.log 与蜜罐日志 secops-trap.log
+                                （安装脚本自动调用，幂等，没有 nginx 就跳过；改前备份，
+                                nginx -t 通过才 reload；同时铺 logrotate 片段）
   rdns <ip> [--ua UA]           爬虫 rDNS 正反查（verified/mismatch/unknown）
   ai draft --log-source S --log F [--hint T] [--lines N]
                                 生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）
@@ -1148,7 +1152,7 @@ func takeFlagAndPositional(fs *flag.FlagSet, args []string) (string, []string, e
 
 func cmdF2B(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: secops f2b list|status|render|filter|dryrun|unban")
+		fmt.Fprintln(os.Stderr, "用法: secops f2b list|status|render|filter|dryrun|unban|jail")
 		return 2
 	}
 	switch args[0] {
@@ -1166,6 +1170,8 @@ func cmdF2B(args []string) int {
 		return 0
 	case "filter":
 		return f2bFilter(args[1:])
+	case "jail":
+		return f2bJailCmd(args[1:])
 	case "dryrun":
 		return f2bDryRun(args[1:])
 	case "unban":

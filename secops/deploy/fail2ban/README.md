@@ -15,7 +15,7 @@
 | postfix-sasl | 邮件认证失败 | **filter=postfix + mode=auth**（上游已下线独立 `postfix-sasl.conf`） |
 | mysql-auth | 数据库口令爆破 | 需 mysql 错误日志 |
 | **nginx-secops-scan** | 漏扫路径/扩展名指纹（`.env`/`.git/HEAD`/`actuator`/`phpmyadmin`/`.sql`/`.bak`/`.zip`…） | 自建 filter；只匹配 4xx/5xx，maxretry 6 / findtime 5m / bantime 24h |
-| **nginx-secops-trap** | 蜜罐禁区（`/secops-trap/`） | 自建 filter；**maxretry=1**、bantime 30 天、单独日志 `secops-trap.log`，零误报 |
+| **nginx-secops-trap** | 蜜罐禁区（`/secops-trap/`、`/.secops-canary`） | 自建 filter；**maxretry=1**、bantime 30 天、单独日志 `secops-trap.log`，零误报；**默认开启**（访问一次即封一个月，停用见下） |
 | **nginx-secops-badbot** | 扫描器 UA（sqlmap/nuclei/xray/acunetix…） | 自建 filter；UA 可伪造，只做短封 1h（降噪）；`python-requests`/`Go-http-client` 只观测不封 |
 
 三个 `nginx-secops-*` 是**自建 filter**（上游没有），必须先生成定义文件：
@@ -31,8 +31,35 @@ secops f2b render --out /etc/fail2ban/jail.d/nginx-secops-trap.local nginx-secop
 依赖前提（不满足则正则全部失效）：
 - nginx 使用 `deploy/nginx/secops-anti-scan.conf` 里的 `log_format secops`，日志路径
   `/var/log/nginx/access.secops.log` 与蜜罐专用 `/var/log/nginx/secops-trap.log`；
-- 蜜罐 `location` 与该 `log_format` 同时生效；
-- 三条规则默认 `enabled=false`，先 `dryrun` + 影子期再开。
+- 蜜罐 `location` 与该 `log_format` 同时生效——两者都已由 `sudo secops nginx-log`
+  （install.sh 第 7.1 步）自动接入，并顺带预建 `secops-trap.log`、铺 `/etc/logrotate.d/secops-nginx`；
+- 三条规则里 `nginx-secops-scan` / `nginx-secops-badbot` 默认 `enabled=false`，
+  先 `dryrun` + 影子期再开；`nginx-secops-trap` **默认 `enabled=true`**。
+
+### 蜜罐规则默认开启（2026-12-16）
+
+蜜罐路径正常用户与善意爬虫都不该访问，所以装完就守住，代价要写在前面：
+
+- `maxretry=1`：访问一次就计数；
+- `bantime=2592000`（30 天）：封一次就是一个月，落在 fail2ban 的 nft 表 `f2b-*`；
+- 默认开启意味着**误点链接的自己人、不读 robots.txt 的善意爬虫、预览机器人**
+  都会吃满一个月的封禁；
+- 只想观察不封：管理台给该 jail 勾「影子期」（`banaction=dummy`）。
+
+停用 / 再开启（一条命令，立即改 fail2ban 状态）：
+
+```bash
+sudo secops f2b jail nginx-secops-trap --disable   # 停用
+sudo secops f2b jail nginx-secops-trap --enable    # 再开启
+```
+
+install.sh 第 7.2 步会在 `/etc/fail2ban` 存在时自动执行 `--enable`。该命令先检查
+`logpath` 是否存在：日志缺失时它会**跳过而不是写入 `enabled=true`**——fail2ban 在
+`logpath` 不存在时会直接启动失败，那比"没启用"严重得多。`--force` 可强行写入。
+
+管理台启用时的回放闸门也据此区分两种情况：有数据却命中 0 条 → 拒绝（规则与日志格式
+不匹配）；日志存在但**一条记录都没有** → 允许启用，但审计记 `verified=false`、返回里带
+明确警告（默认开启的蜜罐日志天生是空的，不能要求人工先造流量）。
 
 已知注意：`wordpress-auth` 依赖发行版自带的同名 filter，Debian/Ubuntu（fail2ban 1.0.2）**没有**
 `filter.d/wordpress-auth.conf`。管理台启用时会明确报"上游 filter 在本机不适用"，并给出三个动作：

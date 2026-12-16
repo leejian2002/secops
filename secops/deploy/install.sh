@@ -292,13 +292,29 @@ fi
 
 # ---------- 7.1 nginx 访问日志（scanwatch / fail2ban 的数据源） ----------
 # access.secops.log 只能由 nginx 的 log_format + access_log 产出；这一步把它接上，
-# 避免"开关开了却没有数据"。只加日志：不改现有 access_log、不加限流/蜜罐；
+# 避免"开关开了却没有数据"。只加日志：不改现有 access_log、不加限流；
+# 同时把蜜罐 location（/secops-trap、/.secops-canary）注入到每个 server { }（location 属
+# server 上下文；只影响这两条路径，不改站点日志策略），并预建 /var/log/nginx/secops-trap.log
+# （fail2ban 的 logpath 不存在会起不来）、铺 /etc/logrotate.d/secops-nginx
+# （轮转后 kill -USR1 让 nginx 重开文件）。
 # 没有 nginx 自动跳过（不装 nginx）；改前备份，nginx -t 通过才 reload，失败自动回滚。
 if [ -n "$PREFIX" ]; then
 	info "演练模式：跳过 nginx 日志接入（未改系统 nginx）"
 elif [ -x "$BIN_DIR/secops" ]; then
 	if ! "$BIN_DIR/secops" nginx-log; then
 		warn "nginx 日志接入未完成（secops 本体已装好）：可修好后重跑 sudo $BIN_DIR/secops nginx-log"
+	fi
+fi
+
+# ---------- 7.2 蜜罐 jail（默认开启） ----------
+# nginx-secops-trap 默认 enabled=true：蜜罐路径正常用户与善意爬虫都不该访问。
+# 代价是"访问一次即封 30 天"，停用：sudo secops f2b jail nginx-secops-trap --disable
+# 前提是 7.1 已经把日志建出来：logpath 不存在时 fail2ban 启动会失败，所以命令里也做了存在性校验。
+if [ -n "$PREFIX" ]; then
+	info "演练模式：跳过 fail2ban 蜜罐 jail"
+elif [ -d /etc/fail2ban ] && [ -x "$BIN_DIR/secops" ]; then
+	if ! "$BIN_DIR/secops" f2b jail nginx-secops-trap --enable; then
+		warn "蜜罐 jail 未启用（其余功能不受影响）：可重跑 sudo $BIN_DIR/secops f2b jail nginx-secops-trap --enable"
 	fi
 fi
 
@@ -313,6 +329,8 @@ say "Web 页面   : $WEB_DIR/index.html"
 say "Web 登录   : http://127.0.0.1:8443/setup （首次打开设置第一个账号）"
 if [ -z "$PREFIX" ]; then
 	say "扫描日志   : /var/log/nginx/access.secops.log（有 nginx 时由本脚本自动接入 log_format + access_log）"
+	say "蜜罐日志   : /var/log/nginx/secops-trap.log（访问 /secops-trap/ 或 /.secops-canary 即写入）"
+	say "蜜罐 jail  : nginx-secops-trap 默认开启，命中 1 次封 30 天；停用 sudo $BIN_DIR/secops f2b jail nginx-secops-trap --disable"
 fi
 if [ "$WITH_SYSTEMD" -eq 1 ]; then
 	say "Web 令牌   : $TOKEN_FILE（0640 root:secops；Bearer 默认关闭，需在 config.json 设 web.bearer_enabled=true）"

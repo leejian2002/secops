@@ -125,3 +125,25 @@ func TestDiagnoseInvalidLogPath(t *testing.T) {
 		t.Errorf("原因应说明需要绝对路径：%q", prob.Reason)
 	}
 }
+
+// TestLogEmpty：空日志是"还没有样本"，与"命中 0 条"必须能区分开
+// （默认开启的蜜罐日志天生就是空的，不能被这条判成规则不匹配）。
+func TestLogEmpty(t *testing.T) {
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.log")
+	if err := os.WriteFile(empty, nil, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if !LogEmpty(slashPath(empty)) {
+		t.Error("0 字节日志应判定为空")
+	}
+	if err := os.WriteFile(empty, []byte("x\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if LogEmpty(slashPath(empty)) {
+		t.Error("有内容时不应判定为空")
+	}
+	if LogEmpty(slashPath(filepath.Join(dir, "nope.log"))) {
+		t.Error("不存在的日志不是空日志（应当是 log_missing）")
+	}
+}

@@ -257,9 +257,12 @@ func Templates() map[string]Params {
 			Port: "http,https", Action: "nftables-multiport", Enabled: false,
 			Desc: "自建：access.secops.log 里漏扫指纹（/.env、/.git/HEAD、/actuator、/swagger-ui、.sql/.bak/.zip 等敏感文件）返回 4xx/5xx → 5 分钟 6 次封 24 小时"},
 		// --- 自建：蜜罐禁区（maxretry=1，零误报，超长封）---
+		// 默认开启：蜜罐路径正常用户与善意爬虫都不该访问，装上就该守住。
+		// 代价是"访问一次即封 30 天"（含误点与爬虫），停用方式见 README
+		// （sudo secops f2b jail nginx-secops-trap --disable）。
 		"nginx-secops-trap": {Name: "nginx-secops-trap", Filter: "nginx-secops-trap",
 			LogPath: "/var/log/nginx/secops-trap.log", MaxRetry: 1, FindTime: 86400, BanTime: 2592000,
-			Port: "http,https", Action: "nftables-multiport", Enabled: false,
+			Port: "http,https", Action: "nftables-multiport", Enabled: true,
 			Desc: "自建：secops-trap.log 里蜜罐禁区被访问（/secops-trap、/.secops-canary；正常用户与善意爬虫都不该碰）→ 命中 1 次即封 30 天"},
 		// --- 自建：伪造/低级 UA（短封，只做降噪）---
 		"nginx-secops-badbot": {Name: "nginx-secops-badbot", Filter: "nginx-secops-badbot",

@@ -107,11 +107,26 @@ func TestScanTemplatesUseBanAction(t *testing.T) {
 		if p.Action != "nftables-multiport" {
 			t.Errorf("%s 的 banaction=%q，应为 nftables-multiport", n, p.Action)
 		}
-		if !p.Enabled {
-			// 默认关闭是刻意的：这三条要先 dryrun + 影子期，不能装完就封
-			if p.Enabled {
-				t.Errorf("%s 不应默认启用", n)
-			}
+		// 蜜罐零误报、日志天生为空，默认就开着；另外两条要先 dryrun + 影子期，默认关。
+		wantEnabled := n == "nginx-secops-trap"
+		if p.Enabled != wantEnabled {
+			t.Errorf("%s 的默认 enabled=%v，应为 %v", n, p.Enabled, wantEnabled)
+		}
+	}
+}
+
+// TestTrapJailRendersEnabled 保证"模板默认开启"与"渲染出来的 jail 一致"：
+// 只看模板不看渲染，会出现"界面显示启用、文件里却是 false"。
+func TestTrapJailRendersEnabled(t *testing.T) {
+	p := Templates()["nginx-secops-trap"]
+	text, err := Render(p, "2026-12-16T00:00:00Z")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	for _, want := range []string{"enabled  = true", "maxretry = 1", "bantime  = 2592000",
+		"logpath  = /var/log/nginx/secops-trap.log", "backend  = polling"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("渲染结果缺少 %q:\n%s", want, text)
 		}
 	}
 }

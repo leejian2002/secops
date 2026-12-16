@@ -13,6 +13,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -333,6 +334,8 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "未找到 fail2ban-client（先安装 fail2ban）")
 		return
 	}
+	// gateNote 记录"这次启用没能通过回放验证"的原因（空日志）。有内容却命中 0 条仍然直接拒绝。
+	gateNote := ""
 	if p.Enabled {
 		// 启用前的硬闸门：在最近一段真实日志上回放，命中 0 条说明规则与日志格式
 		// 根本不匹配（或日志路径写错），上线只会白跑，直接拒绝。
@@ -351,11 +354,18 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 		}
 		if dr.Matched == 0 {
 			prob := f2b.DiagnoseDryRun(p, s.dryRunFilterPath(p, filterText), dr, nil)
-			s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
-				Detail: map[string]any{"enabled": true, "stage": "dryrun", "matched": 0, "missed": dr.Missed,
-					"code": prob.Code, "reason": prob.Reason}})
-			writeErr(w, http.StatusBadRequest, "启用前回放命中 0 条，拒绝启用。\n"+prob.Text())
-			return
+			if !f2b.LogEmpty(p.LogPath) {
+				s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
+					Detail: map[string]any{"enabled": true, "stage": "dryrun", "matched": 0, "missed": dr.Missed,
+						"code": prob.Code, "reason": prob.Reason}})
+				writeErr(w, http.StatusBadRequest, "启用前回放命中 0 条，拒绝启用。\n"+prob.Text())
+				return
+			}
+			// 日志存在但一条记录都没有：没有样本可回放，这是"未验证"，不是"规则不匹配"。
+			// 默认开启的蜜罐日志天生是空的，不能因此要求人工先造流量；
+			// 但也不当作已验证——审计记 verified=false，返回里带明确警告。
+			gateNote = fmt.Sprintf("日志 %s 还没有任何记录：本次启用未经过回放验证（不是命中 0 条）。"+
+				"请在出现第一条记录后到管理台确认「最近命中」里能看到它", p.LogPath)
 		}
 	}
 
@@ -369,13 +379,21 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if gateNote != "" {
+		res.Warnings = append(res.Warnings, gateNote)
+	}
 	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "ok",
 		Detail: map[string]any{
 			"enabled": p.Enabled, "jail": res.JailPath, "filter": res.FilterPath,
 			"tested": res.Tested, "reloaded": res.Reloaded,
 			"banaction": p.Action, "ignoreip": p.IgnoreIP, "shadow": req.Shadow,
+			"verified": gateNote == "", "verify_note": gateNote,
 		}})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+	out := map[string]any{"ok": true, "result": res}
+	if gateNote != "" {
+		out["warnings"] = res.Warnings
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // dryRunFilterPath 返回回放时实际使用的 filter 文件路径。

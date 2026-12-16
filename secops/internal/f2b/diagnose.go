@@ -266,6 +266,15 @@ func LogReadable(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
+// LogEmpty 判断日志"存在但还没有任何记录"。
+//
+// 这和"回放命中 0 条"是两回事：空日志说明还没有流量，没有可回放的样本，
+// 不能据此判定规则与日志格式不匹配（默认开启的蜜罐日志天生就是空的）。
+func LogEmpty(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir() && st.Size() == 0
+}
+
 // HasNginx 用于管理台提示"本机没有 nginx，nginx 模板不可用"。
 func HasNginx() bool {
 	if st, err := os.Stat(nginxConfDir); err == nil && st.IsDir() {

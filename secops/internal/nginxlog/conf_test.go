@@ -97,8 +97,30 @@ server {
 	if !strings.Contains(string(site.New), "access_log /var/log/nginx/access.log;\n    access_log "+DefaultLogPath+" secops;") {
 		t.Fatalf("新行应紧跟原有 access_log:\n%s", site.New)
 	}
-	if strings.Count(string(site.New), "access_log") != 2 {
+	// 原有 access_log + 我们新增的那行 + 两个 server 的蜜罐 location 各一行 = 4
+	if strings.Count(string(site.New), "access_log") != 4 {
 		t.Fatalf("原有 access_log 不能被删/改:\n%s", site.New)
+	}
+	// 蜜罐 location 属 server 上下文：两个 server 都要有（第二个只继承 http 层日志）
+	if !strings.Contains(string(site.New), "location ~ "+TrapLocationPattern+" {") ||
+		!strings.Contains(string(site.New), "access_log "+DefaultTrapLogPath+" secops;") ||
+		!strings.Contains(string(site.New), "return 404;") {
+		t.Fatalf("应注入蜜罐 location:\n%s", site.New)
+	}
+	if strings.Count(string(site.New), "location ~ "+TrapLocationPattern) != 2 {
+		t.Fatalf("每个 server 应各注入一个蜜罐 location（只继承日志的 server 也要）:\n%s", site.New)
+	}
+	// 第二个 server 没写自己的 access_log：不能给它加 secops 访问日志（会盖掉继承），
+	// 但蜜罐 location 例外（location 属 server 上下文）。
+	if n := strings.Count(string(site.New), "access_log "+DefaultLogPath); n != 1 {
+		t.Fatalf("secops 访问日志只应加一次，实际 %d:\n%s", n, site.New)
+	}
+	// 只继承日志的 server：蜜罐 location 自成一行，原有语句缩进不变
+	if !strings.Contains(string(site.New), "server {\n    location ~ "+TrapLocationPattern+" {") {
+		t.Fatalf("蜜罐 location 应作为 server 的第一条语句且不改原语句缩进:\n%s", site.New)
+	}
+	if !strings.Contains(string(site.New), "\n    listen 8080;") {
+		t.Fatalf("原有 listen 的缩进不能被打乱:\n%s", site.New)
 	}
 }
 
@@ -255,6 +277,108 @@ http {
 		if strings.Contains(w, "log_format") {
 			t.Fatalf("已有等价的 log_format 不应告警: %s", w)
 		}
+	}
+}
+
+// TestPlanTrapLocationIdempotent 覆盖蜜罐 location 的注入与幂等：
+// 首轮注入一次，重复执行不再追加；用户已有等价 location 时直接复用。
+func TestPlanTrapLocationIdempotent(t *testing.T) {
+	confPath := writeTree(t, map[string]string{
+		"nginx.conf": `events {}
+http {
+    include conf.d/*.conf;
+    include sites-enabled/*;
+}
+`,
+		"conf.d/format.conf": `log_format secops '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
+`,
+		"sites-enabled/site.conf": `server {
+    listen 80;
+    access_log /var/log/nginx/access.log;
+}
+`,
+	})
+	changes, info, _ := mustPlan(t, confPath)
+	if info.TrapAdded != 1 || info.TrapReused != 0 || info.TrapServers != 1 {
+		t.Fatalf("首轮应注入 1 个蜜罐 location: %+v", info)
+	}
+	if len(info.TrapFiles) != 1 || filepath.Base(info.TrapFiles[0]) != "site.conf" {
+		t.Fatalf("应记录注入到哪个文件: %v", info.TrapFiles)
+	}
+	for _, c := range changes {
+		if c.Delete {
+			continue
+		}
+		if err := os.WriteFile(c.Path, c.New, 0o644); err != nil {
+			t.Fatalf("模拟落盘失败: %v", err)
+		}
+	}
+
+	again, info2, _ := mustPlan(t, confPath)
+	if len(again) != 0 {
+		t.Fatalf("重复执行不应再有改动，实际 %+v", again)
+	}
+	if info2.TrapReused != 1 || info2.TrapAdded != 0 {
+		t.Fatalf("第二轮应复用已有 location: %+v", info2)
+	}
+}
+
+// TestPlanReusesUserTrapLocation 覆盖"用户自己写了等价蜜罐 location"：
+// 不重复注入（重复 location 会让 nginx -t 直接报 duplicate location）。
+func TestPlanReusesUserTrapLocation(t *testing.T) {
+	confPath := writeTree(t, map[string]string{
+		"nginx.conf": `events {}
+http {
+    include conf.d/*.conf;
+    include sites-enabled/*;
+}
+`,
+		"conf.d/format.conf": `log_format secops '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
+`,
+		"sites-enabled/site.conf": `server {
+    listen 80;
+    access_log /var/log/nginx/access.log;
+    location = /secops-trap { return 404; }
+}
+`,
+	})
+	changes, info, _ := mustPlan(t, confPath)
+	if info.TrapAdded != 0 || info.TrapReused != 1 {
+		t.Fatalf("已有等价 location 应复用: %+v", info)
+	}
+	site := findChange(changes, "site.conf")
+	if site != nil && strings.Contains(string(site.New), DefaultTrapLogPath) {
+		t.Fatalf("不应重复注入蜜罐 location:\n%s", site.New)
+	}
+}
+
+// TestPlanNoTrap 覆盖 --no-trap：只接访问日志，不动蜜罐。
+func TestPlanNoTrap(t *testing.T) {
+	confPath := writeTree(t, map[string]string{
+		"nginx.conf": `events {}
+http {
+    include conf.d/*.conf;
+    include sites-enabled/*;
+}
+`,
+		"conf.d/format.conf": `log_format secops '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" rt=$request_time urt=$upstream_response_time';
+`,
+		"sites-enabled/site.conf": `server {
+    listen 80;
+    access_log /var/log/nginx/access.log;
+}
+`,
+	})
+	l, err := analyzeLayout(confPath, DefaultLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := planChanges(l, Options{FormatName: DefaultFormatName, NoTrap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.TrapServers != 0 || len(info.TrapFiles) != 0 {
+		t.Fatalf("--no-trap 不应注入: %+v", info)
 	}
 }
 

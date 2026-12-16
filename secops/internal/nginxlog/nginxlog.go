@@ -27,9 +27,15 @@ type Options struct {
 	ConfPath   string // nginx 主配置，默认 /etc/nginx/nginx.conf
 	LogPath    string // secops 日志路径，默认 /var/log/nginx/access.secops.log
 	FormatName string // log_format 名，默认 secops
-	DryRun     bool   // 只算计划，不写文件
-	NoReload   bool   // 只写配置并校验，不 reload
-	NginxBin   string // 测试注入；空=自动探测
+	// TrapLogPath 是蜜罐 location 单独写的日志，默认 /var/log/nginx/secops-trap.log。
+	TrapLogPath string
+	// NoTrap 为 true 时不注入蜜罐 location（只想要访问日志的场景）。
+	NoTrap bool
+	// LogrotateDir 是 logrotate 片段目录，默认 /etc/logrotate.d；置 "-" 表示不写。
+	LogrotateDir string
+	DryRun       bool   // 只算计划，不写文件
+	NoReload     bool   // 只写配置并校验，不 reload
+	NginxBin     string // 测试注入；空=自动探测
 }
 
 func (o Options) withDefaults() Options {
@@ -41,6 +47,12 @@ func (o Options) withDefaults() Options {
 	}
 	if o.FormatName == "" {
 		o.FormatName = DefaultFormatName
+	}
+	if o.TrapLogPath == "" {
+		o.TrapLogPath = DefaultTrapLogPath
+	}
+	if o.LogrotateDir == "" {
+		o.LogrotateDir = DefaultLogrotateDir
 	}
 	return o
 }
@@ -61,12 +73,20 @@ type Result struct {
 	Reloaded       bool     `json:"reloaded"`
 	Warnings       []string `json:"warnings,omitempty"`
 	CheckOutput    string   `json:"check_output,omitempty"`
+
+	// 蜜罐（nginx-secops-trap）相关：location 注入到哪里、日志文件是否已提前建好。
+	TrapLogPath    string   `json:"trap_log_path,omitempty"`
+	TrapLogCreated bool     `json:"trap_log_created"`
+	TrapServers    int      `json:"trap_servers"`
+	TrapFiles      []string `json:"trap_files,omitempty"`
+	LogrotateFile  string   `json:"logrotate_file,omitempty"`
+	LogrotateState string   `json:"logrotate_state,omitempty"` // created|updated|none|skipped
 }
 
 // Apply 探测 nginx、算计划、落盘、校验、reload；失败回滚。
 func Apply(o Options) (Result, error) {
 	o = o.withDefaults()
-	res := Result{Status: "skipped", LogPath: o.LogPath}
+	res := Result{Status: "skipped", LogPath: o.LogPath, TrapLogPath: o.TrapLogPath}
 
 	bin := o.NginxBin
 	if bin == "" {
@@ -101,6 +121,8 @@ func Apply(o Options) (Result, error) {
 	res.FormatExisting = info.FormatExisting
 	res.ServerFiles = info.ServerFiles
 	res.Warnings = info.Warnings
+	res.TrapServers = info.TrapServers
+	res.TrapFiles = info.TrapFiles
 	if err != nil {
 		res.Status = "failed"
 		return res, err
@@ -109,6 +131,9 @@ func Apply(o Options) (Result, error) {
 		res.Status = "unchanged"
 		res.Validated = true
 		res.ConfFileAction = "none"
+		// 重复部署：配置已等价，但日志文件/logrotate 可能被删过，仍要补齐
+		// （fail2ban 的 logpath 不存在会直接启动失败）。
+		ensureArtifacts(o, &res)
 		return res, nil
 	}
 	if o.DryRun {
@@ -131,6 +156,9 @@ func Apply(o Options) (Result, error) {
 		return res, fmt.Errorf("改完 nginx -t 不通过，已回滚到原状：%s", firstLine(out))
 	}
 	res.Validated = true
+	// 配置已验证：先把蜜罐日志文件与 logrotate 片段备好，再 reload。
+	// 顺序很重要——jail 的 logpath 不存在时 fail2ban 启动会失败。
+	ensureArtifacts(o, &res)
 
 	if res.Running && !o.NoReload {
 		if err := nginxReload(bin); err != nil {
@@ -145,6 +173,28 @@ func Apply(o Options) (Result, error) {
 	}
 	res.Status = "applied"
 	return res, nil
+}
+
+// ensureArtifacts 保证"蜜罐日志文件已经存在"和"logrotate 片段在位"。
+//
+// 两件事都必须与配置改动分开做：它们不改 nginx 配置，但日志文件缺失会让
+// fail2ban 起不来（logpath 不存在），因此要在启用 jail 之前就完成。
+func ensureArtifacts(o Options, res *Result) {
+	if res.TrapServers > 0 {
+		created, err := ensureLogFile(o.TrapLogPath)
+		if err != nil {
+			res.Warnings = append(res.Warnings,
+				fmt.Sprintf("蜜罐日志 %s 预建失败：%v（fail2ban 的 nginx-secops-trap 会因 logpath 不存在而启动失败）", o.TrapLogPath, err))
+		} else {
+			res.TrapLogCreated = created
+		}
+	}
+	state, file, err := ensureLogrotate(o.LogrotateDir, o.LogPath, o.TrapLogPath)
+	if err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("logrotate 配置未写入：%v", err))
+		return
+	}
+	res.LogrotateFile, res.LogrotateState = file, state
 }
 
 // ---------- 文件改动 ----------
@@ -278,6 +328,12 @@ func Snippet(logPath, formatName string) string {
 log_format %s '%s';
 access_log %s %s;
 
-# 站点 server { } 内：如果该 server 自己写了 access_log，再加一行让两份日志并行
-# access_log %s %s;`, formatName, LogFormatFields, logPath, formatName, logPath, formatName)
+# 站点 server { } 内：如果该 server 自己写了 access_log，再加这些让两份日志并行
+# access_log %s %s;
+# 蜜罐禁区（命中即 404 并单独记日志；nginx-secops-trap 默认开启，访问一次封 30 天）
+# location ~ %s {
+#     access_log %s %s;
+#     return 404;
+# }`, formatName, LogFormatFields, logPath, formatName, logPath, formatName,
+		TrapLocationPattern, DefaultTrapLogPath, formatName)
 }

@@ -16,6 +16,10 @@ import (
 const (
 	// DefaultLogPath 是 scanwatch 与 fail2ban 模板约定的日志路径。
 	DefaultLogPath = "/var/log/nginx/access.secops.log"
+	// DefaultTrapLogPath 是蜜罐 jail（nginx-secops-trap）单独读的日志路径。
+	DefaultTrapLogPath = "/var/log/nginx/secops-trap.log"
+	// TrapLocationPattern 是蜜罐 location 的匹配串，与 fail2ban filter 的 failregex 一一对应。
+	TrapLocationPattern = `^/(secops-trap|\.secops-canary)`
 	// DefaultFormatName 是 log_format 名（fail2ban 正则按字段顺序写死，改名等于让规则失效）。
 	DefaultFormatName = "secops"
 	// DefaultConfPath 是主流发行版的 nginx 主配置。
@@ -425,6 +429,13 @@ type planInfo struct {
 	FormatWarning  string
 	ServerFiles    []string
 	Warnings       []string
+
+	// 蜜罐 location：注入到每个 server（location 属 server 上下文），
+	// TrapServers = TrapAdded + TrapReused。
+	TrapServers int // 注入后带蜜罐 location 的 server 数
+	TrapAdded   int // 本次新写的 location 数
+	TrapReused  int // 已有等价 location、直接复用的数量
+	TrapFiles   []string
 }
 
 // planChanges 计算"要让 access.secops.log 有数据"所需的全部改动，不落盘。
@@ -504,18 +515,21 @@ func planChanges(l *layout, o Options) ([]fileChange, planInfo, error) {
 		}
 	}
 
-	// server 块：只给"自己已经写了 access_log（不是 off）"的 server 追加，绝不覆盖。
-	type insertion struct {
-		at   int
-		text string
+	// server 块：
+	//   - access_log 只追加给"自己已经写了 access_log（不是 off）"的 server，绝不覆盖；
+	//   - 蜜罐 location 注入到**每个** server（含只继承 http 层日志的站点）：location 属
+	//     server 上下文，且只影响 ^/(secops-trap|\.secops-canary) 这几条路径——它们本来
+	//     就返回 404，把这几条改记到 secops-trap.log 不影响站点主日志。
+	//     不这样做的话，像 Ubuntu 上"server 不写 access_log、全靠 http 层"的站点
+	//     会一个蜜罐 location 都没有，默认开启的 jail 永远收不到数据。
+	//   - server 显式写了 access_log off：跳过，不改变"这台机器不记日志"的策略。
+	trapLog := o.TrapLogPath
+	if trapLog == "" {
+		trapLog = DefaultTrapLogPath
 	}
 	perFile := map[string][]insertion{}
 	for _, s := range l.servers {
-		if len(s.access) == 0 {
-			// 没有自己的 access_log → 继承 http 层（我们已在 http 层追加）；
-			// 此时在 server 层加反而会盖掉原来继承到的 access.log。
-			continue
-		}
+		src := l.src[s.file]
 		hasOur, hasFile := false, false
 		var last *confNode
 		for _, a := range s.access {
@@ -527,22 +541,57 @@ func planChanges(l *layout, o Options) ([]fileChange, planInfo, error) {
 				last = a
 			}
 		}
-		if hasOur {
-			continue
-		}
-		if !hasFile {
+		if len(s.access) > 0 && !hasFile {
 			info.Warnings = append(info.Warnings,
 				fmt.Sprintf("%s 里的 server 只写了 access_log off，跳过（不改变你的日志策略）", s.file))
 			continue
 		}
-		src := l.src[s.file]
-		text := indentAt(src, last.Start) + "access_log " + logPath + " " + formatName + ";\n"
-		at := last.LineEnd
-		if at >= len(src) && !strings.HasSuffix(src, "\n") {
+		var b strings.Builder
+		at := 0
+		indent := ""
+		if len(s.access) == 0 {
+			// 继承 http 层：这里只放蜜罐 location，不追加 access_log（否则会盖掉继承到的日志）。
+			if l.httpOnlyOff {
+				continue
+			}
+			indent = childIndent(src, s.node)
+			if len(s.node.Nodes) > 0 {
+				// 插到第一个子语句所在行的行首：新块自带缩进，原语句的缩进也保持不动。
+				if ls := lineStartOf(src, s.node.Nodes[0].Start); ls > s.node.End {
+					at = ls
+				} else {
+					at = s.node.End
+					b.WriteString("\n")
+				}
+			} else {
+				at = s.node.End
+				b.WriteString("\n")
+			}
+		} else {
+			indent = indentAt(src, last.Start)
+			at = last.LineEnd
+			if !hasOur {
+				b.WriteString(indent + "access_log " + logPath + " " + formatName + ";\n")
+			}
+		}
+		if o.NoTrap {
+			// 显式关闭：不动蜜罐，也不统计。
+		} else if hasTrapLocation(s.node, trapLog) {
+			info.TrapReused++
+		} else {
+			b.WriteString(trapLocationBlock(indent, trapLog, formatName))
+			info.TrapAdded++
+		}
+		if b.Len() == 0 {
+			continue
+		}
+		text := b.String()
+		if len(s.access) > 0 && at >= len(src) && !strings.HasSuffix(src, "\n") {
 			text = "\n" + text
 		}
 		perFile[s.file] = append(perFile[s.file], insertion{at: at, text: text})
 	}
+	info.TrapServers = info.TrapAdded + info.TrapReused
 
 	for file, list := range perFile {
 		sort.Slice(list, func(i, j int) bool { return list[i].at > list[j].at })
@@ -557,12 +606,94 @@ func planChanges(l *layout, o Options) ([]fileChange, planInfo, error) {
 		}
 		changes = append(changes, fileChange{
 			Path: file, Old: []byte(src), New: []byte(out), Existed: true,
-			Note: fmt.Sprintf("追加 %d 处 access_log", len(list)),
+			Note: fmt.Sprintf("追加 %d 处日志配置", len(list)),
 		})
 		info.ServerFiles = append(info.ServerFiles, file)
+		if !o.NoTrap && listHasTrap(perFile[file], trapLog) {
+			info.TrapFiles = append(info.TrapFiles, file)
+		}
 	}
 	sort.Strings(info.ServerFiles)
+	sort.Strings(info.TrapFiles)
 
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes, info, nil
+}
+
+// lineStartOf 返回 pos 所在行的行首偏移。
+func lineStartOf(src string, pos int) int {
+	if pos > len(src) {
+		pos = len(src)
+	}
+	return strings.LastIndexByte(src[:pos], '\n') + 1
+}
+
+// childIndent 取一个块内子语句的缩进（块内还没有子语句时按父缩进 + 4 空格）。
+func childIndent(src string, n *confNode) string {
+	base := indentAt(src, n.Start)
+	if len(n.Nodes) == 0 {
+		return base + "    "
+	}
+	child := n.Nodes[0].Start
+	if strings.Contains(src[n.End:child], "\n") {
+		return indentAt(src, child)
+	}
+	if !strings.Contains(base, "\t") {
+		base += "    "
+	} else {
+		base += "\t"
+	}
+	return base
+}
+
+// insertion 是一处"在第 at 个字节前插入 text"的改动（同一文件内多处时从后往前应用）。
+type insertion struct {
+	at   int
+	text string
+}
+
+// listHasTrap 判断某个文件的插入内容里是否包含蜜罐 location（用于报"注入到哪些文件"）。
+func listHasTrap(list []insertion, trapLog string) bool {
+	for _, ins := range list {
+		if strings.Contains(ins.text, trapLog) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTrapLocation 判断 server 里是否已有等价的蜜罐 location。
+//
+// 判据放宽到"匹配串里出现 secops-trap / .secops-canary"，或任意 location 里已把日志
+// 写到蜜罐文件：用户可能写成 `location = /secops-trap` 或换了正则，只要效果等价就复用，
+// 不重复注入（重复的 location 会让 nginx -t 直接报 duplicate location）。
+func hasTrapLocation(server *confNode, trapLog string) bool {
+	for _, c := range server.Nodes {
+		if !c.Block || c.Name != "location" {
+			continue
+		}
+		joined := strings.Join(c.Args, " ")
+		if strings.Contains(joined, "secops-trap") || strings.Contains(joined, ".secops-canary") {
+			return true
+		}
+		for _, g := range c.Nodes {
+			if !g.Block && g.Name == "access_log" && len(g.Args) > 0 && g.Args[0] == trapLog {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// trapLocationBlock 生成蜜罐 location（server 上下文）：命中即写蜜罐日志并返回 404。
+func trapLocationBlock(indent, trapLog, formatName string) string {
+	inner := indent + "    "
+	if strings.Contains(indent, "\t") {
+		// 站点用制表符缩进时跟着用制表符，避免同一文件里两种缩进混排。
+		inner = indent + "\t"
+	}
+	return indent + "location ~ " + TrapLocationPattern + " {\n" +
+		inner + "access_log " + trapLog + " " + formatName + ";\n" +
+		inner + "return 404;\n" +
+		indent + "}\n"
 }

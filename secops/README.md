@@ -55,7 +55,8 @@ make build          # 产出 bin/secops
 ```
 
 服务器上装成服务，一条命令（含建账号、装二进制与 Web、装 unit、补 `api.allow_uids`、
-生成令牌、启动、**有 nginx 时自动接入 `access.secops.log` 日志配置**、自检）：
+生成令牌、启动、**有 nginx 时自动接入 `access.secops.log` + 蜜罐日志与 location**、
+**默认开启蜜罐 jail（命中 1 次封 30 天）**、铺 logrotate、自检）：
 
 ```bash
 sudo bash deploy/install.sh            # 本地有这个包时
@@ -117,9 +118,9 @@ curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0
 | 定时全盘 + 10 分钟增量 + 命中即时告警：`HH:MM` / `SUN 03:00` 解析、mtime 游标、失败退避、webhook/SMTP 告警 | `internal/av/schedule.go` `internal/av/alert.go` `internal/scansched` | 单测覆盖触发/退避/游标/webhook；`RunDue` 增量实跑与 webhook 告警通过（见 6.9） |
 | 情报管线：清洗（保留网段/本机/过宽前缀/去重）→ 聚合 → 条数塌缩异常拒绝 → ETag/429/64MiB 限制 | `internal/intel` | CLI 演练通过 |
 | GeoIP CSV → 集合（国家/省州筛选、MaxEntries 上限、空匹配报错）；管理台 Geo 卡片可编辑模式/粒度/国家，保存即按当前库生成并回显前缀数与策略引用条数 | `internal/geo` `internal/api/geo_build.go` `web/index.html` | 单测覆盖；2026-12-11 dev-122 用真库（75 MB）生成 CN 19,783 个前缀，界面点验通过（见 6.8.4） |
-| fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（命中 0 条禁止上线）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17） |
+| fail2ban：参数校验、jail 模板渲染（**11 个模板**，含 3 条自建漏扫/蜜罐/坏爬虫规则）、`fail2ban-regex` 干跑闸门（**有数据却命中 0 条禁止上线**；日志存在但为空 → 允许启用但审计记 `verified=false` 并回显警告）、**蜜罐 jail 默认开启**（`secops f2b jail <名> --enable/--disable`）、**管理台一键安装**（按发行版家族装包 + 启动服务 + 装后自检） | `internal/f2b` | 单测覆盖 11 模板渲染 + 3 条自建正则对样本日志的真实匹配（含 ignoreregex）、六家族安装计划、五类失败诊断；2026-12-11 dev-122 真机一键安装 Fail2Ban 1.0.2 通过（见 6.17）；蜜罐默认开启的端到端验证见 6.44 |
 | AI 规则工厂：**四种协议**（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Gemini Generate Content，各自真实路径/鉴权/请求体/响应解析）、Web 管理台配置协议/Base URL/Key/模型 + 「测试连接」（状态码/耗时/请求路径/返回模型，401/403/404/429/超时/连接失败分类）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、log-only 影子期、人工 `approve`/`promote`、哈希链审计；**绝不自动 apply** | `internal/llm` `internal/rulefactory` `internal/api/ai.go` `web/index.html` `cmd/secops/ai.go` | 单测用 httptest 桩覆盖四种协议的请求构造与响应解析、成功/格式错误/超时/429/危险规则/命中 0 条，以及 Web 配置/测试连接各错误分支；**真实厂商调用已实测**（2026-12-11 `spark-x2.6` 正常，6196 ms，见 6.16.4）；**2026-12-14 dev-122 用 `spark-x2.6` 真机跑通"生成 → 影子期 → 发布 → 清理"全链路**（见 6.28 / 6.29 / 6.30） |
-| 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1）、UA 指纹三级；配套 nginx `log_format` 与蜜罐 location | `internal/f2b` `deploy/nginx/` `deploy/fail2ban/` | 正则单测通过；需目标机 `dryrun` 验证真实命中 |
+| 漏扫 / 恶意爬虫识别：路径指纹、蜜罐禁区（maxretry=1、默认开启、命中即封 30 天）、UA 指纹三级；**nginx 侧 `log_format` + `access.secops.log` + 蜜罐 location 与日志文件由 `secops nginx-log`（install.sh 自动调用）幂等接入**，并铺 `/etc/logrotate.d/secops-nginx` | `internal/f2b` `internal/nginxlog` `deploy/nginx/` `deploy/fail2ban/` | 正则单测 + 配置计划/幂等/复用单测；2026-12-16 dev-122 端到端：装完日志已在、访问 `/secops-trap/` 命中、封 30 天、解封恢复（见 6.44） |
 | 端口级白名单（FR-14）：per-port 集合 `ap_<port>_<proto><family>` + 守卫链 `priority -300`（先于全局 allow，链内保留 established 放行）；端口封禁 `deny_ports` | `internal/fw` `internal/policy` | 单测覆盖渲染、双栈、端口冲突 |
 | 容器端口治理（FR-25）：`fwd_in`/`fwd_out` 挂 `forward priority -10`，按网桥名匹配；入向做 deny + allow_only，出向只做 deny；`docker.Detect` 列出 0.0.0.0 发布端口并在 `fw plan`/`env` 标出"secops 管不到" | `internal/docker` `internal/fw` `internal/policy` | 端口映射解析单测；无 docker 环境降级为可解释提示 |
 | 重启自愈与巡检：apply/rollback 落盘 `active.nft`（内核真实规则 dump）；`secopsd` 启动 `Boot` 恢复被清掉的表、回滚超期变更；`guard.reconcile_seconds`（默认 30s）巡检，网桥漂移只告警 | `internal/reconcile` `internal/fw/active.go` | 单测覆盖可恢复判定、漂移、超期 pending；真机验证见 spike 12 |
@@ -3480,6 +3481,91 @@ Debian/Ubuntu 的全局 backend 是 systemd/auto，**`logpath` 被忽略**，jai
 - 手工模板按单一 `failregex` 场景设计；多行/复杂 filter 仍建议维护 `filter.d/*.conf` 后用
   「新增模板」引用它。
 - 删除模板会停掉对应 jail 并释放其封禁（nft 集合随 jail 一起回收）。
+
+---
+
+## 6.44 蜜罐默认开启：nginx 侧自动接入 + 日志预建 + logrotate（2026-12-16）
+
+### 6.44.1 之前的状态（三个断点）
+
+| 断点 | 现象 |
+|------|------|
+| 蜜罐 `location` 只写在 `deploy/nginx/secops-anti-scan.conf` 片段里 | `secops nginx-log`（0c5fac6）只接 `log_format` + `access.secops.log`，装完机器上没有任何蜜罐 location，jail 再开也是空跑 |
+| `nginx-secops-trap` 模板 `Enabled: false` | 默认不生效，等于"有这个功能但要人手工开" |
+| 没有 logrotate、也不预建日志文件 | `secops-trap.log` 第一次命中才出现；更糟的是 fail2ban 的 `logpath` 不存在会**启动失败**；日志长期无限增长；轮转后 nginx 不重开文件，新文件一直是空的 |
+
+### 6.44.2 改法
+
+| 能力 | 实现 |
+|------|------|
+| 蜜罐 location 自动注入 | `secops nginx-log` 在**每个 http 上下文 `server {}`** 里幂等追加 `location ~ ^/(secops-trap\|\.secops-canary) { access_log .../secops-trap.log secops; return 404; }`；已有等价 location（匹配串含 `secops-trap`/`.secops-canary`，或已把日志写到蜜罐文件）直接复用，绝不重复写（重复 location 会让 `nginx -t` 报 duplicate） |
+| 日志文件预建 | 配置通过 `nginx -t` 后、reload 前建好 `secops-trap.log`（`0640 root`，只建不截断）；`nginx -t` 自己也会先把文件建出来——两条路都保证"jail 启用前文件已存在" |
+| 默认开启 | 模板 `Enabled: true`，`Render` 出来的 jail 就是 `enabled = true`（有单测锁住两者一致）；`install.sh` 第 7.2 步跑 `secops f2b jail nginx-secops-trap --enable` |
+| logpath 存在性校验 | `secops f2b jail` 在启用前检查日志：缺失就**跳过而不是写 `enabled=true`**（fail2ban 起不来比没启用严重）；`--force` 可强行写 |
+| logrotate | 写 `/etc/logrotate.d/secops-nginx`（内容相同不重写）：两份日志同组轮转，`daily / rotate 14 / compress / create 0640 root root`，`postrotate` 用 `kill -USR1 $(cat /run/nginx.pid)` 让 nginx 重开文件 |
+| 回放闸门重新划线 | 有数据却命中 0 条 → 仍然**拒绝**（规则与日志格式不匹配）；日志存在但**一条记录都没有** → 允许启用，但审计记 `verified=false`、`verify_note` 写清原因、响应带 `warnings`（默认开启的蜜罐日志天生是空的，不能要求人工先造流量） |
+| 重复部署幂等 | 配置内容不变 → "无需改动"；jail/filter 与目标状态一致（忽略"生成时间"那行）→ 不重启 jail；logrotate 内容一致 → 不重写 |
+
+### 6.44.3 命令
+
+```bash
+sudo secops nginx-log --dry-run          # 先看要改什么（含蜜罐 location 落在哪些文件）
+sudo secops nginx-log                    # 接入/补齐（幂等）；--no-trap 只接访问日志，--trap-log-path 改蜜罐日志路径
+sudo secops f2b jail nginx-secops-trap --disable   # 一键停用蜜罐封禁
+sudo secops f2b jail nginx-secops-trap --enable    # 再开启
+```
+
+`maxretry=1` + `bantime=2592000`（30 天）意味着**访问一次就封一个月**，误点链接、不看
+robots.txt 的善意爬虫、预览机器人一样吃满。只想观察不封就用管理台的「影子期」
+（`banaction=dummy`）。细节与代价写进了 [secops-anti-scan.conf](deploy/nginx/secops-anti-scan.conf)
+和 [deploy/fail2ban/README.md](deploy/fail2ban/README.md)。
+
+### 6.44.4 dev-122 真机验证（2026-12-16）
+
+环境：Ubuntu 24.04 / nginx 1.24.0 / Fail2Ban 1.0.2 / `sites-enabled/default` 故意**没有** server 级
+`access_log`（全靠 http 层继承，正好覆盖"只继承日志的站点"这条路径）。先清掉本功能相关痕迹
+（`conf.d/secops-access-log.conf`、`logrotate.d/secops-nginx`、`secops-trap.log`、trap jail）再跑安装。
+
+| 步骤 | 结果 |
+|------|------|
+| 干净状态 | `secops-trap.log` 不存在、`logrotate.d/secops-nginx` 不存在、`default` 里 `secops-trap` 命中 0 |
+| `install.sh` | `http 上下文：/etc/nginx/conf.d/secops-access-log.conf（新建）`、`server 块追加 access_log：1 个文件`、`蜜罐 location：2 个 server`、`logrotate：新建`、`nginx -t 通过，已 reload`；备份 `.secops-bak-1797409296-default` |
+| 日志先于 jail | 装完 `secops-trap.log` 已存在（`mode=644 root:root size=0`），随后才写 jail |
+| jail | `jail.d/nginx-secops-trap.local` 里 `enabled = true`、`bantime = 2592000`、`backend = polling`、`ignoreip` 默认本机+私网；`fail2ban-client status` 里出现 `nginx-secops-trap`，`File list: /var/log/nginx/secops-trap.log` |
+| 命中 | 本机 `curl http://127.0.0.1/secops-trap/` → `HTTP 404`，`secops-trap.log` 落 `127.0.0.1 - - [...] "GET /secops-trap/ HTTP/1.1" 404 162`；`access.secops.log` 里**没有**这条（不重复计数） |
+| 真封 + 30 天 | 回环/私网默认在 `ignoreip`（`ignoreself=True`），本机又没有公网入向 80；用临时 jail 覆盖（`ignoreself=false`、`ignoreip=10.0.0.0/8`）制造非白名单源 → fail2ban `Found 127.0.0.1` → `Ban 127.0.0.1`，`Currently banned: 1`，`bantime` 查询 `2592000`，`nft` 集合 `addr-set-nginx-secops-trap` 里有 `127.0.0.1`，再访问 `curl` exit=7（`HTTP 000`，被 `reject`）；`unbanip` 后 `HTTP 404` 恢复正常；临时覆盖已删除并 reload，`ignoreip`/`ignoreself` 回到默认 |
+| fail2ban 重启 | `systemctl restart fail2ban` → active，5 个 jail 全在（证明 logpath 存在时默认开启不会拖垮服务） |
+| 轮转 | `logrotate -f /etc/logrotate.d/secops-nginx` → 两份日志各自生成 `.1`、新文件 `0640 root:root`，nginx 主进程 PID 不变（4013022）；轮转后再访问，新 `secops-trap.log` 与 `access.secops.log` 都有新行（`kill -USR1` 生效） |
+| 重跑安装 | 输出 `无需改动：… 已有等价 log_format/access_log`、`nginx-secops-trap 已是目标状态，无需改动（重复部署不会重复重启 jail）`；三份文件 md5 前后一致；`grep -c 'location ~ ^/(secops-trap'` 仍是 2（没有重复注入）；`nginx -t` 通过 |
+| `access.log` 不受影响 | 重跑前后 `access.log` 2816768 → 2816854 字节，末尾是本次 `GET /` 的 200 行 |
+| scanwatch 不重复计数 | `runtime-settings.json` 里 `scanwatch.logs` 仍是 `/var/log/nginx/access.log` + `/var/log/nginx/access.secops.log`，全文 `secops-trap` 出现 0 次 |
+| 一键停用/再启用 | `--disable` → jail 列表少一个、文件 `enabled = false`；`--enable` → 回到 5 个 jail、`enabled = true`；两次都 `fail2ban-client -t` 通过 |
+
+### 6.44.5 单测
+
+- `internal/nginxlog`：`TestPlanAddsHTTPAndServerLog`（两个 server 都注入 location、只继承日志的
+  server 不加 secops `access_log`）、`TestPlanTrapLocationIdempotent`（首轮 1 个 location，二轮
+  `TrapReused=1` 且无改动）、`TestPlanReusesUserTrapLocation`（用户已有等价 location 不重复注入）、
+  `TestPlanNoTrap`、`TestEnsureLogFile`（0640、不截断、目录缺失报错）、`TestEnsureLogrotate`
+  （created/none/updated/skipped + 含 `kill -USR1`）。
+- `internal/f2b`：`TestScanTemplatesUseBanAction` 里锁定"蜜罐默认开、另两条默认关"、
+  `TestTrapJailRendersEnabled`（`enabled = true` / `maxretry = 1` / `bantime = 2592000` /
+  `backend = polling`）、`TestLogEmpty`（空日志 ≠ 命中 0 条）。
+- `cmd/secops`：`TestSameJailState`（只有"生成时间"不同算一致，启用状态或 filter 变了算不一致）。
+
+### 6.44.6 已知边界
+
+- 蜜罐 `location` 注入到**每个** server（含只继承 http 层日志的站点）：location 只影响
+  `/secops-trap`、`/.secops-canary` 这几条路径，它们本来也是 404；代价是这几条命中不再进
+  `access.log`/`access.secops.log`（改记 `secops-trap.log`），这是刻意的——否则 scanwatch 会重复计数。
+  显式写 `access_log off` 的 server 仍然跳过。
+- 只预建 `secops-trap.log`；`access.secops.log` 仍由 nginx 首次写入时创建（scanwatch 对缺文件有容错）。
+- 无公网入向 80 的机器（本机经 NAT 只开放 SSH）无法自然产生外部命中；真实封禁链路是用临时
+  `ignoreself/ignoreip` 覆盖验证的，验证后已还原默认。生产上看到的第一条命中通常来自公网扫描器。
+- fail2ban 数据库会 `Restore Ban` 历史封禁：本次验证中旧记录 `203.0.113.9` 在 jail 首次创建时被恢复，
+  已手工 unban。
+- `logrotate` 片段用 `create 0640 root root`（不跟随 Debian `adm` 组）：fail2ban 与 secopsd 都以
+  root 读日志，管理员若习惯用 `adm` 组看日志，可自行改成 `root adm`。
 
 ---
 
