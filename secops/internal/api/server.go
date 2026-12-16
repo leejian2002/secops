@@ -55,6 +55,9 @@ type Server struct {
 	// geoCatMu / geoCat 缓存“已装库里有哪些国家/ASN”，避免每次打开页面都扫几十万行 CSV。
 	geoCatMu sync.Mutex
 	geoCat   map[string]geoCatalog
+	// geoHierMu / geoHier 缓存 City 库的省/市层级（整库扫描一次，落盘后按签名复用）。
+	geoHierMu sync.Mutex
+	geoHier   *geoHierarchyIndex
 }
 
 // New 构造服务。
@@ -179,6 +182,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/geo/build", s.auth(s.handleGeoBuild))
 	mux.HandleFunc("/api/v1/geo/build/status", s.auth(s.handleGeoBuildStatus))
 	mux.HandleFunc("/api/v1/geo/collections", s.auth(s.handleGeoCollections))
+	mux.HandleFunc("/api/v1/geo/hierarchy", s.auth(s.handleGeoHierarchy))
 	mux.HandleFunc("/api/v1/av/status", s.auth(s.handleAVStatus))
 	mux.HandleFunc("/api/v1/av/scan", s.auth(s.handleAVScan))
 	mux.HandleFunc("/api/v1/av/scan/status", s.auth(s.handleAVScanStatus))

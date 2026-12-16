@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"secops/internal/audit"
+	"secops/internal/geo"
 	"secops/internal/netutil"
 	"secops/internal/policy"
 	"secops/internal/rollback"
@@ -511,16 +512,16 @@ func normalizeSourceEntries(in []policy.SourceEntry, list string) ([]policy.Sour
 		var countries []string
 		seenCC := map[string]bool{}
 		for _, raw := range e.Countries {
-			cc := strings.ToUpper(strings.TrimSpace(raw))
-			if cc == "" {
+			ref := geo.NormalizeCollectionRef(raw)
+			if ref == "" {
 				continue
 			}
-			if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
-				return nil, fmt.Errorf("%s[%d] 国家代码必须是两位字母（ISO-3166 alpha-2）：%q", list, i+1, raw)
+			if !geo.ValidCollectionRef(strings.ToLower(ref)) {
+				return nil, fmt.Errorf("%s[%d] 地理集合引用格式不对：%q（应为 CN / CN-jiangsu / CN-jiangsu-nanjing 这种层级键）", list, i+1, raw)
 			}
-			if !seenCC[cc] {
-				seenCC[cc] = true
-				countries = append(countries, cc)
+			if !seenCC[ref] {
+				seenCC[ref] = true
+				countries = append(countries, ref)
 			}
 		}
 		var asns []int
@@ -551,12 +552,12 @@ func normalizeSourceEntries(in []policy.SourceEntry, list string) ([]policy.Sour
 func validateEntryCollections(in []policy.SourceEntry, idx policy.GeoIndex) error {
 	for i, e := range in {
 		for _, raw := range e.Countries {
-			cc := strings.ToUpper(strings.TrimSpace(raw))
-			if len(cc) != 2 {
+			ref := strings.ToLower(geo.NormalizeCollectionRef(raw))
+			if ref == "" {
 				continue // 格式问题已由 normalizeSourceEntries 报过
 			}
-			if len(idx.Countries[strings.ToLower(cc)]) == 0 {
-				return fmt.Errorf("第 %d 条：国家 %s 还没有集合——先在『地理与集合』卡片里生成该国家，再添加这条", i+1, cc)
+			if len(idx.Countries[ref]) == 0 {
+				return fmt.Errorf("第 %d 条：%s 这一层级还没有集合——先在『地理与集合』卡片里按该层级生成（国家 / 国家+省 / 国家+省+市），再添加这条", i+1, geo.NormalizeCollectionRef(raw))
 			}
 		}
 		for _, n := range e.ASNs {

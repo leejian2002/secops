@@ -621,6 +621,8 @@ type geoSettingsReq struct {
 	Provinces   *[]string `json:"provinces"`
 	Cities      *[]string `json:"cities"`
 	ASNs        *[]int    `json:"asns"`
+	// NoBuild 只保存设置、不顺手触发生成：清理历史粒度参数或只切开关时使用。
+	NoBuild bool `json:"no_build"`
 }
 
 func (s *Server) handleGeoSettings(w http.ResponseWriter, r *http.Request) {
@@ -755,9 +757,27 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	if req.Cities != nil {
 		effCities = cities
 	}
+	// 省/市参数只在对应粒度有意义：切回国家级时清掉上一轮残留
+	// （旧版按省生成会留下 provinces:["JIANGSU"]），让 runtime-settings.json 与实际生成口径一致。
+	if effGran == "country" && (len(effProvinces) > 0 || len(effCities) > 0) {
+		provinces, cities = []string{}, []string{}
+		effProvinces, effCities = provinces, cities
+		req.Provinces, req.Cities = &provinces, &cities
+	}
+	// 省级粒度下城市参数同样不生效，清掉免得上一次的市名继续留在运行期设置里。
+	if effGran == "province" && len(effCities) > 0 {
+		cities = []string{}
+		effCities = cities
+		req.Cities = &cities
+	}
 	if effGran == "province" && len(effProvinces) == 0 {
 		writeErr(w, http.StatusBadRequest,
 			"粒度选了『省份』但没填省/州名：填一个州名（如 Guangdong，按库里的写法精确匹配），或把粒度改回『国家』")
+		return
+	}
+	if effGran == "city" && len(effProvinces) == 0 {
+		writeErr(w, http.StatusBadRequest,
+			"粒度选了『城市』但没填省/州：库里同名城市可能跨省，必须同时给省/州（如 Jiangsu + Nanjing）")
 		return
 	}
 	if effGran == "city" && len(effCities) == 0 {
@@ -812,7 +832,9 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"ok": true, "status": s.geoStatusView()}
 	var warnings []string
 	// 保存后立刻按当前库生成集合：不装库/没勾国家/已关闭时都要说清下一步，不能静默。
+	// no_build 用于只改开关/清理历史粒度参数，避免顺手把旧配置重新生成一遍。
 	switch {
+	case req.NoBuild:
 	case !s.Cfg.GeoEnabled():
 		warnings = append(warnings, "GeoIP 已关闭：设置已保存，但不会生成集合")
 	case len(s.Cfg.Geo.Countries) == 0:
@@ -832,8 +854,11 @@ func (s *Server) updateGeoSettings(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		province, city := "", ""
-		if s.Cfg.Geo.Granularity == "province" && len(s.Cfg.Geo.Provinces) > 0 {
-			province = s.Cfg.Geo.Provinces[0]
+		// 城市层级也必须带省/州：库里的城市名可能跨省，键是 国家-省-市 三段。
+		if s.Cfg.Geo.Granularity == "province" || s.Cfg.Geo.Granularity == "city" {
+			if len(s.Cfg.Geo.Provinces) > 0 {
+				province = s.Cfg.Geo.Provinces[0]
+			}
 		}
 		if s.Cfg.Geo.Granularity == "city" && len(s.Cfg.Geo.Cities) > 0 {
 			city = s.Cfg.Geo.Cities[0]

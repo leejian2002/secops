@@ -144,6 +144,9 @@
   /* 策略区第三列「地理库与集合仓库」：库行 + 集合清单，窄列里靠换行而不是横向滚动 */
   .geolibs { display: flex; flex-direction: column; gap: 2px; font-size: 12px;
         color: var(--muted); margin-top: 2px; }
+  .geogroup { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        margin: 8px 0 2px; padding: 2px 6px; border-left: 2px solid var(--accent); font-size: 12px; }
+  .geogroup > span:first-child { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
   .geolibrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
         padding: 3px 0; border-bottom: 1px solid var(--line); }
   .geolibrow .gname { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
@@ -185,6 +188,8 @@
   .pickitem .pcount { color: var(--muted); white-space: nowrap; font-size: 12px; }
   .pickitem .pcount.hit { color: var(--accent); }
   .pickitem button { padding: 2px 8px; font-size: 11.5px; white-space: nowrap; }
+  .pickitem .picktoggle { padding: 0 5px; font-size: 11px; line-height: 18px; color: var(--muted); }
+  .pickitem .pickpad { display: inline-block; width: 18px; flex: 0 0 18px; }
   .pickhint { margin-top: 6px; font-size: 12px; white-space: pre-line; color: var(--muted); }
   .pickhint:empty { display: none; }
   .pickempty { color: var(--muted); font-size: 12.5px; padding: 6px 4px; }
@@ -1433,10 +1438,10 @@ function entryText(e) {
   const parts = [];
   if ((e.cidrs || []).length) parts.push(e.cidrs.join(', '));
   if ((e.countries || []).length) {
-    parts.push('国家 ' + e.countries.map(function (cc) {
-      const c = geoCollData ? geoCountryOption(cc) : null;
-      if (!c) return cc;
-      return cc + (c.generated ? '（' + c.entries + ' 条）' : '（缺集合）');
+    parts.push('国家 ' + e.countries.map(function (ref) {
+      const c = geoCollectionByKey(ref);
+      if (c) return c.label + '（' + c.entries + ' 条）';
+      return String(ref).toUpperCase() + '（缺集合）';
     }).join(','));
   }
   if ((e.asns || []).length) {
@@ -1492,10 +1497,10 @@ async function addSourceEntry(prefix, list) {
     return;
   }
   if (type === 'country') {
-    if (!e.countries.length) { setMsg(msgId, '请在下拉里选择至少一个国家', 'bad'); return; }
-    const missing = e.countries.filter(function (cc) { return !geoGeneratedCountry(cc); });
+    if (!e.countries.length) { setMsg(msgId, '请在下拉里选择至少一个国家，或展开国家后选到省/市', 'bad'); return; }
+    const missing = e.countries.filter(function (ref) { return !geoGeneratedRef(ref); });
     if (missing.length) {
-      setMsg(msgId, '国家 ' + missing.join('、') + ' 还没有集合：先点下拉里对应项的「生成」，再添加', 'bad');
+      setMsg(msgId, '层级 ' + missing.join('、') + ' 还没有集合：先点下拉里对应项的「生成」，再添加', 'bad');
       return;
     }
   }
@@ -2717,17 +2722,7 @@ function geoCard(g) {
     });
   modeSel.value = g.enabled ? (g.mode || 'deny-only') : 'off';
 
-  const granSel = document.createElement('select');
-  granSel.style.width = '160px';
-  [['country', '粒度：国家'], ['province', '粒度：省份'], ['city', '粒度：城市']].forEach(function (pair) {
-    const o = document.createElement('option');
-    o.value = pair[0]; o.textContent = pair[1];
-    granSel.appendChild(o);
-  });
-  granSel.value = g.granularity === 'province' ? 'province' : (g.granularity === 'city' ? 'city' : 'country');
-
   modeRow.appendChild(modeSel);
-  modeRow.appendChild(granSel);
   form.appendChild(modeRow);
 
   const countryInp = document.createElement('input');
@@ -2739,6 +2734,7 @@ function geoCard(g) {
   const curCountries = function () {
     return splitLines(countryInp.value).map(function (c) { return c.toUpperCase(); });
   };
+  countryInp.addEventListener('input', function () { scheduleHierarchy(); });
   const quick = document.createElement('div');
   quick.className = 'row';
   quick.style.cssText = 'margin-top:6px;gap:4px 12px';
@@ -2756,6 +2752,7 @@ function geoCard(g) {
       const list = curCountries().filter(function (c) { return c !== code; });
       if (cb.checked) list.push(code);
       countryInp.value = list.join(' ');
+      scheduleHierarchy();
     };
     countryInp.addEventListener('input', function () {
       cb.checked = curCountries().indexOf(code) >= 0;
@@ -2766,28 +2763,144 @@ function geoCard(g) {
   });
   form.appendChild(quick);
 
-  const provWrap = document.createElement('div');
-  provWrap.style.display = (granSel.value === 'province' || granSel.value === 'city') ? 'block' : 'none';
-  const provInp = document.createElement('input');
-  provInp.type = 'text';
-  provInp.placeholder = '省/州名（按 City 库里的写法精确匹配，如 Guangdong）';
-  provInp.value = (g.provinces || []).join(' ');
-  provWrap.appendChild(provInp);
-  form.appendChild(provWrap);
+  // 省/市两级只有 City 库才有：没有这份库时下拉置灰并说明原因，而不是让人填了名字却生成空集合。
+  const hasCityLib = (g.libraries || []).some(function (l) { return l.kind === 'city' && l.present; });
 
-  const cityWrap = document.createElement('div');
-  cityWrap.style.display = granSel.value === 'city' ? 'block' : 'none';
-  const cityInp = document.createElement('input');
-  cityInp.type = 'text';
-  cityInp.placeholder = '市名（按 City 库里的写法精确匹配，如 Shenzhen）';
-  cityInp.value = (g.cities || []).join(' ');
-  cityWrap.appendChild(cityInp);
-  form.appendChild(cityWrap);
+  const provSel = document.createElement('select');
+  provSel.style.width = '210px';
+  provSel.disabled = true;
+  const citySel = document.createElement('select');
+  citySel.style.width = '210px';
+  citySel.disabled = true;
+  const hierRow = document.createElement('div');
+  hierRow.className = 'row';
+  hierRow.style.cssText = 'margin-top:6px;gap:6px';
+  hierRow.appendChild(provSel);
+  hierRow.appendChild(citySel);
+  form.appendChild(hierRow);
 
-  granSel.onchange = function () {
-    provWrap.style.display = (granSel.value === 'province' || granSel.value === 'city') ? 'block' : 'none';
-    cityWrap.style.display = granSel.value === 'city' ? 'block' : 'none';
-  };
+  const keyPreview = document.createElement('div');
+  keyPreview.style.cssText = 'color:var(--muted);font-size:12px;margin-top:4px';
+  form.appendChild(keyPreview);
+
+  const hierNote = document.createElement('div');
+  hierNote.style.cssText = 'color:var(--muted);font-size:11.5px;margin-top:2px';
+  form.appendChild(hierNote);
+
+  let hierarchyTimer = null;
+  let hierToken = 0;
+
+  function previewKey() {
+    const cs = curCountries();
+    if (!cs.length) {
+      keyPreview.textContent = '集合键按选择推导：CN → cn，选到省/市依次加后缀。';
+      return;
+    }
+    if (cs.length > 1) {
+      keyPreview.textContent = '将生成：' + cs.map(function (c) { return c.toLowerCase(); }).join('、')
+        + '（各自一个国家级集合；按省/市生成时只能选一个国家）';
+      return;
+    }
+    const cc = cs[0];
+    const po = provSel.selectedOptions[0];
+    const co = citySel.selectedOptions[0];
+    if (!provSel.value || !po) {
+      keyPreview.textContent = '将生成集合键：' + cc.toLowerCase() + '（全国）';
+      return;
+    }
+    let key = po.dataset.key || '';
+    let label = cc + ' · ' + provSel.value;
+    if (citySel.value && co) {
+      key = co.dataset.key || key;
+      label = cc + ' · ' + provSel.value + ' · ' + citySel.value;
+    }
+    keyPreview.textContent = '将生成集合键：' + key + ' · 显示名：' + label;
+  }
+
+  function fillCities() {
+    citySel.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '层级：只生成省/州级集合';
+    citySel.appendChild(none);
+    citySel.disabled = true;
+    const cs = curCountries();
+    const v = cs.length === 1 ? geoHierarchyCache[cs[0]] : null;
+    const prov = (v && provSel.value)
+      ? (v.provinces || []).filter(function (p) { return p.name === provSel.value; })[0]
+      : null;
+    if (prov && (prov.cities || []).length) {
+      (prov.cities || []).forEach(function (c) {
+        const o = document.createElement('option');
+        o.value = c.name;
+        o.dataset.key = c.key;
+        o.textContent = c.name + (c.generated ? '（已生成 ' + c.entries + ' 条）' : '（未生成）');
+        citySel.appendChild(o);
+      });
+      citySel.disabled = false;
+    }
+  }
+
+  async function reloadHierarchy() {
+    const token = ++hierToken;
+    provSel.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '层级：只生成国家级集合';
+    provSel.appendChild(none);
+    provSel.disabled = true;
+    citySel.innerHTML = '';
+    citySel.disabled = true;
+    hierNote.textContent = '';
+    const cs = curCountries();
+    if (cs.length !== 1) {
+      hierNote.textContent = cs.length > 1
+        ? '选了多个国家：可以一次生成多个国家级集合；要按省/市生成，请只保留一个国家。'
+        : '先填写一个国家码，再选省/州与城市。';
+      previewKey();
+      return;
+    }
+    if (!hasCityLib) {
+      hierNote.textContent = '没有 City 库：省/市两级只有 City 库才有，现在只能按国家生成。';
+      previewKey();
+      return;
+    }
+    provSel.disabled = false;
+    hierNote.textContent = '正在读取 City 库的省/市列表（第一次会慢一点）…';
+    try {
+      const v = await loadGeoHierarchy(cs[0]);
+      if (token !== hierToken) return;
+      if (!(v.provinces || []).length) {
+        provSel.disabled = true;
+        hierNote.textContent = v.note || ('City 库里没有 ' + cs[0] + ' 的省/市数据：只能按国家生成');
+        previewKey();
+        return;
+      }
+      (v.provinces || []).forEach(function (p) {
+        const o = document.createElement('option');
+        o.value = p.name;
+        o.dataset.key = p.key;
+        o.textContent = p.name + (p.generated ? '（已生成 ' + p.entries + ' 条）' : '（未生成）');
+        provSel.appendChild(o);
+      });
+      hierNote.textContent = '省/市按 City 库里的写法精确匹配；选到哪一级就生成哪一级的集合键，不同层级互不覆盖。';
+    } catch (e) {
+      if (token !== hierToken) return;
+      provSel.disabled = true;
+      hierNote.textContent = '读取省/市列表失败：' + ((e && e.message) || e);
+    }
+    previewKey();
+  }
+
+  function scheduleHierarchy() {
+    previewKey();
+    if (hierarchyTimer) clearTimeout(hierarchyTimer);
+    hierarchyTimer = setTimeout(function () { reloadHierarchy().catch(function () {}); }, 350);
+  }
+
+  provSel.onchange = function () { fillCities(); previewKey(); };
+  citySel.onchange = function () { previewKey(); };
+  scheduleHierarchy();
 
   const builtLine = document.createElement('div');
   builtLine.style.cssText = 'color:var(--muted);font-size:12px;margin-top:6px';
@@ -2825,45 +2938,52 @@ function geoCard(g) {
     genMsg.style.color = 'var(--warn)';
     genMsg.textContent = '已有库但还没生成集合：点『保存并生成集合』。';
   } else {
-    genMsg.textContent = '改模式/粒度/国家后点『保存并生成集合』会按当前库重建；不会自动改防火墙规则。';
+    genMsg.textContent = '改模式/国家/省份/城市后点『保存并生成集合』会按当前库重建；不会自动改防火墙规则。';
   }
   form.appendChild(genMsg);
 
   const granHint = document.createElement('div');
   granHint.style.cssText = 'color:var(--muted);font-size:11.5px;margin-top:4px';
-  granHint.textContent = '省/市两档只有 City 库才有对应字段；Country 库只能按国家生成。ASN 是独立的一份库，通过下面的『ASN 构建』或策略条目使用。';
+  granHint.textContent = '省/市列表来自 City 库；Country 库只能按国家生成。ASN 是独立的一份库，通过策略条目或下面的『ASN 构建』使用。';
   form.appendChild(granHint);
 
   card.appendChild(form);
 
   genBtn.onclick = async function () {
     const mode = modeSel.value;
-    const gran = granSel.value;
-    const isProvince = gran === 'province';
-    const isCity = gran === 'city';
+    const countries = curCountries();
+    const province = provSel.value;
+    const city = citySel.value;
+    if (!countries.length) {
+      genMsg.style.color = 'var(--danger)';
+      genMsg.textContent = '还没选国家：勾选常用国家或手填两位国家码再试。';
+      return;
+    }
+    if (city && !province) {
+      genMsg.style.color = 'var(--danger)';
+      genMsg.textContent = '选了城市就必须同时选省/州：同名城市可能跨省，无法唯一定位。';
+      return;
+    }
+    if ((province || city) && countries.length !== 1) {
+      genMsg.style.color = 'var(--danger)';
+      genMsg.textContent = '按省/市生成时一次只能选一个国家：先只保留一个两位国家码。';
+      return;
+    }
+    const gran = city ? 'city' : (province ? 'province' : 'country');
     const body = {
       enabled: mode !== 'off',
       mode: mode,
       granularity: gran,
-      countries: curCountries(),
-      provinces: isProvince ? splitLines(provInp.value) : [],
-      cities: isCity ? splitLines(cityInp.value) : []
+      countries: countries,
+      provinces: province ? [province] : [],
+      cities: city ? [city] : []
     };
-    if (isProvince && !body.provinces.length) {
-      genMsg.style.color = 'var(--danger)';
-      genMsg.textContent = '粒度选了『省份』但没填省/州名：填一个州名，或把粒度改回『国家』。';
-      return;
-    }
-    if (isCity && !body.cities.length) {
-      genMsg.style.color = 'var(--danger)';
-      genMsg.textContent = '粒度选了『城市』但没填市名：填一个市名，或把粒度改回『省份/国家』。';
-      return;
-    }
     genBtn.disabled = true;
     genMsg.style.color = 'var(--muted)';
     genMsg.textContent = '正在保存设置并生成集合…';
     try {
       const r = await api('/api/v1/geo/settings', { method: 'POST', json: true, body: JSON.stringify(body) });
+      invalidateGeoHierarchy(countries[0]);
       const warns = r.warnings || [];
       if (!r.job) {
         geoBuildFlash = { color: warns.length ? 'var(--warn)' : 'var(--accent)', text: '已保存。' + (warns.join('；') || '') };
@@ -3033,8 +3153,9 @@ async function loadGeo() {
   box.appendChild(geoCard(g));
   if (!$('geo-csv-path').value) $('geo-csv-path').value = g.data_file || '';
   // 策略区第三列的「地理库与集合仓库」先按库状态渲染出来，集合清单再异步补。
+  // 生成/重建后 loadGeo() 会重跑，这里必须强制刷新，否则清单停在上一轮的集合。
   renderGeoRepo();
-  await loadGeoCollections().catch(function () {});
+  await loadGeoCollections(true).catch(function () {});
 }
 
 // ---------- 集合仓库 + 国家/ASN 可搜索多选 ----------
@@ -3167,16 +3288,91 @@ async function runGeoBuild(kind, payload) {
   await loadGeoCollections(true);
   return j;
 }
-function generateCountryCollection(code) {
-  return runGeoBuild('country', { countries: [code] });
+function generateCountryCollection(it) {
+  return generateCollectionItem(it);
 }
-function generateASNCollection(asn) {
-  return runGeoBuild('asn', { asns: [asn] });
+function generateASNCollection(it) {
+  return runGeoBuild('asn', { asns: [it.value] });
+}
+
+// geoRefOfKey 把状态库里的层级键转成策略条目里的引用写法：cn-jiangsu → CN-jiangsu。
+function geoRefOfKey(key) {
+  const k = String(key || '').trim();
+  if (k.length < 2) return k;
+  return k.slice(0, 2).toUpperCase() + k.slice(2).toLowerCase();
+}
+
+// geoCollectionByKey 在集合清单里按层级键查找（大小写不敏感）。
+function geoCollectionByKey(key) {
+  const t = String(key || '').toLowerCase();
+  if (!t) return null;
+  const list = (geoCollData && geoCollData.collections) || [];
+  for (const c of list) if (String(c.key).toLowerCase() === t) return c;
+  return null;
+}
+function geoGeneratedRef(ref) { return !!geoCollectionByKey(ref); }
+
+// geoHierarchyCache：国家 → /api/v1/geo/hierarchy 的省/市列表（含是否已生成、条数）。
+// 生成/重建任何集合后必须失效，否则“已生成/条数”会停在旧值。
+const geoHierarchyCache = {};
+async function loadGeoHierarchy(cc) {
+  cc = String(cc || '').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc)) throw new Error('国家代码必须是两位字母，如 CN');
+  if (geoHierarchyCache[cc]) return geoHierarchyCache[cc];
+  const v = await api('/api/v1/geo/hierarchy?country=' + encodeURIComponent(cc));
+  geoHierarchyCache[cc] = v;
+  return v;
+}
+function invalidateGeoHierarchy(cc) {
+  if (cc) delete geoHierarchyCache[String(cc).toUpperCase()];
+  else Object.keys(geoHierarchyCache).forEach(function (k) { delete geoHierarchyCache[k]; });
+}
+
+// generateCollectionItem 按“选到哪一级”决定库与参数：
+// 只有省/市筛选需要 City 库；集合键由后端按选择推导（cn / cn-jiangsu / cn-jiangsu-nanjing）。
+async function generateCollectionItem(it) {
+  if (it.kind === 'asn') return generateASNCollection(it);
+  const cc = String(it.cc || it.value || '').toUpperCase().slice(0, 2);
+  const payload = { countries: [cc] };
+  let kind = 'country';
+  if (it.province || it.city) {
+    kind = 'city';
+    if (it.province) payload.province = it.province;
+    if (it.city) payload.city = it.city;
+  }
+  const j = await runGeoBuild(kind, payload);
+  invalidateGeoHierarchy(cc);
+  return j;
+}
+
+// hierarchyChildren 给条目下拉的层级树供子项：国家 → 省/州 → 城市。
+// 每次都从层级接口读数（有缓存），生成后刷新即可看到新的“已生成/条数”。
+async function hierarchyChildren(it) {
+  const cc = String(it.cc || '').toUpperCase();
+  const v = await loadGeoHierarchy(cc);
+  if (!(v.provinces || []).length) {
+    throw new Error(v.note || ('City 库里没有 ' + cc + ' 的省/市数据：这一层级只能按国家引用'));
+  }
+  if ((it.level || 0) === 0) {
+    return v.provinces.map(function (p) {
+      return { value: geoRefOfKey(p.key), label: cc + ' · ' + p.name, depth: 1, level: 1,
+        cc: cc, province: p.name, kind: 'country', generated: !!p.generated, entries: p.entries || 0,
+        expandable: (p.cities || []).length > 0, parentValue: it.value };
+    });
+  }
+  const prov = v.provinces.filter(function (p) { return p.name === it.province; })[0];
+  return ((prov && prov.cities) || []).map(function (c) {
+    return { value: geoRefOfKey(c.key), label: cc + ' · ' + it.province + ' · ' + c.name,
+      depth: 2, level: 2, cc: cc, province: it.province, city: c.name, kind: 'country',
+      generated: !!c.generated, entries: c.entries || 0, expandable: false, parentValue: it.value };
+  });
 }
 
 // createPicker 是可搜索多选组件：未生成的项仍然列出，置灰并给「生成」入口。
+// 传了 opts.onExpand 就是层级树：国家可展开省/州，省/州可展开城市，
+// 勾选哪一级就引用哪一级的集合键（cn / cn-jiangsu / cn-jiangsu-nanjing）。
 function createPicker(host, opts) {
-  const state = { selected: new Set(), q: '', open: false, extra: [] };
+  const state = { selected: new Set(), q: '', open: false, extra: [], expanded: new Set(), kids: {}, items: {} };
   host.innerHTML = '';
   const wrap = document.createElement('div');
   wrap.className = 'pick';
@@ -3222,19 +3418,76 @@ function createPicker(host, opts) {
     const num = ql.replace(/^as/, '');
     return /^\d+$/.test(num) && String(it.value).indexOf(num) === 0;
   }
+  // flatten 把“已展开”的子项拼进同一个列表：depth 只用于缩进，
+  // 搜索时也走进已加载的子项，避免省/市明明展开着却搜不到。
+  function flatten(items, q, depth, out) {
+    items.forEach(function (it) {
+      it.depth = depth;
+      state.items[it.value] = it;
+      if (matches(it, q)) out.push(it);
+      const kids = state.kids[it.value] || [];
+      if (state.expanded.has(it.value) && kids.length) flatten(kids, q, depth + 1, out);
+    });
+    return out;
+  }
   function render() {
     const q = state.q.trim();
     list.innerHTML = '';
-    const rows = allItems().filter(function (it) { return matches(it, q); }).slice(0, 200);
+    const rows = flatten(allItems(), q, 0, []).slice(0, 200);
     if (!rows.length) {
       const d = document.createElement('div');
       d.className = 'pickempty';
       d.textContent = q ? '没有匹配项（库里没有这个值）' : '还没有可选项：先在上方装 GeoLite2 库';
       list.appendChild(d);
     }
+    if (!hint.textContent) {
+      hint.className = 'pickhint';
+      if (q && opts.onExpand) hint.textContent = '搜索范围包含已展开的省/市：展开国家可把它的省/市一起纳入搜索。';
+      else if (!q && opts.onExpand) hint.textContent = '点国家前的 ▸ 展开省/州与城市：勾选哪一级就引用哪一级的集合键。';
+    }
     rows.forEach(function (it) {
       const row = document.createElement('label');
       row.className = 'pickitem' + (it.generated ? '' : ' off');
+      row.style.paddingLeft = (6 + (it.depth || 0) * 14) + 'px';
+      if (it.depth) row.title = '层级引用：' + it.value;
+      if (opts.onExpand && it.expandable) {
+        const tg = document.createElement('button');
+        tg.type = 'button';
+        tg.className = 'picktoggle';
+        tg.textContent = state.expanded.has(it.value) ? '▾' : '▸';
+        tg.title = state.expanded.has(it.value) ? '收起下一级' : '展开下一级（省/州或城市）';
+        tg.onclick = async function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (state.expanded.has(it.value)) {
+            state.expanded.delete(it.value);
+            render();
+            return;
+          }
+          state.expanded.add(it.value);
+          if (!state.kids[it.value]) {
+            tg.disabled = true;
+            tg.textContent = '…';
+            try {
+              state.kids[it.value] = (await opts.onExpand(it)) || [];
+            } catch (e) {
+              state.kids[it.value] = [];
+              hint.className = 'pickhint warn';
+              hint.textContent = ((e && e.message) || ('展开 ' + it.label + ' 失败'));
+            }
+            if (!state.kids[it.value].length && !hint.textContent) {
+              hint.className = 'pickhint warn';
+              hint.textContent = it.label + ' 没有下一级可选项。';
+            }
+          }
+          render();
+        };
+        row.appendChild(tg);
+      } else if (opts.onExpand) {
+        const pad = document.createElement('span');
+        pad.className = 'pickpad';
+        row.appendChild(pad);
+      }
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = state.selected.has(it.value);
@@ -3263,9 +3516,15 @@ function createPicker(host, opts) {
           gb.textContent = '生成中…';
           hint.className = 'pickhint warn';
           hint.textContent = '正在生成 ' + it.label + '…';
-          opts.onGenerate(it.value).then(function () {
+          opts.onGenerate(it).then(async function () {
             state.selected.add(it.value);
             state.extra = [];
+            // 生成会改变父节点的“已生成/条数”，重新拉一次父级子项，避免界面停在旧状态。
+            if (it.parentValue) delete state.kids[it.parentValue];
+            const parent = it.parentValue ? state.items[it.parentValue] : null;
+            if (parent && opts.onExpand) {
+              try { state.kids[it.parentValue] = (await opts.onExpand(parent)) || []; } catch (e) {}
+            }
             hint.className = 'pickhint ok';
             hint.textContent = it.label + ' 已生成，已自动勾选';
             summary();
@@ -3344,20 +3603,22 @@ function initEntryPickers() {
   const countryItems = function () {
     return ((geoCollData && geoCollData.countries) || []).map(function (c) {
       return { value: c.code, label: c.code + (c.name ? ' · ' + c.name : ''),
-        generated: !!c.generated, entries: c.entries || 0 };
+        generated: !!c.generated, entries: c.entries || 0,
+        depth: 0, level: 0, cc: c.code, kind: 'country', expandable: true };
     });
   };
   const asnItems = function () {
     return ((geoCollData && geoCollData.asns) || []).map(function (a) {
       return { value: a.asn, label: 'AS' + a.asn + (a.name ? ' · ' + a.name : ''),
-        generated: !!a.generated, entries: a.entries || 0 };
+        generated: !!a.generated, entries: a.entries || 0, kind: 'asn' };
     });
   };
   ['ae', 'de'].forEach(function (prefix) {
     entryPickers[prefix + 'Country'] = createPicker($(prefix + '-country'), {
-      placeholder: '选择国家（可多选）',
+      placeholder: '选择国家/省/市（可多选，展开国家后可选到省/市）',
       searchPlaceholder: '搜索国家名或代码，如 CN / 中国',
       items: countryItems,
+      onExpand: hierarchyChildren,
       onGenerate: generateCountryCollection,
     });
     entryPickers[prefix + 'Asn'] = createPicker($(prefix + '-asn'), {
@@ -3391,9 +3652,12 @@ function collectionRow(c) {
   const row = document.createElement('div');
   row.className = 'pitem';
   row.style.flexWrap = 'wrap';
+  // 层级缩进：国家（0）→ 省/州（1）→ 城市（2），一眼能看出父子关系。
+  row.style.paddingLeft = (6 + (c.level || 0) * 18) + 'px';
   const code = document.createElement('code');
   code.style.whiteSpace = 'normal';
-  code.textContent = c.label + (c.name ? ' ' + c.name : '') + ' [' + c.key + '] · '
+  const levelMark = (c.level || 0) > 0 ? '↳ ' : '';
+  code.textContent = levelMark + c.label + (c.name ? ' ' + c.name : '') + ' [' + c.key + '] · '
     + c.entries + ' 条 · ' + fmtTime(c.built_at);
   row.appendChild(code);
   if (c.suspicious) {
@@ -3403,10 +3667,18 @@ function collectionRow(c) {
     badge.title = c.suspicion || '条数明显少于库内该目标';
     row.appendChild(badge);
   }
-  if (c.suspicious) {
+  if (c.legacy_unknown) {
+    const badge = document.createElement('span');
+    badge.className = 'warnbadge';
+    badge.textContent = '来源不明';
+    badge.title = c.legacy_why || '旧数据没有记录生成时的省/市筛选参数';
+    row.appendChild(badge);
+  }
+  if (c.suspicious || c.legacy_unknown) {
     const why = document.createElement('span');
     why.className = 'whysmall';
-    why.textContent = (c.suspicion || '条数明显少于库内该目标') + (c.rebuildable ? '；点「重建」生成完整集合' : '');
+    why.textContent = (c.legacy_unknown ? (c.legacy_why || '') : (c.suspicion || ''))
+      + (c.rebuildable ? '；点「' + (c.legacy_unknown ? '按全国重建' : '重建') + '」生成完整集合' : '');
     row.appendChild(why);
   }
   const refs = document.createElement('span');
@@ -3420,14 +3692,17 @@ function collectionRow(c) {
   const ops = document.createElement('span');
   ops.style.cssText = 'margin-left:auto;display:flex;gap:6px';
   const rb = document.createElement('button');
-  rb.textContent = c.suspicious ? '重建（补全）' : '重建';
+  rb.textContent = c.legacy_unknown ? '按全国重建' : (c.suspicious ? '重建（补全）' : '重建');
   rb.disabled = !c.rebuildable;
-  rb.title = c.rebuildable ? '按当前库重新生成这个集合' : '缺库或自定义键，不能一键重建';
-  if (c.suspicious && c.rebuildable) rb.className = 'primary';
+  rb.title = c.rebuildable
+    ? (c.legacy_unknown ? '按全国重新生成这个旧键（覆盖原集合）' : '按当前库重新生成这个集合')
+    : '缺库或自定义键，不能一键重建';
+  if ((c.suspicious || c.legacy_unknown) && c.rebuildable) rb.className = 'primary';
   rb.onclick = function () { rebuildCollection(c, rb); };
   const del = document.createElement('button');
   del.className = 'danger';
-  del.textContent = '删除';
+  del.textContent = c.legacy_unknown ? '弃用' : '删除';
+  del.title = c.legacy_unknown ? '弃用：从状态库删掉这个键，改用带层级的新集合' : '删除集合（不动已生效的内核规则）';
   del.onclick = function () { deleteCollection(c); };
   ops.appendChild(rb);
   ops.appendChild(del);
@@ -3436,16 +3711,19 @@ function collectionRow(c) {
 }
 
 async function deleteCollection(c) {
-  if (!confirm('删除集合 ' + c.label + '（' + c.entries + ' 条前缀）？\n\n' + collectionImpact(c) +
-    '\n\n只改状态库，不动已生效的内核规则。')) return;
+  const what = c.legacy_unknown ? '弃用集合 ' : '删除集合 ';
+  if (!confirm(what + c.label + '（' + c.entries + ' 条前缀）？\n\n' + collectionImpact(c) +
+    '\n\n只改状态库，不动已生效的内核规则。' +
+    (c.legacy_unknown ? '\n\n弃用后请改用带层级的新集合（如 CN-jiangsu），不要再引用 ' + c.key + '。' : ''))) return;
   try {
     await api('/api/v1/geo/collections', { method: 'POST', json: true,
       body: JSON.stringify({ action: 'delete', key: c.key, confirm: true }) });
+    invalidateGeoHierarchy();
     await loadGeoCollections(true);
     await loadPolicy().catch(function () {});
-    setMsg('geo-msg', '已删除集合 ' + c.label + '（' + c.entries + ' 条）', 'ok');
+    setMsg('geo-msg', (c.legacy_unknown ? '已弃用' : '已删除') + '集合 ' + c.label + '（' + c.entries + ' 条）', 'ok');
   } catch (e) {
-    setMsg('geo-msg', '删除 ' + c.label + ' 失败：' + e.message, 'bad');
+    setMsg('geo-msg', (c.legacy_unknown ? '弃用 ' : '删除 ') + c.label + ' 失败：' + e.message, 'bad');
   }
 }
 
@@ -3461,6 +3739,7 @@ async function rebuildCollection(c, btn) {
     if (!j || j.status === 'error') throw new Error((j && j.error) || '构建失败');
     const built = (j.result && j.result.countries) || [];
     const got = built.length ? built[0].prefixes : 0;
+    invalidateGeoHierarchy();
     await loadGeoCollections(true);
     await loadPolicy().catch(function () {});
     setMsg('geo-msg', '已重建集合 ' + c.label + '：' + got + ' 个前缀（需重新应用策略才生效）', 'ok');
@@ -3499,13 +3778,72 @@ function renderGeoCollections() {
   }
   const list = document.createElement('div');
   list.className = 'iplist';
-  list.style.maxHeight = '260px';
+  list.style.maxHeight = '280px';
   list.style.marginTop = '6px';
-  if (!(d.collections || []).length) {
-    list.textContent = '（还没有集合：在下方『地理与账号』里选国家后点「保存并生成集合」，或在条目下拉里点「生成」）';
+  const colls = d.collections || [];
+  if (!colls.length) {
+    list.textContent = '（还没有集合：在下方『地理与账号』里选国家/省/市后点「保存并生成集合」，或在条目下拉里点「生成」）';
   }
-  (d.collections || []).forEach(function (c) { list.appendChild(collectionRow(c)); });
+  // 按层级分组：同一国家/ASN 的全国、省/州、市集合排在一起，子级缩进显示。
+  const groupIndex = {};
+  const groups = [];
+  colls.forEach(function (c) {
+    const gk = collectionGroupKey(c);
+    if (!groupIndex[gk]) {
+      groupIndex[gk] = { key: gk, items: [] };
+      groups.push(groupIndex[gk]);
+    }
+    groupIndex[gk].items.push(c);
+  });
+  groups.forEach(function (g) {
+    list.appendChild(collectionGroupHeader(g));
+    g.items.forEach(function (c) { list.appendChild(collectionRow(c)); });
+  });
   box.appendChild(list);
+}
+
+// collectionGroupKey 把集合归到“哪个国家/ASN”下：层级不同的集合共享同一组。
+function collectionGroupKey(c) {
+  if (c.kind === 'country') {
+    return 'country:' + (c.country || String(c.key).slice(0, 2).toUpperCase());
+  }
+  return c.kind === 'asn' ? 'asn' : 'custom';
+}
+
+function collectionGroupHeader(g) {
+  const head = document.createElement('div');
+  head.className = 'geogroup';
+  const name = document.createElement('span');
+  if (g.key === 'asn') {
+    name.textContent = 'ASN（自治域）';
+  } else if (g.key === 'custom') {
+    name.textContent = '自定义键';
+  } else {
+    const cc = g.key.slice('country:'.length);
+    const opt = geoCountryOption(cc);
+    name.textContent = cc + (opt && opt.name ? ' · ' + opt.name : '');
+  }
+  const levels = [0, 0, 0];
+  let entries = 0;
+  g.items.forEach(function (c) {
+    const lv = Math.min(2, Math.max(0, c.level || 0));
+    levels[lv]++;
+    entries += c.entries || 0;
+  });
+  const parts = [];
+  if (g.key === 'asn' || g.key === 'custom') {
+    parts.push(g.items.length + ' 个集合');
+  } else {
+    if (levels[0]) parts.push('全国 ' + levels[0]);
+    if (levels[1]) parts.push('省级 ' + levels[1]);
+    if (levels[2]) parts.push('市级 ' + levels[2]);
+  }
+  const meta = document.createElement('span');
+  meta.className = 'meta';
+  meta.textContent = (parts.length ? parts.join(' · ') + ' · ' : '') + entries + ' 条前缀';
+  head.appendChild(name);
+  head.appendChild(meta);
+  return head;
 }
 
 // ---------- 手动扫描 / 隔离区 ----------

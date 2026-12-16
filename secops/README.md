@@ -3271,6 +3271,98 @@ ip saddr != @allow4 ip saddr != @allow_geo4 ip saddr != @allow_asn4 counter drop
 
 ---
 
+## 6.42 地理集合层级命名：键跟选择走 + 历史 `cn` 的来源不明标记（2026-12-16）
+
+6.40 追查出的根因是**筛选语义丢失**：`state.Geo` 只按集合键存，`cn` 既可能是全国也可能只是江苏。
+本节把键改成"由实际选择推导"，并给无法确认口径的旧集合加上标记与处置入口。
+
+### 6.42.1 命名规则
+
+键只由用户实际选到的那一级推导（`internal/geo/naming.go`），省/市名先做 slug（小写、非 `[a-z0-9]` 折叠成 `-`）：
+
+| 选择 | 集合键 | 展示名 |
+|------|--------|--------|
+| CN | `cn` | `CN` |
+| CN + Jiangsu | `cn-jiangsu` | `CN · Jiangsu` |
+| CN + Jiangsu + Nanjing | `cn-jiangsu-nanjing` | `CN · Jiangsu · Nanjing` |
+
+- 不同层级天然不同键，**互不覆盖**；生成入口与 API 都按同一规则算键，不接受"两个字母键装一个省"。
+- **选了城市必须同时选省/州**：库里的城市名可能跨省，否则直接 400 并说明原因。
+- 策略条目仍然写 `countries`，值可以是层级引用（`CN` / `CN-jiangsu` / `CN-jiangsu-nanjing`），
+  编译时按层级**精确**取集合，不再把省/市集合折算进国家（`policy/geo.go`）；缺这一层级的集合明确报错，不产出空集合。
+- `state.Geo` 新增 `params`（country/province/city），SQLite 自动补列（`ALTER TABLE geo ADD COLUMN params`）；
+  旧行 `params` 为空 = 生成参数不可考。旧 `city:<国家码>` 键仍按国家解析，保持历史行为。
+
+### 6.42.2 界面
+
+- **生成入口改三级联动**：国家输入 + 省/州下拉 + 城市下拉，省/市列表来自 City 库
+  （新接口 `GET /api/v1/geo/hierarchy?country=CN`，首次扫一遍 566 MB City CSV，
+  之后读 `state/geo/city-hierarchy.json`，按「路径|大小|mtime」签名失效）；下拉项直接标「已生成 N 条 / 未生成」，
+  下面实时预览「将生成集合键：cn-jiangsu · 显示名：CN · Jiangsu」。没有 City 库或多选国家时明确置灰并说明原因。
+- **条目编辑器国家选择升级为层级树**：国家前 `▸` 展开省/州，再展开城市；勾选哪一级就引用哪一级，
+  右侧显示「N 条 / 未生成」，未生成可就地「生成」并自动勾选；已选的层级引用在条目列表里显示成
+  `CN · Jiangsu（766 条）`，缺集合显示「缺集合」。
+- **集合清单按层级分组**：同一国家/ASN 一个分组头（`CN · China 全国 1 · 省级 2 · 市级 1 · 2220 条前缀`），
+  子级缩进显示父子关系；生成/重建后清单强制刷新（`loadGeo()` 里改为 `loadGeoCollections(true)`）。
+
+### 6.42.3 历史数据处置
+
+- 旧 `cn`（38 条，最后一次是 12-15 22:19 按济南筛的构建，`params` 为空）在清单里标
+  **「⚠ 条数偏低」「来源不明」**，原因行写明"旧数据没有记录生成时的省/市筛选参数，无法确认它是不是全国"；
+- 两个动作：**「按全国重建」**（`rebuild` 对两位字母旧键按全国生成，覆盖原键；生成后仍需重新应用策略）
+  与 **「弃用」**（删除该键，确认框会列出仍引用它的策略条目，提示改用带层级的新键）；
+- 切回国家级粒度时自动清掉 `runtime-settings.json` 里残留的 `provinces`/`cities`
+  （本次实测把 `["Jiangsu"]` / `["Nanjing"]` 清空），避免"参数还在、但从未生效"的误导。
+
+### 6.42.4 真机验证（dev-122，2026-12-16）
+
+City 库：GeoLite2-City-CSV `20261211`、5678228 行、540 MB；逐行统计（`country_code/state_prov/city_name`）。
+
+| 生成（页面三级联动） | 集合 | 前缀数 | 构建命中行数 | 库内同区域行数 |
+|----------------------|------|--------|--------------|----------------|
+| CN + Jiangsu | `cn-jiangsu` | 766 | 1117 | 1117 |
+| CN + Jiangsu + Nanjing | `cn-jiangsu-nanjing` | 211 | 233 | 233 |
+| CN + Beijing（省级） | `cn-beijing` | 1205 | 1424 | 1424 |
+
+- **层级不覆盖**：同一时刻 `cn=38`、`cn-jiangsu=766`、`cn-jiangsu-nanjing=211`、`cn-beijing=1205` 并存，
+  `GET /api/v1/geo/collections` 回显 `level/parent_key`（1/`cn`、2/`cn-jiangsu`）与分组计数。
+- **netns 验证同一来源不同粒度通断**：`vgeo0`(192.168.150.1/24) ↔ `nsgeo` 内 `vgeo1`(192.168.150.2/24)，
+  根侧 `python3 -m http.server 18080`；测试源用集合里的真实地址：
+  南京 `1.13.0.5`（`cn-jiangsu` 与 `cn-jiangsu-nanjing` 首条均为 `1.13.0.0/20`）、北京 `1.92.1.5`（`cn-beijing` 首条 `1.92.0.0/16`）。
+
+| 临时 `deny_entries` | 1.13.0.5（南京） | 1.92.1.5（北京） |
+|---------------------|------------------|------------------|
+| 基线（无测试条目） | CONNECT_OK | CONNECT_OK |
+| `CN-Jiangsu` | **CONNECT_FAIL（超时）** | CONNECT_OK |
+| `CN-Beijing` | CONNECT_OK | **CONNECT_FAIL（超时）** |
+| 还原备份后 | CONNECT_OK | CONNECT_OK |
+
+  每次 apply 都产生快照并在 60 秒确认窗内用返回的 token `secops fw confirm` 生效；
+  验证后 `cp /tmp/fw.json.bak` 还原并再次 apply+confirm，`diff` 与备份一致，netns/veth/监听/临时文件全部删除，
+  `secopsd`/`secops-web` 均 active，未改 ufw 与默认策略。
+- **布局**：1280px（`documentElement.scrollWidth=1265`）与 960px（945）均无横向溢出；
+  960px 下三级下拉同排、集合清单与分组头正常换行；控制台无 error。
+- **`make check`（dev-122）全绿**（gofmt + vet + `go test -race ./...`）。
+
+### 6.42.5 单测
+
+- `TestSlug`/`TestCollectionKey`/`TestCollectionLabel`/`TestValidCollectionRef`：slug 折叠、
+  三层键推导、城市缺省报错、层级引用格式；
+- `TestGeoHierarchy*`：省/市清单、已生成标记与条数、缓存签名失效；
+- `TestGeoSettingsCityBuildUsesProvince`：省级 `cn-beijing` 与市级 `cn-fujian-fuzhou` 保存即生成，键与 `params` 正确；
+- `TestGeoSettingsClearsProvinceResidue`：切回国家级时清空残留 `provinces`；
+- `TestGeoSettingsScopeValidation` / `TestGeoCollectionRebuild*`：非法粒度、旧自定义键不能安全重建等错误文案；
+- `go test ./internal/policy -run Geo`：层级引用精确解析、缺该层级报错、旧两字母键保持旧文案。
+
+### 6.42.6 已知限制
+
+- 首次打开层级联动要扫一遍 City 库（dev-122 566 MB 约二十秒），之后走落盘缓存；
+- 条目下拉只搜索"已展开"的省/市（界面有提示：先展开国家），避免一次拉全库；
+- 直辖市等省/市同名时按三段生成（市级 Beijing 是 `cn-beijing-beijing`），这是为了不与省级 `cn-beijing` 互相覆盖；
+- 生成/重建只改 state，防火墙仍要重新应用一次才生效。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash

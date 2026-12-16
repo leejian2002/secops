@@ -133,6 +133,18 @@ func (s *Server) handleGeoBuild(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "按市筛选需要 City 库：把 kind 设为 city，并用 GeoLite2-City 数据文件")
 		return
 	}
+	if province != "" && kind != geo.KindCity {
+		writeErr(w, http.StatusBadRequest, "按省/州筛选需要 City 库（Country 库没有省字段）：把 kind 设为 city")
+		return
+	}
+	if city != "" && province == "" {
+		writeErr(w, http.StatusBadRequest, "选了城市就必须同时选省/州：同名城市可能跨省，不能只按城市名定位")
+		return
+	}
+	if (province != "" || city != "") && len(countries) != 1 {
+		writeErr(w, http.StatusBadRequest, "按省/市生成时一次只能选一个国家（每个层级各自一个集合键）")
+		return
+	}
 	skipHeader := req.SkipHeader
 	mode := s.Cfg.Geo.Mode
 
@@ -214,7 +226,7 @@ func (s *Server) runGeoBuild(csvPath, kind string, countries []string, asns []in
 	if strings.Contains(strings.ToLower(filepath.Base(csvPath)), "geolite2") {
 		source = "MaxMind GeoLite2 " + label + "（本机 CSV）"
 	}
-	build := func(target string, fn func() ([]netip.Prefix, int, int, error), k string) {
+	build := func(target string, fn func() ([]netip.Prefix, int, int, error), k string, params *store.GeoParams) {
 		pref, matched, total, berr := fn()
 		if berr != nil {
 			res.Warnings = append(res.Warnings, target+"："+berr.Error())
@@ -222,7 +234,7 @@ func (s *Server) runGeoBuild(csvPath, kind string, countries []string, asns []in
 		}
 		st.Geo[k] = store.GeoState{
 			Key: k, Mode: mode, Source: source,
-			BuiltAt: time.Now().UTC(), Entries: prefixStrings(pref),
+			BuiltAt: time.Now().UTC(), Entries: prefixStrings(pref), Params: params,
 		}
 		res.Built = append(res.Built, k)
 		res.Countries = append(res.Countries, geoBuildCountry{
@@ -244,15 +256,30 @@ func (s *Server) runGeoBuild(csvPath, kind string, countries []string, asns []in
 				}
 				defer f.Close()
 				return geo.BuildASN(f, geo.ASNOptions{ASN: asn, SkipHeader: skipHeader, MaxEntries: 500000})
-			}, k)
+			}, k, nil)
 		}
 	} else {
 		for _, cc := range countries {
+			// 键跟着选择走：国家 → cn；国家+省 → cn-jiangsu；国家+省+市 → cn-jiangsu-nanjing。
+			// 不同粒度必然是不同键，不会互相覆盖。
 			k := strings.ToLower(cc)
 			if key != "" {
 				k = key
+			} else if province != "" || city != "" {
+				derived, derr := geo.CollectionKey(cc, province, city)
+				if derr != nil {
+					res.Warnings = append(res.Warnings, cc+"："+derr.Error())
+					continue
+				}
+				k = derived
+			}
+			params := &store.GeoParams{
+				Country: strings.ToUpper(cc), Province: strings.TrimSpace(province), City: strings.TrimSpace(city),
 			}
 			target := cc
+			if province != "" || city != "" {
+				target = geo.CollectionLabel(cc, province, city)
+			}
 			build(target, func() ([]netip.Prefix, int, int, error) {
 				f, err := os.Open(csvPath)
 				if err != nil {
@@ -263,7 +290,7 @@ func (s *Server) runGeoBuild(csvPath, kind string, countries []string, asns []in
 					Country: cc, Province: province, City: city,
 					SkipHeader: skipHeader, MaxEntries: 500000,
 				})
-			}, k)
+			}, k, params)
 		}
 	}
 	if len(res.Built) == 0 {

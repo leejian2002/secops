@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"secops/internal/geo"
 	"secops/internal/netutil"
 	"secops/internal/store"
 )
@@ -26,7 +27,9 @@ type SourceEntry struct {
 }
 
 // GeoIndex 是 state.Geo 的只读索引：
-// 国家键沿用旧版小写国家码（"cn"），ASN 键为 "asn:<号>"。
+// 国家/省/市集合按规范化键（"cn" / "cn-jiangsu" / "cn-jiangsu-nanjing"）精确索引，
+// ASN 键为 "asn:<号>"。层级之间不互相合并：引用 CN 只会用 `cn`，不会把省/市集合算进去。
+// 旧版 "city:<国家码>" 键仍按国家解析，保持历史行为。
 type GeoIndex struct {
 	Countries map[string][]netip.Prefix
 	ASNs      map[int][]netip.Prefix
@@ -87,16 +90,19 @@ func (idx GeoIndex) resolveEntry(e SourceEntry, field string, i int) (entrySourc
 		out.plain = append(out.plain, ps...)
 	}
 	for _, raw := range e.Countries {
-		cc := strings.ToUpper(strings.TrimSpace(raw))
-		if cc == "" {
+		ref := strings.ToLower(strings.TrimSpace(raw))
+		if ref == "" {
 			continue
 		}
-		if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
-			return out, fmt.Errorf("%s[%d] 国家代码必须是两位字母（ISO-3166 alpha-2）：%q", field, i, raw)
+		if !geo.ValidCollectionRef(ref) {
+			return out, fmt.Errorf("%s[%d] 地理集合引用格式不对：%q（应为 CN / CN-jiangsu / CN-jiangsu-nanjing 这种层级键）", field, i, raw)
 		}
-		ps, ok := idx.Countries[strings.ToLower(cc)]
+		ps, ok := idx.Countries[ref]
 		if !ok || len(ps) == 0 {
-			return out, fmt.Errorf("%s[%d] 引用国家 %s，但状态库里没有该国家的集合：先装 GeoLite2 Country 或 City 库并在‘国家/省’里生成（缺库不允许静默变成空集合）", field, i, cc)
+			if len(ref) == 2 {
+				return out, fmt.Errorf("%s[%d] 引用国家 %s，但状态库里没有该国家的集合：先装 GeoLite2 Country 或 City 库并生成该国家（缺库不允许静默变成空集合）", field, i, strings.ToUpper(raw))
+			}
+			return out, fmt.Errorf("%s[%d] 引用 %s，但状态库里没有这一层级的集合：先在『地理与集合』里按该层级生成（缺集合不允许静默变成空集合）", field, i, strings.ToUpper(raw))
 		}
 		out.plain = append(out.plain, ps...)
 	}

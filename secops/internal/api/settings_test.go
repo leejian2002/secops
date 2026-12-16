@@ -215,6 +215,79 @@ func TestGeoSettingsScopeValidation(t *testing.T) {
 	}
 }
 
+// TestGeoSettingsClearsProvinceResidue 验证切回国家级时清掉残留的省/市参数：
+// 旧版按省生成后会在 runtime-settings.json 留下 provinces:["JIANGSU"]，
+// 它不再参与生成（键由选择推导），留着只会让排查误判生成口径。
+func TestGeoSettingsClearsProvinceResidue(t *testing.T) {
+	s := newSettingsTestServer(t)
+	rec := postJSON(t, s.handleGeoSettings,
+		`{"mode":"deny-only","granularity":"country","countries":["CN"],"provinces":["JIANGSU"],"no_build":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("保存应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	rt, err := config.LoadRuntimeSettings(s.Paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.Geo.Provinces != nil && len(*rt.Geo.Provinces) != 0 {
+		t.Fatalf("国家级不应保留省/州参数：%v", *rt.Geo.Provinces)
+	}
+	if len(s.Cfg.Geo.Provinces) != 0 {
+		t.Fatalf("内存配置也不应保留省/州参数：%v", s.Cfg.Geo.Provinces)
+	}
+}
+
+// TestGeoSettingsCityBuildUsesProvince 验证省/市粒度的“保存即生成”：
+// 键必须是层级键（cn-beijing / cn-fujian-fuzhou），所以生成时必须把省/州一起传给构建，
+// 不能只给城市（否则会因“同名城市可能跨省”被拒绝）。
+func TestGeoSettingsCityBuildUsesProvince(t *testing.T) {
+	s := newSettingsTestServer(t)
+	// 城市粒度读的是 City 库路径（GeoDataFile 指向 Country 库，不能混用）。
+	dataFile := config.GeoLibraryFile(s.Paths.StateDir, geo.KindCity)
+	if err := os.MkdirAll(filepath.Dir(dataFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dataFile, []byte(geo.SampleCSV()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buildAndCheck := func(body, wantKey string, wantParams *store.GeoParams) {
+		t.Helper()
+		rec := postJSON(t, s.handleGeoSettings, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("保存应 200，实际 %d: %s", rec.Code, rec.Body.String())
+		}
+		var started struct {
+			Job *jobState `json:"job"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
+			t.Fatal(err)
+		}
+		if started.Job == nil {
+			t.Fatalf("省/市粒度保存后应启动生成：%s", rec.Body.String())
+		}
+		job := waitJob(t, s.handleGeoBuildStatus, started.Job.ID)
+		if job.Status != jobDone {
+			t.Fatalf("生成应成功，实际 %s: %s", job.Status, job.Error)
+		}
+		st, err := store.Load(s.Paths.StatePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, ok := st.Geo[wantKey]
+		if !ok || len(g.Entries) == 0 {
+			t.Fatalf("应生成 %s 集合：%+v", wantKey, st.Geo)
+		}
+		if g.Params == nil || g.Params.Country != wantParams.Country ||
+			g.Params.Province != wantParams.Province || g.Params.City != wantParams.City {
+			t.Fatalf("集合应记录层级参数 %+v，实际 %+v", wantParams, g.Params)
+		}
+	}
+	buildAndCheck(`{"mode":"deny-only","granularity":"province","countries":["CN"],"provinces":["Beijing"],"cities":[]}`,
+		"cn-beijing", &store.GeoParams{Country: "CN", Province: "Beijing"})
+	buildAndCheck(`{"mode":"deny-only","granularity":"city","countries":["CN"],"provinces":["Fujian"],"cities":["Fuzhou"]}`,
+		"cn-fujian-fuzhou", &store.GeoParams{Country: "CN", Province: "Fujian", City: "Fuzhou"})
+}
+
 // TestGeoSettingsSaveThenBuild 验证"保存即生成"：
 // 没库/没国家时给出下一步提示且不建任务；装库后保存会真生成集合，并回显策略引用条数。
 func TestGeoSettingsSaveThenBuild(t *testing.T) {

@@ -40,13 +40,22 @@ type FeedState struct {
 	Entries []string `json:"entries"`
 }
 
-// GeoState 是一个 GeoIP 集合（按国家或国家+省州聚合后）。
+// GeoParams 是集合生成时的实际选择：国家必填，省/市可空。
+// 旧集合没有这段信息（nil），无法判断它到底是全国还是某个省。
+type GeoParams struct {
+	Country  string `json:"country,omitempty"`
+	Province string `json:"province,omitempty"`
+	City     string `json:"city,omitempty"`
+}
+
+// GeoState 是一个 GeoIP 集合（按国家或国家+省州/城市聚合后）。
 type GeoState struct {
-	Key     string    `json:"key"`
-	Mode    string    `json:"mode"`
-	Source  string    `json:"source"`
-	BuiltAt time.Time `json:"built_at"`
-	Entries []string  `json:"entries"`
+	Key     string     `json:"key"`
+	Mode    string     `json:"mode"`
+	Source  string     `json:"source"`
+	BuiltAt time.Time  `json:"built_at"`
+	Entries []string   `json:"entries"`
+	Params  *GeoParams `json:"params,omitempty"`
 }
 
 // ApplyRecord 记录最近一次规则生效，便于"重启后知道上一版长什么样"。
@@ -92,7 +101,8 @@ var schema = []string{
 		mode     TEXT NOT NULL,
 		source   TEXT NOT NULL,
 		built_at TEXT NOT NULL,
-		entries  TEXT NOT NULL
+		entries  TEXT NOT NULL,
+		params   TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE TABLE IF NOT EXISTS apply_record (
 		id          INTEGER PRIMARY KEY CHECK (id = 1),
@@ -152,6 +162,32 @@ func open(path string) (*sql.DB, error) {
 func ensureSchema(db *sql.DB) error {
 	for _, stmt := range schema {
 		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	// 兼容老库：geo.params 是新增列，缺了就补上（旧行默认空 = 参数不可考）。
+	rows, err := db.Query(`PRAGMA table_info(geo)`)
+	if err != nil {
+		return err
+	}
+	hasParams := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "params" {
+			hasParams = true
+		}
+	}
+	rows.Close()
+	if !hasParams {
+		if _, err := db.Exec(`ALTER TABLE geo ADD COLUMN params TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -345,14 +381,14 @@ func loadState(db *sql.DB) (*State, bool, error) {
 	}
 	rows.Close()
 
-	geoRows, err := db.Query(`SELECT geo_key, mode, source, built_at, entries FROM geo`)
+	geoRows, err := db.Query(`SELECT geo_key, mode, source, built_at, entries, params FROM geo`)
 	if err != nil {
 		return nil, false, err
 	}
 	for geoRows.Next() {
 		var g GeoState
-		var built, entries string
-		if err := geoRows.Scan(&g.Key, &g.Mode, &g.Source, &built, &entries); err != nil {
+		var built, entries, params string
+		if err := geoRows.Scan(&g.Key, &g.Mode, &g.Source, &built, &entries, &params); err != nil {
 			geoRows.Close()
 			return nil, false, err
 		}
@@ -360,6 +396,14 @@ func loadState(db *sql.DB) (*State, bool, error) {
 		if err := decodeStrings(entries, &g.Entries); err != nil {
 			geoRows.Close()
 			return nil, false, fmt.Errorf("GeoIP 集合 %s 的 entries 损坏: %w", g.Key, err)
+		}
+		if strings.TrimSpace(params) != "" {
+			var gp GeoParams
+			if err := json.Unmarshal([]byte(params), &gp); err != nil {
+				geoRows.Close()
+				return nil, false, fmt.Errorf("GeoIP 集合 %s 的 params 损坏: %w", g.Key, err)
+			}
+			g.Params = &gp
 		}
 		st.Geo[g.Key] = g
 	}
@@ -436,8 +480,16 @@ func saveState(db *sql.DB, s *State) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO geo(geo_key, mode, source, built_at, entries) VALUES (?, ?, ?, ?, ?)`,
-			key, g.Mode, g.Source, timeText(g.BuiltAt), entries); err != nil {
+		params := ""
+		if g.Params != nil {
+			b, err := json.Marshal(g.Params)
+			if err != nil {
+				return err
+			}
+			params = string(b)
+		}
+		if _, err := tx.Exec(`INSERT INTO geo(geo_key, mode, source, built_at, entries, params) VALUES (?, ?, ?, ?, ?, ?)`,
+			key, g.Mode, g.Source, timeText(g.BuiltAt), entries, params); err != nil {
 			return err
 		}
 	}

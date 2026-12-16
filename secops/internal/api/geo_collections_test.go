@@ -293,8 +293,8 @@ func TestGeoCollectionRebuildRejectsCustomKey(t *testing.T) {
 	s := newSettingsTestServer(t)
 	seedGeoState(t, s, map[string][]string{"my-set": {"1.0.0.0/24"}})
 	rec := postJSON(t, s.handleGeoCollections, `{"action":"rebuild","key":"my-set"}`)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "自定义集合键") {
-		t.Fatalf("自定义键应 400 并说明原因，实际 %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "没有记录层级参数") {
+		t.Fatalf("无参数旧键应 400 并说明无法还原层级，实际 %d: %s", rec.Code, rec.Body.String())
 	}
 }
 
