@@ -55,7 +55,7 @@ make build          # 产出 bin/secops
 ```
 
 服务器上装成服务，一条命令（含建账号、装二进制与 Web、装 unit、补 `api.allow_uids`、
-生成令牌、启动、自检）：
+生成令牌、启动、**有 nginx 时自动接入 `access.secops.log` 日志配置**、自检）：
 
 ```bash
 sudo bash deploy/install.sh            # 本地有这个包时

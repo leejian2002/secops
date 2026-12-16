@@ -73,6 +73,8 @@ func run(args []string) int {
 		return cmdF2B(args[1:])
 	case "scanwatch":
 		return cmdScanWatch(args[1:])
+	case "nginx-log":
+		return cmdNginxLog(args[1:])
 	case "rdns":
 		return cmdRDNS(args[1:])
 	case "ai":
@@ -120,6 +122,9 @@ func usage() {
                                 与 daemon 共用 scanwatch-*.json，不另存一份状态
   scanwatch [--log L] [--follow] [--rdns]
                                 手工回放 access log 识别疑似扫描/机器节奏（只输出事件，不封禁）
+  nginx-log [--dry-run] [--no-reload]
+                                让 nginx 产出 access.secops.log（安装脚本自动调用，幂等，
+                                没有 nginx 就跳过；改前备份，nginx -t 通过才 reload）
   rdns <ip> [--ua UA]           爬虫 rDNS 正反查（verified/mismatch/unknown）
   ai draft --log-source S --log F [--hint T] [--lines N]
                                 生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）

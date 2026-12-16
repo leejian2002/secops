@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # secops 一条命令安装脚本。
 #
-# 目标：把"装二进制 / 建目录 / 建账号 / 装 web / 装 systemd / 生成令牌 / 启动 / 自检"
-# 压成一条命令，且**可重复执行**（升级 = 再跑一次）。
+# 目标：把"装二进制 / 建目录 / 建账号 / 装 web / 装 systemd / 生成令牌 / 启动 /
+# nginx 日志接入 / 自检"压成一条命令，且**可重复执行**（升级 = 再跑一次）。
 #
 # 用法：
 #   sudo bash install.sh                     # 默认系统路径安装并启动
@@ -290,6 +290,18 @@ else
 	info "跳过 systemd（--no-systemd）"
 fi
 
+# ---------- 7.1 nginx 访问日志（scanwatch / fail2ban 的数据源） ----------
+# access.secops.log 只能由 nginx 的 log_format + access_log 产出；这一步把它接上，
+# 避免"开关开了却没有数据"。只加日志：不改现有 access_log、不加限流/蜜罐；
+# 没有 nginx 自动跳过（不装 nginx）；改前备份，nginx -t 通过才 reload，失败自动回滚。
+if [ -n "$PREFIX" ]; then
+	info "演练模式：跳过 nginx 日志接入（未改系统 nginx）"
+elif [ -x "$BIN_DIR/secops" ]; then
+	if ! "$BIN_DIR/secops" nginx-log; then
+		warn "nginx 日志接入未完成（secops 本体已装好）：可修好后重跑 sudo $BIN_DIR/secops nginx-log"
+	fi
+fi
+
 # ---------- 8. 自检 ----------
 say ""
 say "========== 安装完成 =========="
@@ -299,6 +311,9 @@ say "策略文件   : $POL（守护进程就读这一份；/etc/secops/policy �
 say "数据目录   : $DATA_DIR"
 say "Web 页面   : $WEB_DIR/index.html"
 say "Web 登录   : http://127.0.0.1:8443/setup （首次打开设置第一个账号）"
+if [ -z "$PREFIX" ]; then
+	say "扫描日志   : /var/log/nginx/access.secops.log（有 nginx 时由本脚本自动接入 log_format + access_log）"
+fi
 if [ "$WITH_SYSTEMD" -eq 1 ]; then
 	say "Web 令牌   : $TOKEN_FILE（0640 root:secops；Bearer 默认关闭，需在 config.json 设 web.bearer_enabled=true）"
 else

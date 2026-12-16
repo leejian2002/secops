@@ -209,9 +209,10 @@ func diagnoseMissingNginxLog(p Params) *DryRunProblem {
 		return prob
 	}
 	prob.Reason = fmt.Sprintf("nginx 日志 %s 不存在：当前 nginx 没有按 secops 片段记录这份日志"+
-		"（%s 只是可引用片段，安装脚本不会改你的 nginx 配置）", p.LogPath, "deploy/nginx/secops-anti-scan.conf")
+		"（%s 只是可引用片段；安装脚本只自动补 log_format + access_log，不含限流/蜜罐）", p.LogPath, "deploy/nginx/secops-anti-scan.conf")
 	prob.Steps = []string{
-		"把下面 A 段加进 /etc/nginx/nginx.conf 的 http { }（或单独放 /etc/nginx/conf.d/secops-log-format.conf，只放 A 段）",
+		"先重跑安装脚本里的自动接入：sudo secops nginx-log（没有 nginx 会跳过并说明原因）",
+		"或手工把下面 A 段加进 /etc/nginx/nginx.conf 的 http { }（单独放 /etc/nginx/conf.d/*.conf 只放 A 段）",
 		"把 B 段（access_log / 蜜罐 location）加进站点对应的 server { }",
 		"sudo nginx -t && sudo systemctl reload nginx",
 		fmt.Sprintf("访问一次站点后确认日志出现：ls -l %s，再点「预览」重试", p.LogPath),

@@ -1,0 +1,125 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"secops/internal/nginxlog"
+)
+
+// cmdNginxLog 是部署流程里的一步：让 nginx 产出 access.secops.log。
+//
+// 幂等：重复执行只会在"还没有"时补配置；没有 nginx 就跳过并说明；
+// 改前备份、nginx -t 通过才 reload，校验失败自动回滚。
+func cmdNginxLog(args []string) int {
+	fs := flag.NewFlagSet("nginx-log", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	conf := fs.String("nginx-conf", nginxlog.DefaultConfPath, "nginx 主配置路径")
+	logPath := fs.String("log-path", nginxlog.DefaultLogPath, "secops access log 路径（scanwatch 默认读它）")
+	format := fs.String("format", nginxlog.DefaultFormatName, "log_format 名称")
+	dry := fs.Bool("dry-run", false, "只打印将做的改动，不写文件")
+	noReload := fs.Bool("no-reload", false, "只写配置并校验，不 reload")
+	asJSON := fs.Bool("json", false, "以 JSON 输出")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	res, err := nginxlog.Apply(nginxlog.Options{
+		ConfPath:   *conf,
+		LogPath:    *logPath,
+		FormatName: *format,
+		DryRun:     *dry,
+		NoReload:   *noReload,
+	})
+	if *asJSON {
+		out := map[string]any{"result": res}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		printJSON(out)
+		if err != nil {
+			return 1
+		}
+		return 0
+	}
+	reportNginxLog(res)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[secops][nginx] 失败：%v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// reportNginxLog 把结果打成安装日志里一眼能看懂的行。
+func reportNginxLog(res nginxlog.Result) {
+	switch res.Status {
+	case "skipped":
+		fmt.Printf("[secops][nginx] 跳过：%s\n", res.Reason)
+	case "unchanged":
+		where := res.ConfFile
+		if where == "" {
+			where = "nginx"
+		}
+		fmt.Printf("[secops][nginx] 无需改动：%s 已经有等价的 log_format/access_log（重复执行不会重复追加）\n", where)
+	case "dry-run":
+		fmt.Printf("[secops][nginx] 演练（--dry-run），将做以下改动：\n")
+		if res.ConfFile != "" && res.ConfFileAction != "none" {
+			fmt.Printf("  %s：%s\n", res.ConfFile, actionText(res.ConfFileAction))
+		}
+		for _, f := range res.ServerFiles {
+			fmt.Printf("  %s：追加一行 access_log %s\n", f, res.LogPath)
+		}
+	case "applied":
+		if res.ConfFile != "" && res.ConfFileAction != "none" {
+			fmt.Printf("[secops][nginx] http 上下文：%s（%s）\n", res.ConfFile, actionText(res.ConfFileAction))
+		}
+		if len(res.ServerFiles) > 0 {
+			fmt.Printf("[secops][nginx] server 块追加 access_log：%d 个文件（%s）\n",
+				len(res.ServerFiles), joinBrief(res.ServerFiles))
+		}
+		if res.Validated {
+			fmt.Printf("[secops][nginx] nginx -t 通过")
+			if res.Reloaded {
+				fmt.Printf("，已 reload")
+			} else if !res.Running {
+				fmt.Printf("；nginx 当前未运行，下次启动自动生效")
+			} else {
+				fmt.Printf("；按要求未 reload")
+			}
+			fmt.Println()
+		}
+		fmt.Printf("[secops][nginx] 日志：%s（与原有 access.log 并行写，原日志不受影响）\n", res.LogPath)
+	}
+	for _, b := range res.Backups {
+		fmt.Printf("[secops][nginx] 备份：%s\n", b)
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "[secops][警告] %s\n", w)
+	}
+	if res.CheckOutput != "" {
+		fmt.Fprintf(os.Stderr, "[secops][nginx] nginx -t 输出：\n%s\n", res.CheckOutput)
+	}
+}
+
+func actionText(action string) string {
+	switch action {
+	case "created":
+		return "新建"
+	case "updated":
+		return "更新"
+	case "removed":
+		return "移除（已不再需要）"
+	default:
+		return "无需改动"
+	}
+}
+
+// joinBrief 只列前两个文件名，避免安装日志被长路径刷屏。
+func joinBrief(files []string) string {
+	if len(files) <= 2 {
+		return strings.Join(files, "、")
+	}
+	return strings.Join(files[:2], "、") + " 等"
+}
