@@ -969,11 +969,12 @@ ignoreregex ="></textarea>
     </div>
     <div id="audittable" style="margin-top:10px;color:var(--muted)">（未加载）</div>
     <div class="row">
-      <button id="auditfirst">首页</button>
-      <button id="auditprev">上一页</button>
-      <span id="auditpage" class="msg"></span>
-      <button id="auditnext">下一页</button>
-      <button id="auditlast">末页</button>
+      <button id="auditprev" title="上一页">&lt;</button>
+      <span id="auditpager" class="msg"></span>
+      <button id="auditnext" title="下一页">&gt;</button>
+      <span style="margin-left:6px">跳至</span>
+      <input id="auditjump" type="number" min="1" style="width:54px" title="页码">
+      <span>页</span>
     </div>
     <p style="color:var(--muted);margin:10px 0 0">
       审计是追加写 + 哈希链，任何一条被改动都会让后续校验失败。导出会把“谁在什么时候导出了审计”本身记进链里。
@@ -1328,14 +1329,43 @@ async function loadAudit(reset) {
     ? '审计行数过多已截断，请用动作/关键字收窄'
     : '匹配 ' + r.total + ' 条';
   $('auditmsg').className = 'msg ' + (r.truncated ? 'bad' : '');
-  // 倒序：第 1 页是最新一页，越往后越旧
-  const from = r.total ? auditPage.offset + 1 : 0;
-  const to = auditPage.offset + r.returned;
-  $('auditpage').textContent = '第 ' + from + '–' + to + ' 条 / 共 ' + r.total + ' 条（时间倒序）';
-  $('auditfirst').disabled = auditPage.offset === 0;
-  $('auditprev').disabled = auditPage.offset === 0;
-  $('auditnext').disabled = auditPage.offset + r.returned >= auditPage.total;
-  $('auditlast').disabled = auditPage.offset + r.returned >= auditPage.total;
+  renderAuditPager(r.total, r.returned);
+}
+
+// 渲染分页：< 1 2 3 4 5 … 58 59 60 > 跳至 [ ] 页
+// 倒序：第 1 页是最新一页，越往后越旧。
+function renderAuditPager(total, returned) {
+  const pages = Math.max(1, Math.ceil(total / auditPage.limit));
+  const cur = Math.floor(auditPage.offset / auditPage.limit) + 1;
+  const box = $('auditpager');
+  box.innerHTML = '';
+
+  const mkBtn = (label, page) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    if (page === cur) { b.className = 'primary'; b.disabled = true; }
+    b.onclick = () => { auditPage.offset = (page - 1) * auditPage.limit; loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad')); };
+    return b;
+  };
+
+  const pageBtns = (start, end) => { for (let p = start; p <= end; p++) box.appendChild(mkBtn(String(p), p)); };
+  const dot = () => { const s = document.createElement('span'); s.textContent = '…'; s.style.padding = '0 2px'; box.appendChild(s); };
+
+  if (pages <= 7) {
+    pageBtns(1, pages);
+  } else {
+    pageBtns(1, 3);
+    if (cur > 4) dot();
+    if (cur <= 6) pageBtns(4, 6);
+    else pageBtns(cur - 1, Math.min(pages - 1, cur + 1));
+    if (cur < pages - 3) dot();
+    pageBtns(Math.max(4, pages - 2), pages);
+  }
+
+  $('auditprev').disabled = cur <= 1;
+  $('auditnext').disabled = cur >= pages;
+  $('auditjump').max = pages;
+  $('auditjump').value = cur;
 }
 
 async function exportAudit(format) {
@@ -5316,20 +5346,20 @@ $('auditprev').onclick = () => {
   auditPage.offset = Math.max(0, auditPage.offset - auditPage.limit);
   loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
 };
-$('auditfirst').onclick = () => {
-  auditPage.offset = 0;
-  loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
-};
 $('auditnext').onclick = () => {
   if (auditPage.offset + auditPage.limit >= auditPage.total) return;
   auditPage.offset += auditPage.limit;
   loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
 };
-$('auditlast').onclick = () => {
-  if (auditPage.offset + auditPage.limit >= auditPage.total) return;
-  auditPage.offset = Math.max(0, (Math.ceil(auditPage.total / auditPage.limit) - 1) * auditPage.limit);
+$('auditjump').onchange = () => {
+  const pages = Math.max(1, Math.ceil(auditPage.total / auditPage.limit));
+  let p = parseInt($('auditjump').value, 10);
+  if (isNaN(p)) { $('auditjump').value = Math.floor(auditPage.offset / auditPage.limit) + 1; return; }
+  p = Math.min(pages, Math.max(1, p));
+  auditPage.offset = (p - 1) * auditPage.limit;
   loadAudit(false).catch(e => setMsg('auditmsg', '查询失败：' + e.message, 'bad'));
 };
+$('auditjump').onkeydown = (ev) => { if (ev.key === 'Enter') { $('auditjump').onchange(); } };
 $('auditverify').onclick = async () => {
   try {
     const r = await api('/api/v1/audit/verify');
