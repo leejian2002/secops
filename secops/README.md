@@ -3363,6 +3363,126 @@ City 库：GeoLite2-City-CSV `20261211`、5678228 行、540 MB；逐行统计（
 
 ---
 
+## 6.43 fail2ban 模板管理：可读失败原因、可配置日志路径、可删除/新增（2026-12-16）
+
+管理台启用模板时暴露了三个问题：nginx 模板只回原始 `open ... no such file or directory`；
+`sshd-ddos` 报 `ERROR: No failure-id group`；日志路径不能改、模板不能删也不能加。
+本节一并修掉，并在 dev-122 上做了真机验证。
+
+### 6.43.1 回放失败先翻译成"原因 + 照做步骤 + 可复制片段"（问题 1）
+
+新增 `internal/f2b/diagnose.go`：`DiagnoseDryRun` 按"日志 → filter → 回放结果"顺序定位，
+管理台的预览与启用闸门都走同一份诊断。
+
+| code | 触发 | 给用户的动作 |
+|------|------|--------------|
+| `logpath_invalid` | 相对路径 / 带换行 / 未规范化 | 用「改日志」填规范化绝对路径 |
+| `log_missing` | 日志不存在（nginx 场景） | 判断本机有没有 nginx：没有就说"模板不适用，删除或改日志"；有就给 **A 段 http / B 段 server 两段可复制配置** + `nginx -t` + reload + 访问一次让日志出现 |
+| `filter_missing` | `filter.d/<name>.conf` 不存在 | 点明这是"上游 filter 在本机不适用"，并说明 `fail2ban-regex` 会把不存在的 filter 名当成正则字面量（所以报 `No failure-id group`）；动作：换本机已有 filter / 删除模板 / 新增模板写 failregex |
+| `filter_invalid` | filter 存在但没有 `<HOST>` | 上游规则不合规；换 filter 或自建规则 |
+| `no_match` | 日志可读但 2 MiB 内命中 0 | 核对日志格式、手工 `fail2ban-regex`、或先用影子期观察 |
+| `regex_error` | 工具执行失败 | 手工复核 + `fail2ban-client -t` |
+
+启用被拒绝时把 `prob.Text()` 整段返回，页面 `alert` 里就是中文原因、编号步骤与 nginx 片段：
+
+```
+启用前回放失败，拒绝启用。
+nginx 日志 /var/log/nginx/access.secops.log 不存在：当前 nginx 没有按 secops 片段记录这份日志
+照做步骤：
+  1) 把下面 A 段加进 /etc/nginx/nginx.conf 的 http { } ...
+  3) sudo nginx -t && sudo systemctl reload nginx
+可复制的配置（A 段放 http 块、B 段放站点 server 块）：
+log_format secops '...';
+access_log /var/log/nginx/access.secops.log secops;
+...
+```
+
+### 6.43.2 sshd-ddos / postfix-sasl 改用上游 filter+mode（问题 2）
+
+dev-122（Ubuntu 24.04 / Fail2Ban v1.0.2）上 `filter.d/sshd-ddos.conf` 根本不存在：
+上游 0.10 起把 sshd 的 ddos 规则并入 `sshd.conf` 的 mode，`postfix-sasl` 同理并入
+`postfix.conf`。`Params` 新增 `mode`（渲染为 `mode     = ...`）：
+
+| 模板 | 原 filter | 现 filter + mode |
+|------|-----------|------------------|
+| sshd-ddos | `sshd-ddos`（本机不存在） | `sshd` + `ddos` |
+| postfix-sasl | `postfix-sasl`（本机不存在） | `postfix` + `auth` |
+
+真机回放 `/var/log/auth.log`：`4490 matched / 5324 missed`，影子期启用后
+`fail2ban-client status sshd-ddos` 正常运行。`wordpress-auth` 没有可替换的上游 filter，
+保留原样并在缺失时按 6.43.1 给出"删除 / 自建"动作。
+
+### 6.43.3 日志路径可配置 + 模板删除 + 手工新增（问题 3）
+
+新增 `internal/f2b/templates_store.go`：本地增删改落 `/var/lib/secops/f2b-templates.json`
+（0600，不回写 `config.json`），结构见 `deploy/fail2ban/README.md`。
+
+- **改日志**：每行模板都有「改日志」，存 `overrides[name].logpath`；预览/启用都按覆盖值渲染。
+  `logpath` 允许任意规范化绝对路径（`/opt/...` 也可以），仍拒绝相对路径与换行。
+- **删除**：`DELETE /api/v1/f2b/templates?name=&confirm=true` 移除
+  `jail.d/<name>.local` 与自建 filter（内容一致才删，不误删发行版同名文件），
+  `-t` 失败自动恢复；内置模板记为 `removed`，从列表隐藏。
+- **新增**：`POST /api/v1/f2b/templates` 填名称、filter、日志路径、阈值、port/desc 与
+  `filter_text`（可选）。`filter_text` 必须含 `[Definition]`/`failregex` 且**有且仅有一个 `<HOST>`**；
+  本机没有该 filter 又没填规则直接 400，并说明缺什么。
+- 所有改动写审计：`f2b.template.save` / `f2b.template.delete`（不含日志内容）。
+
+### 6.43.4 真机顺带发现的静默失效：backend=polling
+
+第一次真机验证时，模板"启用成功、jail 在跑"，但
+`fail2ban-client get nginx-secops-trap logpath` 显示 `No file is currently monitored`：
+Debian/Ubuntu 的全局 backend 是 systemd/auto，**`logpath` 被忽略**，jail 实际在读 journal。
+现在 `Render` 对文件日志默认写 `backend = polling`，修复后同一个验证显示
+`File list: /var/log/secops-verify/secops-trap.log`。这条不改会让"非默认日志路径"整体失效。
+
+### 6.43.5 真机验证（dev-122，2026-12-16）
+
+`secops` 二进制与 `web/index.html` 部署后重启 `secopsd`/`secops-web`，全部通过 API（root unix socket）驱动：
+
+| 场景 | 结果 |
+|------|------|
+| nginx-secops-scan 预览 | `code=log_missing`、中文原因、含 `log_format secops` 的片段、5 条步骤 |
+| nginx-secops-scan 启用 | 400 拒绝，错误里带同一份原因/步骤/片段，未写 `/etc/fail2ban` |
+| wordpress-auth 启用 | 400 拒绝；`上游 filter 在本机不适用` + 可用 filter 列表 + 删除/新增动作；保留 `No failure-id group` 原始报错 |
+| sshd-ddos 预览 | 渲染 `mode     = ddos`，回放命中 4490 条（不再报 No failure-id group） |
+| sshd-ddos 影子期启用 | `-t` 通过、reload 成功、`fail2ban-client status sshd-ddos` 正常；随后停用 |
+| 非默认日志路径 | `nginx-secops-trap` 改 `logpath=/var/log/secops-verify/secops-trap.log` → 启用 → jail 写该路径、`-t`/reload 通过、运行态 `File list` 指向该文件 |
+| 删除模板 | `wordpress-auth` 删除后 `status.templates` 只剩 10 个，其它模板不受影响 |
+| 手动新增 | `secops-verify-manual`（自建 failregex，命中 2 条）→ 启用 → `filter.d` 写入、`-t` 通过、jail 运行；再删除后 jail/filter 文件均移除 |
+| 清理 | 临时日志目录、临时模板与 jail 文件删除，`fail2ban-client -t`/reload 通过，jail 回到 `nginx-botsearch, nginx-http-auth, sshd`；未改 ufw 与默认策略 |
+
+### 6.43.6 接口
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/f2b/status` | 模板多了 `custom`/`overridden`/`log_present`/`filter_text`，以及"本机无 nginx"的提示 |
+| POST | `/api/v1/f2b/jail` | 预览响应新增 `diagnosis {code,reason,steps,snippet,detail}`；启用失败同样带这段 |
+| POST | `/api/v1/f2b/templates` | 改内置参数（日志路径等）或新增/编辑手工模板 |
+| DELETE | `/api/v1/f2b/templates?name=&confirm=true` | 删除模板并清理 jail/filter 文件 |
+
+### 6.43.7 单测
+
+- `internal/f2b`：`TestDiagnoseMissingNginxLogGivesSnippet` / `…MissingNginxExplainsNoNginx` /
+  `…MissingFilterExplainsUpstream` / `…NoMatch` / `…InvalidLogPath`；
+  `TestTemplateStoreRoundTrip`（0600、覆盖/自定义/删除合并）、`TestCustomTemplateValidate`、
+  `TestRemoveJailFilesAndRollback`（只删自己写的 filter、`-t` 失败恢复）；
+  `TestUpstreamModeTemplates`（sshd-ddos/postfix-sasl 的 filter+mode）、`TestLogPathMustBeAbsolute`、
+  `TestBackendRender`（默认 polling）。
+- `internal/api`：`TestF2BTemplateLogPathOverride`、`TestF2BCustomTemplateCRUD`、
+  `TestF2BCustomTemplateRequiresFilterSource`、`TestF2BTemplateDeleteUnknown`。
+
+### 6.43.8 已知限制
+
+- 内置模板删除只是"从本机列表隐藏"（`f2b-templates.json` 的 `removed`）。
+  要恢复：用同一个名字 `POST /api/v1/f2b/templates`，或删掉该文件里对应项。
+- 自建 filter 的语法仍由 `fail2ban-regex` / `fail2ban-client -t` 兜底，`ValidateFilterText`
+  只挡"缺段/缺 `<HOST>`"这类必然失败的写法。
+- 手工模板按单一 `failregex` 场景设计；多行/复杂 filter 仍建议维护 `filter.d/*.conf` 后用
+  「新增模板」引用它。
+- 删除模板会停掉对应 jail 并释放其封禁（nft 集合随 jail 一起回收）。
+
+---
+
 ## 7. 测试与交叉编译
 
 ```bash
@@ -3381,6 +3501,8 @@ go test ./internal/av -v                     # 隔离-还原往返、系统路�
 go test ./internal/api -run 'TestAVRealtime' -v # 实时监控开关保存/目录校验/运行期文件回显
 go test ./internal/f2b -v                    # 11 个 jail 模板、自建 filter、一键安装计划（六家族）、失败诊断
                                             # 含 filter 与 deploy 一致性、ignoreip 校验、UA 名单对齐、real_ip 检测
+                                            # 含回放诊断（nginx 片段/上游 filter 缺失）、模板存储、删除回滚、mode/backend
+go test ./internal/api -run 'TestF2B' -v      # 模板日志路径覆盖、手工新增/删除、缺 filter 来源的拒绝
 go test ./internal/scanwatch -v              # 滑窗阈值/节奏 CV、offset 持久化、日志轮转、半行拼接
                                             # 含跨重启窗口/静默期快照、轮转 .gz 去重、事件环与忽略名单
 go test ./internal/rdns -v                   # PTR 白名单+正查、伪造 PTR、超时降级、负缓存、UA 声明

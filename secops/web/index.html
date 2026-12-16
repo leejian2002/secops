@@ -557,8 +557,36 @@
     </div>
     <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">最近命中（来自 fail2ban.log，IP 已脱敏）</h3>
     <div id="f2b-recent" style="color:var(--muted);font-size:12.5px">（未加载）</div>
-    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">内置 jail 模板</h3>
+    <h3 style="font-size:13px;color:var(--muted);margin:16px 0 6px">jail 模板（内置 + 手工新增）</h3>
     <div id="f2b-warn" class="msg warn" style="display:none;margin:6px 0 8px;white-space:pre-line"></div>
+    <div class="rptcard" style="margin:0 0 12px">
+      <h3>新增模板</h3>
+      <div class="rptgrid">
+        <div>
+          <label>名称（jail 名，小写字母数字 _ . -）</label>
+          <input type="text" id="f2b-new-name" placeholder="myapp-auth">
+          <label>filter 名（留空 = 与名称相同）</label>
+          <input type="text" id="f2b-new-filter" placeholder="留空用名称">
+          <label>日志路径（绝对路径，可不在 /var/log）</label>
+          <input type="text" id="f2b-new-log" placeholder="/opt/myapp/logs/auth.log">
+        </div>
+        <div>
+          <label>阈值：maxretry / findtime(秒) / bantime(秒)</label>
+          <input type="text" id="f2b-new-maxretry" placeholder="5">
+          <input type="text" id="f2b-new-findtime" placeholder="600">
+          <input type="text" id="f2b-new-bantime" placeholder="3600">
+          <label>端口（如 22 / http,https）与用途说明</label>
+          <input type="text" id="f2b-new-port" placeholder="22">
+          <input type="text" id="f2b-new-desc" placeholder="看哪份日志、命中什么行为">
+        </div>
+      </div>
+      <label>filter 规则（可选；留空则复用本机 filter.d/&lt;filter&gt;.conf）</label>
+      <textarea id="f2b-new-filtertext" rows="6" placeholder="[Definition]
+failregex = ^<HOST> .* &quot;POST /login HTTP/[0-9.]+&quot; 401
+ignoreregex ="></textarea>
+      <div class="row"><button class="primary" id="f2b-new-save">新增模板</button></div>
+      <div id="f2b-new-msg" class="msg" style="margin-top:8px"></div>
+    </div>
     <div class="row" style="margin:0 0 8px">
       <label style="display:inline-flex;align-items:center;gap:6px">
         <input type="checkbox" id="f2b-shadow"> 影子期（banaction=dummy：只记录命中，不真封）
@@ -572,7 +600,8 @@
       <b>安装只装包与启动服务，不写任何 jail、不改防火墙规则</b>，审计记录在 <code>f2b.install</code>。
       写入 <code>jail.d/&lt;name&gt;.local</code>（自建 filter 同时写 <code>filter.d</code>）后执行
       <code>fail2ban-client -t</code> 校验，失败会自动恢复原文件；不会覆盖发行版自带 filter。
-      预览只渲染不落盘。
+      预览只渲染不落盘；回放失败会给出中文原因与照做步骤（nginx 场景附可复制的 nginx 片段）。
+      <b>「改日志」把路径存到数据目录的 f2b-templates.json（0600）；「删除」会移除 jail/filter 文件并 reload。</b>
     </p>
   </section>
 <section class="wide" id="sec-scanwatch">
@@ -4519,10 +4548,24 @@ function f2bTableWrap(t) {
   return wrap;
 }
 
+// f2bDiagnosisText 把后端的诊断对象（原因/步骤/片段）拼成可读文本。
+function f2bDiagnosisText(d) {
+  if (!d) return '';
+  let s = '原因：' + (d.reason || '') + '\n';
+  if ((d.steps || []).length) {
+    s += '照做步骤：\n' + d.steps.map((x, i) => '  ' + (i + 1) + ') ' + x).join('\n') + '\n';
+  }
+  if (d.snippet) {
+    s += '\n可复制的配置' + (d.snippet_hint ? '（' + d.snippet_hint + '）' : '') + '：\n' + d.snippet + '\n';
+  }
+  if (d.detail) s += '\n原始报错（排障用）：' + d.detail + '\n';
+  return s;
+}
+
 function renderF2BTemplates(v) {
   const box = $('f2btemplates');
   box.innerHTML = '';
-  if (!(v.templates || []).length) { box.textContent = '（没有内置模板）'; return; }
+  if (!(v.templates || []).length) { box.textContent = '（没有模板；可用上方「新增模板」自己建一条）'; return; }
   const t = document.createElement('table');
   t.className = 'iptable f2btable';
   const head = document.createElement('tr');
@@ -4536,8 +4579,12 @@ function renderF2BTemplates(v) {
   for (const p of v.templates) {
     const tr = document.createElement('tr');
     const cur = p.jail_present ? p.current_enabled : p.enabled;
+    const logText = p.logpath + (p.log_present ? '' : '（日志不存在）');
     const cells = [
-      p.name, p.filter, p.desc || '', p.logpath,
+      p.name + (p.custom ? '（自定义）' : ''),
+      p.filter + (p.mode ? '[mode=' + p.mode + ']' : ''),
+      p.desc || '',
+      logText,
       p.maxretry + ' / ' + p.findtime + 's / ' + p.bantime + 's',
       p.jail_present ? '已写入' : (p.filter_present ? '未写入' : 'filter 缺失'),
       cur ? '启用' : '停用'
@@ -4545,6 +4592,7 @@ function renderF2BTemplates(v) {
     cells.forEach((x, i) => {
       const td = document.createElement('td'); td.textContent = x || '';
       if (i === 2) td.className = 'f2bdesc';
+      if (i === 3 && !p.log_present) td.className = 'warn';
       if (i === 6) td.className = cur ? 'ok' : 'warn';
       tr.appendChild(td);
     });
@@ -4564,9 +4612,24 @@ function renderF2BTemplates(v) {
         } else if (r.regex_error) {
           head = '回放失败：' + r.regex_error + '\n';
         }
+        if (r.diagnosis) head += '\n' + f2bDiagnosisText(r.diagnosis);
         pre.textContent = head + (r.result.warnings || []).join('\n') +
           (r.result.warnings && r.result.warnings.length ? '\n\n' : '') + r.result.rendered;
       } catch (e) { alert('预览失败：' + e.message); }
+    };
+    // 改日志：日志不在默认目录时，直接改模板参数（落 f2b-templates.json，启用时按它渲染）。
+    const ed = document.createElement('button');
+    ed.textContent = '改日志';
+    ed.onclick = async () => {
+      const v2 = prompt('「' + p.name + '」的日志绝对路径（可不在 /var/log）：', p.logpath);
+      if (v2 === null) return;
+      const lp = v2.trim();
+      if (!lp) { alert('日志路径不能为空'); return; }
+      try {
+        await api('/api/v1/f2b/templates', { method: 'POST', json: true,
+          body: JSON.stringify({ name: p.name, logpath: lp }) });
+        await loadF2B();
+      } catch (e) { alert('保存失败：' + e.message); }
     };
     const tg = document.createElement('button');
     tg.className = cur ? '' : 'primary';
@@ -4594,12 +4657,59 @@ function renderF2BTemplates(v) {
         await loadF2B();
       } catch (e) { alert('操作失败：' + e.message); }
     };
-    ops.appendChild(pv); ops.appendChild(document.createTextNode(' ')); ops.appendChild(tg);
+    const del = document.createElement('button');
+    del.textContent = '删除';
+    del.onclick = async () => {
+      if (!confirm('从模板列表删除「' + p.name + '」？\n会移除 jail.d/' + p.name + '.local' +
+        (p.filter_present ? ' 与对应自建 filter' : '') + ' 并 reload fail2ban。\n' +
+        '（内置模板只是从本机列表隐藏，代码里的默认值不会丢）')) return;
+      try {
+        await api('/api/v1/f2b/templates?name=' + encodeURIComponent(p.name) + '&confirm=true', { method: 'DELETE' });
+        await loadF2B();
+      } catch (e) { alert('删除失败：' + e.message); }
+    };
+    ops.appendChild(pv); ops.appendChild(document.createTextNode(' '));
+    ops.appendChild(ed); ops.appendChild(document.createTextNode(' '));
+    ops.appendChild(tg); ops.appendChild(document.createTextNode(' '));
+    ops.appendChild(del);
     tr.appendChild(ops);
     t.appendChild(tr);
   }
   box.appendChild(f2bTableWrap(t));
 }
+
+// 新增模板：只提交填了的字段（后端按"没填=用默认"处理）。
+$('f2b-new-save').onclick = async () => {
+  const val = id => $(id).value.trim();
+  const num = id => { const s = val(id); return s === '' ? null : Number(s); };
+  const body = { name: val('f2b-new-name') };
+  if (!body.name) { setMsg('f2b-new-msg', '名称不能为空', 'bad'); return; }
+  const filter = val('f2b-new-filter');
+  const log = val('f2b-new-log');
+  const port = val('f2b-new-port');
+  const desc = val('f2b-new-desc');
+  const text = val('f2b-new-filtertext');
+  if (filter) body.filter = filter;
+  if (log) body.logpath = log;
+  if (port) body.port = port;
+  if (desc) body.desc = desc;
+  if (text) body.filter_text = $('f2b-new-filtertext').value;
+  const maxretry = num('f2b-new-maxretry');
+  const findtime = num('f2b-new-findtime');
+  const bantime = num('f2b-new-bantime');
+  if (maxretry !== null) body.maxretry = maxretry;
+  if (findtime !== null) body.findtime = findtime;
+  if (bantime !== null) body.bantime = bantime;
+  if (!log) { setMsg('f2b-new-msg', '日志路径不能为空（必须是绝对路径）', 'bad'); return; }
+  try {
+    await api('/api/v1/f2b/templates', { method: 'POST', json: true, body: JSON.stringify(body) });
+    setMsg('f2b-new-msg', '已保存模板 ' + body.name + '：先在列表里「预览」回放，命中后再启用', 'ok');
+    $('f2b-new-name').value = ''; $('f2b-new-filter').value = ''; $('f2b-new-log').value = '';
+    $('f2b-new-maxretry').value = ''; $('f2b-new-findtime').value = ''; $('f2b-new-bantime').value = '';
+    $('f2b-new-port').value = ''; $('f2b-new-desc').value = ''; $('f2b-new-filtertext').value = '';
+    await loadF2B();
+  } catch (e) { setMsg('f2b-new-msg', '保存失败：' + e.message, 'bad'); }
+};
 
 // ---------- fail2ban 一键安装 ----------
 function renderF2BInstall(r) {

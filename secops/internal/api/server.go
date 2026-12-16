@@ -38,6 +38,8 @@ type Server struct {
 	intelMu sync.Mutex
 	// settingsMu 串行化运行期设置的读-改-写，避免两个浏览器同时保存时后写覆盖前写
 	settingsMu sync.Mutex
+	// f2bMu 串行化 fail2ban 模板增删改（f2b-templates.json 的读-改-写）
+	f2bMu sync.Mutex
 	// avRecMu 缓存"该走包管理器还是源码构建"的探测结果（apt-cache/dnf 查询不便宜）
 	avRecMu  sync.Mutex
 	avRec    av.InstallRecommendation
@@ -197,6 +199,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/av/realtime", s.auth(s.handleAVRealtime))
 	mux.HandleFunc("/api/v1/f2b/status", s.auth(s.handleF2BStatus))
 	mux.HandleFunc("/api/v1/f2b/jail", s.auth(s.handleF2BJail))
+	mux.HandleFunc("/api/v1/f2b/templates", s.auth(s.handleF2BTemplates))
 	mux.HandleFunc("/api/v1/f2b/unban", s.auth(s.handleF2BUnban))
 	mux.HandleFunc("/api/v1/f2b/install", s.auth(s.handleF2BInstall))
 	mux.HandleFunc("/api/v1/f2b/install/status", s.auth(s.handleF2BInstallStatus))

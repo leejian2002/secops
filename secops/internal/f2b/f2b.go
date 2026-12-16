@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -39,6 +40,11 @@ type Params struct {
 	// Debian/Ubuntu 的 defaults-debian.conf 会把默认设成 systemd，此时 logpath
 	// 完全不生效（只读 journal）。按文件日志生成的 jail 必须显式 backend=polling。
 	Backend string `json:"backend,omitempty"`
+	// Mode 是上游 filter 的模式选择（如 sshd 的 ddos、postfix 的 auth）。
+	// fail2ban 0.10 起已把 sshd-ddos / postfix-sasl 这类"单独 filter 文件"
+	// 合并进 sshd.conf / postfix.conf，靠 mode 选规则集；继续引用旧文件名会
+	// 得到 "No failure-id group"（fail2ban-regex 把不存在的 filter 名当正则字面量）。
+	Mode    string `json:"mode,omitempty"`
 	Enabled bool   `json:"enabled"`
 	// Desc 是给管理台看的一句用途说明：具体到"看哪份日志、命中什么行为"，
 	// 不写"安全防护"这类空话。不参与渲染，只随模板列表回显。
@@ -53,8 +59,40 @@ const DefaultIgnoreIP = "127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
 
+// ValidName 判断 jail/filter 名是否合法（供管理台新增模板时复用同一口径）。
+func ValidName(s string) bool { return nameRe.MatchString(s) }
+
 // backendRe 限定 backend 取值（fail2ban 支持 auto/polling/systemd/pyinotify/gamin）。
 var backendRe = regexp.MustCompile(`^(auto|polling|systemd|pyinotify|gamin)$`)
+
+// modeRe 限定 filter mode 取值：它是上游 filter 的开关（sshd=ddos、postfix=auth），
+// 直接进 jail 配置的值位置，不允许空白/换行。
+var modeRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,15}$`)
+
+// ValidateLogPath 校验日志路径：必须是规范化的绝对路径。
+//
+// 允许不在 /var/log 下（业务日志常在 /opt、/srv 下），但路径会直接进 jail 配置、
+// 也会被 root 权限的守护进程读取，因此必须挡住相对路径、换行与控制字符。
+func ValidateLogPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("logpath 不能为空")
+	}
+	if len(p) > 512 {
+		return fmt.Errorf("logpath 过长（>512 字节）")
+	}
+	if strings.ContainsAny(p, "\x00\r\n") {
+		return fmt.Errorf("logpath 含换行/控制字符")
+	}
+	// 目标机是 Linux，用 path（斜杠语义）判断；单测在 Windows 上跑时允许盘符绝对路径，
+	// 否则 t.TempDir() 写出的 C:\... 会被误判成相对路径（fail2ban 本身不在 Windows 上跑）。
+	if !path.IsAbs(p) && !filepath.IsAbs(p) {
+		return fmt.Errorf("logpath 必须是绝对路径: %q", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("logpath 必须是规范化的绝对路径（不允许 .. 或重复斜杠）: %q", p)
+	}
+	return nil
+}
 
 // RequiresIgnoreIP 标记"按 UA 封禁、误封代价高"的规则：必须由使用者显式确认放行清单。
 func RequiresIgnoreIP(name string) bool {
@@ -87,8 +125,8 @@ func (p Params) Validate() error {
 	if p.Filter == "" {
 		return fmt.Errorf("filter 不能为空")
 	}
-	if p.LogPath == "" {
-		return fmt.Errorf("logpath 不能为空")
+	if err := ValidateLogPath(p.LogPath); err != nil {
+		return err
 	}
 	if p.MaxRetry < 1 || p.MaxRetry > 100 {
 		return fmt.Errorf("maxretry 必须在 1..100: %d（=1 仅用于蜜罐类专用日志）", p.MaxRetry)
@@ -108,6 +146,9 @@ func (p Params) Validate() error {
 	if p.Backend != "" && !backendRe.MatchString(p.Backend) {
 		return fmt.Errorf("backend 非法（只允许 auto/polling/systemd/pyinotify/gamin）: %q", p.Backend)
 	}
+	if p.Mode != "" && !modeRe.MatchString(p.Mode) {
+		return fmt.Errorf("mode 非法（只允许小写字母数字 _ -，如 ddos/auth）: %q", p.Mode)
+	}
 	if p.Enabled && RequiresIgnoreIP(p.Name) && strings.TrimSpace(p.IgnoreIP) == "" {
 		return fmt.Errorf("%s 按 UA 封禁、误封监控探针代价高：启用前必须显式设置 ignoreip（建议 %s）", p.Name, DefaultIgnoreIP)
 	}
@@ -125,6 +166,9 @@ findtime = {{ .P.FindTime }}
 bantime  = {{ .P.BanTime }}
 {{- if .P.Backend }}
 backend  = {{ .P.Backend }}
+{{- end }}
+{{- if .P.Mode }}
+mode     = {{ .P.Mode }}
 {{- end }}
 {{- if .P.IgnoreIP }}
 ignoreip = {{ .P.IgnoreIP }}
@@ -158,6 +202,12 @@ func Render(p Params, now string) (string, error) {
 	if strings.TrimSpace(data.P.IgnoreIP) == "" {
 		data.P.IgnoreIP = DefaultIgnoreIP
 	}
+	// 文件日志必须显式 polling：Debian/Ubuntu 的全局 backend 是 systemd/auto，
+	// 此时 logpath 会被完全忽略——现象是"启用成功、jail 在跑、但一条都不命中"
+	// （真机 dev-122 上 `fail2ban-client get <jail> logpath` 显示 No file is currently monitored）。
+	if strings.TrimSpace(data.P.Backend) == "" {
+		data.P.Backend = "polling"
+	}
 	if err := t.Execute(&b, data); err != nil {
 		return "", err
 	}
@@ -166,7 +216,10 @@ func Render(p Params, now string) (string, error) {
 
 // Templates 是内置模板库。
 //
-// 8 个基础模板复用 fail2ban 上游 filter（sshd / nginx-* / postfix-sasl / mysqld-auth）；
+// 复用 fail2ban 上游 filter 的模板（sshd / nginx-* / postfix / mysqld-auth）里，
+// sshd-ddos 与 postfix-sasl 用上游 0.10+ 的 filter + mode 组合（sshd.conf 的 ddos 模式、
+// postfix.conf 的 auth 模式）——独立的 sshd-ddos.conf / postfix-sasl.conf 已被上游下线，
+// Debian/Ubuntu 1.0.2 上并不存在，继续引用只会得到 "No failure-id group"。
 // 3 个 nginx-secops-* 是自建 filter（上游没有对应规则），filter 定义见 Filters()，
 // 必须随 jail 一起落到 /etc/fail2ban/filter.d，否则 fail2ban 会因为找不到 filter 而启动失败。
 func Templates() map[string]Params {
@@ -174,9 +227,10 @@ func Templates() map[string]Params {
 		"sshd": {Name: "sshd", Filter: "sshd", LogPath: "/var/log/auth.log",
 			MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "ssh", Enabled: true,
 			Desc: "auth.log 里同一 IP 10 分钟内 5 次 sshd 认证失败（Failed password / Invalid user）→ 只封 22 端口 1 小时"},
-		"sshd-ddos": {Name: "sshd-ddos", Filter: "sshd-ddos", LogPath: "/var/log/auth.log",
+		"sshd-ddos": {Name: "sshd-ddos", Filter: "sshd", LogPath: "/var/log/auth.log",
 			MaxRetry: 20, FindTime: 300, BanTime: 7200, Port: "ssh", Enabled: false,
-			Desc: "auth.log 里 5 分钟内失败 ≥20 次的 SSH 密集爆破（含同一 IP 轮换用户名）→ 封 2 小时；需发行版自带 filter.d/sshd-ddos.conf"},
+			Mode: "ddos",
+			Desc: "auth.log 里 5 分钟内失败 ≥20 次的 SSH 密集爆破（含同一 IP 轮换用户名）→ 封 2 小时；用上游 sshd.conf 的 ddos 模式（不再依赖已下线的 filter.d/sshd-ddos.conf）"},
 		"nginx-http-auth": {Name: "nginx-http-auth", Filter: "nginx-http-auth",
 			LogPath: "/var/log/nginx/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false,
 			Desc: "error.log 里 nginx basic auth 连续 401（user not found / password mismatch）→ 10 分钟 5 次封 1 小时，80/443"},
@@ -189,9 +243,10 @@ func Templates() map[string]Params {
 		"wordpress-auth": {Name: "wordpress-auth", Filter: "wordpress-auth",
 			LogPath: "/var/log/nginx/access.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "http,https", Enabled: false,
 			Desc: "access.log 里对 POST /wp-login.php 的登录爆破（返回 200/302）→ 10 分钟 5 次封 1 小时"},
-		"postfix-sasl": {Name: "postfix-sasl", Filter: "postfix-sasl",
-			LogPath: "/var/log/mail.log", MaxRetry: 5, FindTime: 600, BanTime: 7200, Port: "smtp,ssmtp", Enabled: false,
-			Desc: "mail.log 里 Postfix SASL 认证失败（\"SASL LOGIN authentication failed\"）→ 10 分钟 5 次封 2 小时，25/465"},
+		"postfix-sasl": {Name: "postfix-sasl", Filter: "postfix", LogPath: "/var/log/mail.log",
+			MaxRetry: 5, FindTime: 600, BanTime: 7200, Port: "smtp,ssmtp", Enabled: false,
+			Mode: "auth",
+			Desc: "mail.log 里 Postfix SASL 认证失败（\"SASL LOGIN authentication failed\"）→ 10 分钟 5 次封 2 小时，25/465；用上游 postfix.conf 的 auth 模式（不再依赖 filter.d/postfix-sasl.conf）"},
 		"mysql-auth": {Name: "mysql-auth", Filter: "mysqld-auth",
 			LogPath: "/var/log/mysql/error.log", MaxRetry: 5, FindTime: 600, BanTime: 3600, Port: "3306", Enabled: false,
 			Desc: "MySQL error.log 里登录失败（\"Access denied for user\"）→ 10 分钟 5 次封 1 小时，只封 3306"},

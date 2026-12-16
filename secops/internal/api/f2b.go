@@ -29,14 +29,21 @@ const f2bInstallJobKind = "f2b.install"
 
 type f2bTemplateView struct {
 	f2b.Params
+	// Custom 表示这条模板是管理台手工新增的（不是内置模板）。
+	Custom bool `json:"custom"`
+	// Overridden 表示内置模板的参数被本机改过（最常见是 logpath）。
+	Overridden       bool   `json:"overridden"`
 	CustomFilter     bool   `json:"custom_filter"`
 	FilterPath       string `json:"filter_path"`
 	FilterPresent    bool   `json:"filter_present"`
+	LogPresent       bool   `json:"log_present"`
 	JailPath         string `json:"jail_path"`
 	JailPresent      bool   `json:"jail_present"`
 	CurrentEnabled   bool   `json:"current_enabled"`
 	Active           bool   `json:"active"`
 	RequiresIgnoreIP bool   `json:"requires_ignoreip"`
+	// FilterText 是手工模板的自建规则内容，前端编辑表单要回填。
+	FilterText string `json:"filter_text,omitempty"`
 }
 
 type f2bStatusView struct {
@@ -128,28 +135,48 @@ func (s *Server) f2bStatusView() f2bStatusView {
 	}
 
 	names := make([]string, 0)
-	tmpls := f2b.Templates()
-	for name := range tmpls {
+	store, storeErr := f2b.LoadTemplateStore(s.Paths.StateDir)
+	if storeErr != nil {
+		// 设置文件坏了不能把整页打挂：退回只显示内置模板，并把原因放黄条。
+		v.Warnings = append(v.Warnings, "读取模板增删改设置失败（"+storeErr.Error()+"）：本次只显示内置模板")
+		store = nil
+	}
+	set := f2b.MergeTemplates(store)
+	for name := range set.Templates {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		p := tmpls[name]
-		_, custom := f2b.Filters()[p.Filter]
+		p := set.Templates[name]
+		filterText := set.FilterText[name]
+		_, builtinFilter := f2b.Filters()[p.Filter]
 		filterPath := filepath.Join(v.FilterDir, p.Filter+".conf")
 		jailPath := filepath.Join(v.JailDir, p.Name+".local")
 		jailPresent := fileExists(jailPath)
+		overridden := false
+		if store != nil {
+			_, overridden = store.Overrides[name]
+		}
 		v.Templates = append(v.Templates, f2bTemplateView{
 			Params:           p,
-			CustomFilter:     custom,
+			Custom:           set.Custom[name],
+			Overridden:       overridden && !set.Custom[name],
+			CustomFilter:     builtinFilter || strings.TrimSpace(filterText) != "",
 			FilterPath:       filterPath,
-			FilterPresent:    fileExists(filterPath),
+			FilterPresent:    builtinFilter || fileExists(filterPath),
+			LogPresent:       f2b.LogReadable(p.LogPath),
 			JailPath:         jailPath,
 			JailPresent:      jailPresent,
 			CurrentEnabled:   jailPresent && jailEnabled(jailPath),
 			Active:           active[name],
 			RequiresIgnoreIP: f2b.RequiresIgnoreIP(name),
+			FilterText:       filterText,
 		})
+	}
+	if !f2b.HasNginx() {
+		v.Warnings = append(v.Warnings,
+			"本机没有安装 nginx：nginx-* 模板没有日志来源（回放会提示日志不存在）。"+
+				"不用 nginx 就在模板行「删除」，日志在别处就点「改日志」把 logpath 指到实际文件")
 	}
 	return v
 }
@@ -193,12 +220,28 @@ type f2bJailReq struct {
 	FindTime *int    `json:"findtime"`
 	BanTime  *int    `json:"bantime"`
 	Port     *string `json:"port"`
+	Mode     *string `json:"mode"`
 	Action   *string `json:"action"`
 	IgnoreIP *string `json:"ignoreip"`
 	// Shadow 是影子期：banaction=dummy，只记录不真封（上线前观察 24h 用）。
 	Shadow  bool `json:"shadow"`
 	DryRun  bool `json:"dry_run"`
 	Confirm bool `json:"confirm"`
+}
+
+// f2bTemplateByName 读模板增删改设置并返回合并后的模板；第二个返回值是自建规则内容。
+func (s *Server) f2bTemplateByName(name string) (f2b.Params, string, bool) {
+	store, err := f2b.LoadTemplateStore(s.Paths.StateDir)
+	if err != nil {
+		// 设置文件坏了仍允许操作内置模板，避免管理台整块不可用。
+		store = nil
+	}
+	set := f2b.MergeTemplates(store)
+	p, ok := set.Templates[name]
+	if !ok {
+		return f2b.Params{}, "", false
+	}
+	return p, set.FilterText[name], true
 }
 
 func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
@@ -211,15 +254,20 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体解析失败")
 		return
 	}
-	base, ok := f2b.Templates()[strings.TrimSpace(req.Name)]
+	name := strings.TrimSpace(req.Name)
+	base, filterText, ok := s.f2bTemplateByName(name)
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "未知的 jail 模板: "+req.Name)
+		writeErr(w, http.StatusBadRequest, "未知或已删除的 jail 模板: "+name+"（可在模板区「新增模板」自己建一条）")
 		return
 	}
 	p := base
 	p.Enabled = req.Enabled
 	if req.Filter != nil {
 		p.Filter = strings.TrimSpace(*req.Filter)
+		if p.Filter != base.Filter {
+			// filter 被换掉时，原模板的自建规则不再适用，回落到本机 filter.d/<filter>.conf。
+			filterText = ""
+		}
 	}
 	if req.LogPath != nil {
 		p.LogPath = strings.TrimSpace(*req.LogPath)
@@ -236,6 +284,9 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	if req.Port != nil {
 		p.Port = strings.TrimSpace(*req.Port)
 	}
+	if req.Mode != nil {
+		p.Mode = strings.TrimSpace(*req.Mode)
+	}
 	if req.Action != nil {
 		p.Action = strings.TrimSpace(*req.Action)
 	}
@@ -250,6 +301,7 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	if req.DryRun {
 		res, err := f2b.Apply(p, f2b.ApplyOptions{
 			FilterDir: s.Cfg.F2B.FilterDir, JailDir: s.Cfg.F2B.JailDir, DryRun: true,
+			FilterText: filterText,
 		})
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -257,10 +309,14 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 		}
 		// 预览同时给出"在真实日志上回放能命中几条"：命中 0 的规则上线只会白跑。
 		out := map[string]any{"ok": true, "dry_run": true, "result": res}
-		if dr, derr := s.dryRunJail(p); derr != nil {
+		dr, derr := s.dryRunJail(p, filterText)
+		if derr != nil {
 			out["regex_error"] = derr.Error()
 		} else {
 			out["regex"] = dr
+		}
+		if prob := f2b.DiagnoseDryRun(p, s.dryRunFilterPath(p, filterText), dr, derr); prob != nil {
+			out["diagnosis"] = prob
 		}
 		writeJSON(w, http.StatusOK, out)
 		return
@@ -280,26 +336,32 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	if p.Enabled {
 		// 启用前的硬闸门：在最近一段真实日志上回放，命中 0 条说明规则与日志格式
 		// 根本不匹配（或日志路径写错），上线只会白跑，直接拒绝。
-		dr, err := s.dryRunJail(p)
+		dr, err := s.dryRunJail(p, filterText)
 		if err != nil {
+			prob := f2b.DiagnoseDryRun(p, s.dryRunFilterPath(p, filterText), dr, err)
+			detail := map[string]any{"enabled": true, "stage": "dryrun", "error": err.Error()}
+			if prob != nil {
+				detail["code"] = prob.Code
+				detail["reason"] = prob.Reason
+			}
 			s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
-				Detail: map[string]any{"enabled": true, "stage": "dryrun", "error": err.Error()}})
-			writeErr(w, http.StatusBadRequest,
-				"启用前回放失败，拒绝启用（确认日志存在且 fail2ban-regex 能读）："+err.Error())
+				Detail: detail})
+			writeErr(w, http.StatusBadRequest, "启用前回放失败，拒绝启用。\n"+prob.Text())
 			return
 		}
 		if dr.Matched == 0 {
+			prob := f2b.DiagnoseDryRun(p, s.dryRunFilterPath(p, filterText), dr, nil)
 			s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
-				Detail: map[string]any{"enabled": true, "stage": "dryrun", "matched": 0, "missed": dr.Missed}})
-			writeErr(w, http.StatusBadRequest,
-				"启用前回放命中 0 条：规则与日志格式不匹配（或最近没有该行为），拒绝启用；确认后重试")
+				Detail: map[string]any{"enabled": true, "stage": "dryrun", "matched": 0, "missed": dr.Missed,
+					"code": prob.Code, "reason": prob.Reason}})
+			writeErr(w, http.StatusBadRequest, "启用前回放命中 0 条，拒绝启用。\n"+prob.Text())
 			return
 		}
 	}
 
 	res, err := f2b.Apply(p, f2b.ApplyOptions{
 		FilterDir: s.Cfg.F2B.FilterDir, JailDir: s.Cfg.F2B.JailDir, Reload: true,
-		Now: time.Now().UTC().Format(time.RFC3339),
+		Now: time.Now().UTC().Format(time.RFC3339), FilterText: filterText,
 	})
 	if err != nil {
 		s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.jail.update", Target: p.Name, Result: "error",
@@ -316,14 +378,32 @@ func (s *Server) handleF2BJail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
 
+// dryRunFilterPath 返回回放时实际使用的 filter 文件路径。
+//
+// 自建规则写在临时文件里、内置自建 filter 也会临时生成，这两种情况不检查 filter 文件；
+// 只有"引用发行版 filter"时才需要判断 /etc/fail2ban/filter.d/<filter>.conf 是否存在。
+func (s *Server) dryRunFilterPath(p f2b.Params, filterText string) string {
+	if strings.TrimSpace(filterText) != "" {
+		return ""
+	}
+	if _, ok := f2b.Filters()[p.Filter]; ok {
+		return ""
+	}
+	return filepath.Join(s.Cfg.F2B.FilterDir, p.Filter+".conf")
+}
+
 // dryRunJail 用 fail2ban-regex 在日志末尾回放规则，统计命中条数。
 //
-// 自建 filter 在预览阶段还没落到 filter.d，先写临时文件再回放；
-// 发行版自带 filter 直接用 filter.d 里的文件。
-func (s *Server) dryRunJail(p f2b.Params) (f2b.DryRunResult, error) {
+// 自建 filter（内置的 nginx-secops-* 与手工模板的 FilterText）在预览阶段还没落到
+// filter.d，先写临时文件再回放；发行版自带 filter 直接用 filter.d 里的文件。
+func (s *Server) dryRunJail(p f2b.Params, filterText string) (f2b.DryRunResult, error) {
 	arg := filepath.Join(s.Cfg.F2B.FilterDir, p.Filter+".conf")
+	text := strings.TrimSpace(filterText)
+	if text == "" {
+		text = f2b.Filters()[p.Filter]
+	}
 	cleanup := func() {}
-	if text, ok := f2b.Filters()[p.Filter]; ok {
+	if text != "" {
 		tmp, err := os.CreateTemp("", "secops-f2b-filter-*.conf")
 		if err != nil {
 			return f2b.DryRunResult{}, err
@@ -339,6 +419,219 @@ func (s *Server) dryRunJail(p f2b.Params) (f2b.DryRunResult, error) {
 	}
 	defer cleanup()
 	return f2b.DryRunTail(p.LogPath, arg, 0)
+}
+
+// ---------- 模板增删改（日志路径可配置 / 删除 / 手工新增） ----------
+
+type f2bTemplateReq struct {
+	Name       string  `json:"name"`
+	Filter     *string `json:"filter"`
+	LogPath    *string `json:"logpath"`
+	MaxRetry   *int    `json:"maxretry"`
+	FindTime   *int    `json:"findtime"`
+	BanTime    *int    `json:"bantime"`
+	Port       *string `json:"port"`
+	Mode       *string `json:"mode"`
+	Action     *string `json:"action"`
+	IgnoreIP   *string `json:"ignoreip"`
+	Desc       *string `json:"desc"`
+	FilterText *string `json:"filter_text"`
+}
+
+func (r f2bTemplateReq) patch() f2b.TemplatePatch {
+	return f2b.TemplatePatch{
+		Filter: r.Filter, LogPath: r.LogPath, MaxRetry: r.MaxRetry, FindTime: r.FindTime,
+		BanTime: r.BanTime, Port: r.Port, Mode: r.Mode, Action: r.Action,
+		IgnoreIP: r.IgnoreIP, Desc: r.Desc,
+	}
+}
+
+// handleF2BTemplates 维护模板清单：
+//
+//	POST   {name, logpath?...}  改内置模板参数（最常见是日志路径）或新增/编辑手工模板
+//	DELETE ?name=&confirm=true  删除模板（内置=隐藏并移除 jail 文件；手工=连定义一起删）
+func (s *Server) handleF2BTemplates(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		s.saveF2BTemplate(w, r)
+	case http.MethodDelete:
+		s.deleteF2BTemplate(w, r)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 POST/DELETE")
+	}
+}
+
+func (s *Server) saveF2BTemplate(w http.ResponseWriter, r *http.Request) {
+	var req f2bTemplateReq
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name 不能为空")
+		return
+	}
+	if !f2b.ValidName(name) {
+		writeErr(w, http.StatusBadRequest, "模板名非法（只允许小写字母数字 _ . -，≤32）: "+name)
+		return
+	}
+	s.f2bMu.Lock()
+	defer s.f2bMu.Unlock()
+	store, err := f2b.LoadTemplateStore(s.Paths.StateDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取模板设置失败: "+err.Error())
+		return
+	}
+
+	builtin, isBuiltin := f2b.Templates()[name]
+	custom, isCustom := store.CustomByName(name)
+	var (
+		p          f2b.Params
+		filterText string
+	)
+	if isBuiltin && !isCustom {
+		p = f2b.ApplyPatch(builtin, store.Overrides[name])
+		p = f2b.ApplyPatch(p, req.patch())
+		// Enabled 只是模板默认值，不落覆盖；这里保持内置默认，避免"编辑=启用"。
+		p.Enabled = builtin.Enabled
+		if err := p.Validate(); err != nil {
+			writeErr(w, http.StatusBadRequest, "模板参数不合法: "+err.Error())
+			return
+		}
+		store.SetOverride(name, f2b.PatchFromParams(p))
+		store.Restore(name)
+		if err := store.Save(s.Paths.StateDir); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存模板设置失败: "+err.Error())
+			return
+		}
+		s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.template.save", Target: name, Result: "ok",
+			Detail: map[string]any{"custom": false, "logpath": p.LogPath, "filter": p.Filter}})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "custom": false, "template": p})
+		return
+	}
+
+	// 手工模板：新建时给一套可用默认值，已有则在其上改。
+	if isCustom {
+		p = custom.Params
+		filterText = custom.FilterText
+	}
+	p.Name = name
+	if strings.TrimSpace(p.Filter) == "" {
+		p.Filter = name
+	}
+	if p.MaxRetry == 0 {
+		p.MaxRetry = 5
+	}
+	if p.FindTime == 0 {
+		p.FindTime = 600
+	}
+	if p.BanTime == 0 {
+		p.BanTime = 3600
+	}
+	if strings.TrimSpace(p.Action) == "" {
+		p.Action = "nftables-multiport"
+	}
+	p = f2b.ApplyPatch(p, req.patch())
+	if req.FilterText != nil {
+		filterText = strings.TrimSpace(*req.FilterText)
+	}
+	ct := f2b.CustomTemplate{Params: p, FilterText: filterText}
+	if err := ct.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "模板参数不合法: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(filterText) == "" {
+		_, selfFilter := f2b.Filters()[p.Filter]
+		filterPath := filepath.Join(s.Cfg.F2B.FilterDir, p.Filter+".conf")
+		if !selfFilter && !fileExists(filterPath) {
+			writeErr(w, http.StatusBadRequest,
+				"本机没有 filter.d/"+p.Filter+".conf，也没有填自建规则：请改用本机已有的 filter，"+
+					"或在「filter 规则」里填一段含 [Definition] 与 failregex 的内容（必须且只能包含一个 <HOST>）")
+			return
+		}
+	}
+	store.UpsertCustom(ct)
+	store.Restore(name)
+	if err := store.Save(s.Paths.StateDir); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存模板设置失败: "+err.Error())
+		return
+	}
+	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.template.save", Target: name, Result: "ok",
+		Detail: map[string]any{
+			"custom": true, "logpath": p.LogPath, "filter": p.Filter,
+			"self_filter": strings.TrimSpace(filterText) != "",
+		}})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "custom": true, "template": p})
+}
+
+func (s *Server) deleteF2BTemplate(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "缺少 name")
+		return
+	}
+	if !f2b.ValidName(name) {
+		writeErr(w, http.StatusBadRequest, "模板名非法: "+name)
+		return
+	}
+	if !isTrue(r.URL.Query().Get("confirm")) {
+		writeErr(w, http.StatusBadRequest, "删除模板会移除 jail.d/filter.d 里的文件并重载 fail2ban，需要 confirm=true")
+		return
+	}
+	s.f2bMu.Lock()
+	defer s.f2bMu.Unlock()
+	store, err := f2b.LoadTemplateStore(s.Paths.StateDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取模板设置失败: "+err.Error())
+		return
+	}
+	set := f2b.MergeTemplates(store)
+	p, ok := set.Templates[name]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "没有这个模板（可能已被删除）: "+name)
+		return
+	}
+	filterText := set.FilterText[name]
+	if strings.TrimSpace(filterText) == "" {
+		// 内置自建 filter（nginx-secops-*）是启用时由本工具写入的，删除模板时一并清掉；
+		// Remove 只在文件内容与它完全一致时才删，不会误删别人的同名 filter。
+		filterText = f2b.Filters()[p.Filter]
+	}
+	res, rerr := f2b.Remove(p, f2b.RemoveOptions{
+		FilterDir: s.Cfg.F2B.FilterDir, JailDir: s.Cfg.F2B.JailDir,
+		FilterText: filterText, Reload: true,
+	})
+	result := "ok"
+	detail := map[string]any{
+		"custom": set.Custom[name], "removed": res.Removed,
+		"tested": res.Tested, "reloaded": res.Reloaded,
+	}
+	if rerr != nil {
+		result = "error"
+		detail["error"] = rerr.Error()
+	}
+	s.Log.Append(audit.Entry{Actor: remoteActor(r), Action: "f2b.template.delete", Target: name, Result: result, Detail: detail})
+	if rerr != nil {
+		writeErr(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+	if _, isBuiltin := f2b.Templates()[name]; isBuiltin && !set.Custom[name] {
+		// 内置模板只从列表隐藏：jail 文件已移除，代码里的默认值仍保留，方便后续恢复。
+		store.MarkRemoved(name)
+		store.DeleteOverride(name)
+	} else {
+		store.RemoveCustom(name)
+	}
+	if err := store.Save(s.Paths.StateDir); err != nil {
+		writeErr(w, http.StatusInternalServerError, "删除成功但保存模板设置失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "result": res})
+}
+
+func isTrue(v string) bool {
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 type f2bUnbanReq struct {

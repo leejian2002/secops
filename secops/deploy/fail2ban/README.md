@@ -7,12 +7,12 @@
 | 模板 | 适用场景 | 说明 |
 |------|----------|------|
 | sshd | 通用 SSH 暴力破解 | maxretry 5 / findtime 10m / bantime 1h |
-| sshd-ddos | SSH 连接风暴 | 阈值更低，bantime 更长 |
+| sshd-ddos | SSH 连接风暴 | maxretry 20 / bantime 2h；**filter=sshd + mode=ddos**（上游 0.10 起已下线独立 `sshd-ddos.conf`） |
 | nginx-http-auth | 后台口令爆破 | 依赖 nginx 的 401 日志格式 |
 | nginx-botsearch | 扫描器特征路径 | 命中 /.env、/wp-login 等 |
 | nginx-limit-req | 限流触发 | 需 nginx limit_req 日志 |
-| wordpress-auth | WP 登录爆破 | 只匹配 wp-login.php POST |
-| postfix-sasl | 邮件认证失败 | 需开启 postfix SASL 日志 |
+| wordpress-auth | WP 登录爆破 | 只匹配 wp-login.php POST；Debian/Ubuntu 不自带该 filter，缺失时管理台会提示改用「新增模板」写 failregex |
+| postfix-sasl | 邮件认证失败 | **filter=postfix + mode=auth**（上游已下线独立 `postfix-sasl.conf`） |
 | mysql-auth | 数据库口令爆破 | 需 mysql 错误日志 |
 | **nginx-secops-scan** | 漏扫路径/扩展名指纹（`.env`/`.git/HEAD`/`actuator`/`phpmyadmin`/`.sql`/`.bak`/`.zip`…） | 自建 filter；只匹配 4xx/5xx，maxretry 6 / findtime 5m / bantime 24h |
 | **nginx-secops-trap** | 蜜罐禁区（`/secops-trap/`） | 自建 filter；**maxretry=1**、bantime 30 天、单独日志 `secops-trap.log`，零误报 |
@@ -34,8 +34,31 @@ secops f2b render --out /etc/fail2ban/jail.d/nginx-secops-trap.local nginx-secop
 - 蜜罐 `location` 与该 `log_format` 同时生效；
 - 三条规则默认 `enabled=false`，先 `dryrun` + 影子期再开。
 
-已知注意：`wordpress-auth` 依赖发行版自带的同名 filter，部分版本没有此文件，启用前先确认
-`ls /etc/fail2ban/filter.d/wordpress-auth.conf`，缺失则需自建。
+已知注意：`wordpress-auth` 依赖发行版自带的同名 filter，Debian/Ubuntu（fail2ban 1.0.2）**没有**
+`filter.d/wordpress-auth.conf`。管理台启用时会明确报"上游 filter 在本机不适用"，并给出三个动作：
+换成本机已有的 filter、删除该模板、或「新增模板」自己填 failregex。
+
+## 日志路径 / 删除 / 新增模板（f2b-templates.json）
+
+模板清单的本地增删改落在数据目录的 `f2b-templates.json`（0600，默认 `/var/lib/secops/`），
+不回写 `config.json`：
+
+| 字段 | 含义 |
+|------|------|
+| `overrides` | 内置模板改过的参数（最常见是 `logpath`；也支持 filter/阈值/port/mode/ignoreip/desc） |
+| `custom` | 手工新增的模板；`filter_text` 非空时会随 jail 一起写 `filter.d/<filter>.conf` |
+| `removed` | 已从列表删除的内置模板名（jail/filter 文件已移除，避免它又冒出来） |
+
+- **日志路径可配置**：`logpath` 允许任意规范化绝对路径（不再限制 `/var/log`），
+  但必须是绝对路径、不含换行；启用时按改过的值渲染。
+- **删除**：管理台 `DELETE /api/v1/f2b/templates?name=&confirm=true` 会移除
+  `jail.d/<name>.local` 与自建 `filter.d/<filter>.conf`（只在内容与写入时一致才删，不会误删发行版同名 filter），
+  随后 `fail2ban-client -t` + reload；`-t` 失败会把文件恢复回去。内置模板只是"从列表隐藏"。
+- **新增**：`POST /api/v1/f2b/templates` 填名称、filter、日志路径、阈值与 `filter_text`（可选）；
+  本机没有该 filter 又没填规则会被拒绝并说明缺什么。
+- **backend=polling**：渲染时对文件日志默认写 `backend = polling`。Debian/Ubuntu 的全局
+  backend 是 systemd/auto，若不写这一行，`logpath` 会被忽略——现象是"启用成功、jail 在跑、
+  但 `fail2ban-client get <jail> logpath` 显示 No file is currently monitored"，一条都不命中。
 
 ## ignoreip：先想清楚谁不能封
 

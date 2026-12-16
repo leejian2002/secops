@@ -466,7 +466,7 @@ func TestBadbotRequiresExplicitIgnoreIP(t *testing.T) {
 }
 
 // TestBackendRender：Debian 把全局 backend 设成 systemd 时 logpath 不生效，
-// 按文件日志生成的 jail 必须能显式写 backend=polling；非法取值必须拒绝。
+// 因此文件日志的 jail 必须默认显式 backend=polling；非法取值必须拒绝。
 func TestBackendRender(t *testing.T) {
 	p := Templates()["nginx-secops-scan"]
 	p.Backend = ""
@@ -474,17 +474,17 @@ func TestBackendRender(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render 失败: %v", err)
 	}
-	if strings.Contains(out, "backend") {
-		t.Errorf("未设置 Backend 时不应渲染该行:\n%s", out)
+	if !strings.Contains(out, "backend  = polling") {
+		t.Errorf("未设置 Backend 时应默认 polling（否则 logpath 被 systemd backend 忽略）：\n%s", out)
 	}
 
-	p.Backend = "polling"
+	p.Backend = "pyinotify"
 	out, err = Render(p, "2026-12-14T00:00:00Z")
 	if err != nil {
 		t.Fatalf("Render 失败: %v", err)
 	}
-	if !strings.Contains(out, "backend  = polling") {
-		t.Errorf("未渲染 backend = polling:\n%s", out)
+	if !strings.Contains(out, "backend  = pyinotify") {
+		t.Errorf("未渲染显式 backend = pyinotify:\n%s", out)
 	}
 
 	for _, bad := range []string{"systemd\n[sshd]", "polling; rm -rf /", "Polling"} {
@@ -530,6 +530,55 @@ func TestAllTemplatesUseNftablesBanAction(t *testing.T) {
 	for name, p := range Templates() {
 		if p.Action != "nftables-multiport" {
 			t.Errorf("%s 的 banaction=%q，应显式指定 nftables-multiport", name, p.Action)
+		}
+	}
+}
+
+// TestUpstreamModeTemplates：sshd-ddos / postfix-sasl 必须走上游 0.10+ 的 filter+mode。
+//
+// 真机（Ubuntu 24.04 / fail2ban 1.0.2）既没有 filter.d/sshd-ddos.conf 也没有
+// filter.d/postfix-sasl.conf；继续引用旧名会得到
+// `ERROR: No failure-id group in ...`（fail2ban-regex 把不存在的 filter 名当正则）。
+func TestUpstreamModeTemplates(t *testing.T) {
+	ddos := Templates()["sshd-ddos"]
+	if ddos.Filter != "sshd" || ddos.Mode != "ddos" {
+		t.Errorf("sshd-ddos 应为 filter=sshd + mode=ddos，实际 filter=%q mode=%q", ddos.Filter, ddos.Mode)
+	}
+	out, err := Render(ddos, "2026-12-16T00:00:00Z")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	if !strings.Contains(out, "mode     = ddos") {
+		t.Errorf("jail 未渲染 mode=ddos：\n%s", out)
+	}
+
+	sasl := Templates()["postfix-sasl"]
+	if sasl.Filter != "postfix" || sasl.Mode != "auth" {
+		t.Errorf("postfix-sasl 应为 filter=postfix + mode=auth，实际 filter=%q mode=%q", sasl.Filter, sasl.Mode)
+	}
+
+	for _, bad := range []string{"ddos extra", "DDoS", "ddos; reboot", "[sshd]"} {
+		p := ddos
+		p.Mode = bad
+		if err := p.Validate(); err == nil {
+			t.Errorf("非法 mode %q 应被拒", bad)
+		}
+	}
+}
+
+// TestLogPathMustBeAbsolute：日志路径可配置到任意目录，但必须是规范化绝对路径。
+func TestLogPathMustBeAbsolute(t *testing.T) {
+	p := Templates()["sshd"]
+	for _, bad := range []string{"", "var/log/auth.log", "/var/log/../etc/shadow", "/var/log/a\n[sshd]"} {
+		p.LogPath = bad
+		if err := p.Validate(); err == nil {
+			t.Errorf("非法 logpath %q 应被拒", bad)
+		}
+	}
+	for _, ok := range []string{"/var/log/auth.log", "/opt/app/logs/auth.log"} {
+		p.LogPath = ok
+		if err := p.Validate(); err != nil {
+			t.Errorf("合法 logpath %q 应通过: %v", ok, err)
 		}
 	}
 }
