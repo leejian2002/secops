@@ -1007,6 +1007,18 @@ ignoreregex ="></textarea>
       「加入白名单」仍走防火墙策略的 60 秒确认窗口，不会绕过。云控制台走带外管理通道，通常不需要也不要试图加白。
     </p>
   </section>
+<section class="wide" id="sec-iprule">
+    <h2>IP 规则查询 <span id="iplookupstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="row" style="margin-top:0">
+      <input id="iplookup-q" type="text" autocomplete="off" placeholder="输入 IP，如 203.0.113.8" style="width:260px">
+      <button id="iplookup-btn" class="primary">查询</button>
+    </div>
+    <div id="iplookup-msg" class="msg" style="margin-top:8px"></div>
+    <div id="iplookup-result" style="margin-top:8px;color:var(--muted)">输入 IP 后点「查询」：查看它是否落入白名单 / 禁止集合，以及是否被 fail2ban 封禁。命中规则可删除，被封禁可解除，未命中可加入白名单或禁止集合。</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      查询只读，不触碰内核。删除命中条目与加入白/禁都走防火墙策略的 60 秒确认窗口；解除封禁立即改变防火墙状态，需二次确认。
+    </p>
+  </section>
   </div>
 </main>
 
@@ -5014,6 +5026,114 @@ async function loadPeers() {
     t.appendChild(tr);
   }
   box.appendChild(t);
+}
+
+// ---------- IP 规则查询：输入 IP 查归属，命中可删、被封可解、未命中可加 ----------
+$('iplookup-btn').onclick = () => ipLookup();
+$('iplookup-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ipLookup(); });
+
+async function ipLookup() {
+  const ip = $('iplookup-q').value.trim();
+  if (!ip) { setMsg('iplookup-msg', '请输入 IP', 'bad'); return; }
+  const btn = $('iplookup-btn');
+  setBusy(btn, true, '查询中…');
+  setMsg('iplookup-msg', '查询中…', '');
+  try {
+    const r = await api('/api/v1/ip/lookup?ip=' + encodeURIComponent(ip));
+    renderIPLookup(r);
+  } catch (e) {
+    setMsg('iplookup-msg', '查询失败：' + e.message, 'bad');
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+function renderIPLookup(r) {
+  const box = $('iplookup-result');
+  const parts = [];
+  $('iplookupstate').textContent = '　' + (r.matched ? '已匹配规则' : '未匹配规则') +
+    (r.banned ? ' / 已封禁' : '');
+
+  const badges = [];
+  if (r.in_allow && r.in_allow.length) badges.push('<span class="ok">命中白名单 ' + r.in_allow.length + ' 条</span>');
+  if (r.in_deny && r.in_deny.length) badges.push('<span class="bad">命中禁止集合 ' + r.in_deny.length + ' 条</span>');
+  if (r.banned) badges.push('<span class="bad">fail2ban 封禁：' + esc((r.banned_jails || []).join(', ')) + '</span>');
+  if (!r.matched && !r.banned) badges.push('<span style="color:var(--muted)">未命中任何 IP 规则，也未被封禁</span>');
+  if (badges.length) parts.push('<div style="margin:6px 0">' + badges.join('　') + '</div>');
+
+  if (r.f2b_error) parts.push('<div style="color:var(--muted);margin:4px 0">fail2ban：' + esc(r.f2b_error) + '</div>');
+
+  if (r.in_allow && r.in_allow.length) {
+    parts.push('<div style="margin:8px 0"><b>命中白名单</b></div>');
+    for (let i = 0; i < r.in_allow.length; i++) {
+      const hit = r.in_allow[i];
+      parts.push('<div class="pitem"><code>' + esc(entryText(hit.entry)) + '</code>' +
+        '<span style="color:var(--muted)">命中 ' + esc(hit.matched_cidr) + '</span>' +
+        '<button class="rm" data-kind="allow" data-idx="' + i + '">从白名单删除</button></div>');
+    }
+  }
+  if (r.in_deny && r.in_deny.length) {
+    parts.push('<div style="margin:8px 0"><b>命中禁止集合</b></div>');
+    for (let i = 0; i < r.in_deny.length; i++) {
+      const hit = r.in_deny[i];
+      parts.push('<div class="pitem"><code>' + esc(entryText(hit.entry)) + '</code>' +
+        '<span style="color:var(--muted)">命中 ' + esc(hit.matched_cidr) + '</span>' +
+        '<button class="rm" data-kind="deny" data-idx="' + i + '">从禁止集合删除</button></div>');
+    }
+  }
+
+  if (r.banned && r.banned_jails && r.banned_jails.length) {
+    parts.push('<div style="margin:8px 0"><b>fail2ban 封禁</b></div>');
+    for (const j of r.banned_jails) {
+      parts.push('<div class="pitem"><code>' + esc(j) + '</code>' +
+        '<button class="unban" data-jail="' + esc(j) + '">解除封禁（' + esc(j) + '）</button></div>');
+    }
+  }
+
+  if (!r.matched) {
+    parts.push('<div style="margin:8px 0"><b>未命中规则，可加入：</b></div>');
+    parts.push('<div class="pitem">' +
+      '<button class="primary addallow">加入白名单</button>' +
+      '<button class="adddeny">加入禁止集合</button></div>');
+  }
+
+  box.innerHTML = parts.length ? '<div class="iplist">' + parts.join('') + '</div>' : '';
+
+  box.querySelectorAll('.rm').forEach((b) => {
+    const kind = b.dataset.kind;
+    const idx = parseInt(b.dataset.idx, 10);
+    const list = kind === 'allow' ? 'allow_entries' : 'deny_entries';
+    const hits = kind === 'allow' ? (r.in_allow || []) : (r.in_deny || []);
+    b.onclick = async () => {
+      if (await policyEntrySource(list, [], [hits[idx].entry])) await ipLookup();
+    };
+  });
+  box.querySelectorAll('.unban').forEach((b) => {
+    const jail = b.dataset.jail;
+    b.onclick = async () => {
+      if (!confirm('解除 jail ' + jail + ' 对 ' + esc(r.ip) + ' 的封禁会立即改变防火墙状态，确认继续？')) return;
+      try {
+        await api('/api/v1/f2b/unban', { method: 'POST', json: true,
+          body: JSON.stringify({ jail: jail, ip: r.ip, confirm: true }) });
+        setMsg('iplookup-msg', '已解除 ' + esc(jail) + ' 对 ' + esc(r.ip) + ' 的封禁。', 'ok');
+        await ipLookup();
+      } catch (e) { setMsg('iplookup-msg', '解封失败：' + e.message, 'bad'); }
+    };
+  });
+  const addAllow = box.querySelector('.addallow');
+  if (addAllow) addAllow.onclick = async () => {
+    if (await policyEntry('allow', [r.ip], [])) {
+      setMsg('iplookup-msg', '已加入白名单：' + esc(r.ip) + '，请在确认窗口内确认生效。', 'ok');
+      await ipLookup();
+    }
+  };
+  const addDeny = box.querySelector('.adddeny');
+  if (addDeny) addDeny.onclick = async () => {
+    if (await policyEntry('deny', [r.ip], [])) {
+      setMsg('iplookup-msg', '已加入禁止集合：' + esc(r.ip) + '，请在确认窗口内确认生效。', 'ok');
+      await ipLookup();
+    }
+  };
 }
 
 // ---------- GeoIP 本地构建 ----------

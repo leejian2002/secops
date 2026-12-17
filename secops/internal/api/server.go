@@ -161,6 +161,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/fw/rollback", s.auth(s.handleRollback))
 	mux.HandleFunc("/api/v1/fw/policy", s.auth(s.handlePolicy))
 	mux.HandleFunc("/api/v1/fw/policy/entries", s.auth(s.handlePolicyEntries))
+	mux.HandleFunc("/api/v1/ip/lookup", s.auth(s.handleIPLookup))
 	mux.HandleFunc("/api/v1/fw/policy/ports", s.auth(s.handlePolicyPorts))
 	mux.HandleFunc("/api/v1/audit", s.auth(s.handleAuditQuery))
 	mux.HandleFunc("/api/v1/audit/verify", s.auth(s.handleAuditVerify))
