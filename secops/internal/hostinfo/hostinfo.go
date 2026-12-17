@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,7 +88,17 @@ func ConsoleHint(vendor string) string {
 // PeersFromProc 解析 /proc/net/tcp 与 tcp6 的内容，返回"连到本机 22 端口且已建立"的远端 IP。
 //
 // 纯函数，便于用固定样本做单测（/proc 的十六进制小端格式很容易解析错）。
+// 端口可经 PeersFromProcPorts 指定实际 SSH 端口（sshd 不一定监听 22）。
 func PeersFromProc(tcp4, tcp6, sshEnv string) []Peer {
+	return PeersFromProcPorts(tcp4, tcp6, sshEnv, []int{22})
+}
+
+// PeersFromProcPorts 同 PeersFromProc，但只统计本机监听在 ports 集合内、且已建立的连接。
+func PeersFromProcPorts(tcp4, tcp6, sshEnv string, ports []int) []Peer {
+	want := map[int]bool{}
+	for _, p := range ports {
+		want[p] = true
+	}
 	counts := map[string]int{}
 	parse := func(content string) {
 		sc := bufio.NewScanner(strings.NewReader(content))
@@ -108,7 +119,7 @@ func PeersFromProc(tcp4, tcp6, sshEnv string) []Peer {
 				continue
 			}
 			lport := hexPort(local)
-			if lport != 22 {
+			if !want[lport] {
 				continue
 			}
 			if ip := hexIP(remote); ip != "" {
@@ -193,6 +204,9 @@ func hexIP(addr string) string {
 }
 
 // SSHPeers 读取本机 /proc 与 SSH_CONNECTION，返回当前运维来源。
+//
+// SSH 端口不写死 22：先从 /etc/ssh/sshd_config（含 Include 展开）解析实际监听端口，
+// 读不到时退回 22，避免把改了端口的 SSH 连接漏掉。
 func SSHPeers() []Peer {
 	var b4, b6 string
 	if f, err := os.ReadFile("/proc/net/tcp"); err == nil {
@@ -201,7 +215,69 @@ func SSHPeers() []Peer {
 	if f, err := os.ReadFile("/proc/net/tcp6"); err == nil {
 		b6 = string(f)
 	}
-	return PeersFromProc(b4, b6, os.Getenv("SSH_CONNECTION"))
+	return PeersFromProcPorts(b4, b6, os.Getenv("SSH_CONNECTION"), SSHPorts())
+}
+
+// defaultSSHPort 是 sshd_config 读不到或无 Port 指令时的兜底端口。
+const defaultSSHPort = 22
+
+// SSHPorts 解析本机 sshd 实际监听的端口。
+//
+// sshd 允许 Include 指向目录（/etc/ssh/sshd_config.d/*.conf），Port 可能出现在
+// 主配置或被包含的文件里，且可能有多条（多端口监听）。这里把主配置 + Include
+// 展开后的所有 Port 一并收集，保证一个不漏。
+func SSHPorts() []int {
+	seen := map[int]bool{}
+	var ports []int
+	add := func(p int) {
+		if p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
+
+	var walk func(path string)
+	walk = func(path string) {
+		f, err := os.Open(path)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			switch strings.ToLower(fields[0]) {
+			case "include":
+				// Include /path/dir 或 Include /path/*.conf，按通配展开后递归
+				for _, pat := range fields[1:] {
+					matches, _ := filepath.Glob(pat)
+					sort.Strings(matches)
+					for _, m := range matches {
+						walk(m)
+					}
+				}
+			case "port":
+				if len(fields) >= 2 {
+					if p, err := strconv.Atoi(fields[1]); err == nil {
+						add(p)
+					}
+				}
+			}
+		}
+	}
+	walk("/etc/ssh/sshd_config")
+
+	if len(ports) == 0 {
+		return []int{defaultSSHPort}
+	}
+	return ports
 }
 
 // Suggestions 生成"应该写进 guard.rescue_ips / allow 的候选"，并明确标出不可靠来源。

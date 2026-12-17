@@ -42,6 +42,26 @@ func TestPeersFromProc(t *testing.T) {
 	}
 }
 
+func TestPeersFromProcPorts(t *testing.T) {
+	// 2020（0x07E4）上有一条来自 10.0.0.5 的 ESTABLISHED 连接；22 端口上没有。
+	const sample2020 = `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:07E4 0500000A:C001 01 00000000:00000000 00:00000000 00000000     0        0 1
+`
+	got := PeersFromProcPorts(sample2020, "", "", []int{2020})
+	if len(got) != 1 || got[0].IP != "10.0.0.5" {
+		t.Fatalf("2020 端口应识别出 10.0.0.5，实际 %+v", got)
+	}
+	// 默认（只认 22）在 2020 样本上应为空
+	if got := PeersFromProc(sample2020, "", ""); len(got) != 0 {
+		t.Errorf("默认端口 22 不应匹配 2020 连接，实际 %+v", got)
+	}
+	// 多端口集合：22 与 2020 都要认
+	gotMulti := PeersFromProcPorts(sample2020, "", "", []int{22, 2020})
+	if len(gotMulti) != 1 || gotMulti[0].IP != "10.0.0.5" {
+		t.Errorf("多端口集合应识别 10.0.0.5，实际 %+v", gotMulti)
+	}
+}
+
 func TestHexIP(t *testing.T) {
 	cases := map[string]string{
 		"0100007F:0016": "127.0.0.1",
