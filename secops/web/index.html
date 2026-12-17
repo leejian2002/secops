@@ -3682,11 +3682,17 @@ function refreshEntryPickers() {
 
 function initEntryPickers() {
   const countryItems = function () {
-    return ((geoCollData && geoCollData.countries) || []).map(function (c) {
+    const list = ((geoCollData && geoCollData.countries) || []).map(function (c) {
       return { value: c.code, label: c.code + (c.name ? ' · ' + c.name : ''),
         generated: !!c.generated, entries: c.entries || 0,
         depth: 0, level: 0, cc: c.code, kind: 'country', expandable: true };
     });
+    // 已生成的集合排在最前，方便直接勾选引用；未生成的沉到后面，仍可点「生成」。
+    list.sort(function (a, b) {
+      if (a.generated !== b.generated) return a.generated ? -1 : 1;
+      return String(a.value).localeCompare(String(b.value));
+    });
+    return list;
   };
   const asnItems = function () {
     return ((geoCollData && geoCollData.asns) || []).map(function (a) {
