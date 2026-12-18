@@ -9,11 +9,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"secops/internal/audit"
+	"secops/internal/config"
 	"secops/internal/f2b"
 	"secops/internal/llm"
 )
@@ -460,6 +462,86 @@ func generateWithServer(t *testing.T, url string) (Record, error) {
 		Log:           []byte(`1.2.3.4 - - "GET /wp-login.php HTTP/1.1" 404`),
 		DryRunLogPath: "/tmp/sample.log",
 	})
+}
+
+func TestConfirmEntersShadow(t *testing.T) {
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	f2bDir := t.TempDir()
+
+	// 桩 fail2ban-client：让 f2b.Apply 的配置校验（fail2ban-client -t）通过。
+	bin := t.TempDir()
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stub string
+	if runtime.GOOS == "windows" {
+		stub = "@exit /b 0\r\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client.bat"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		stub = "#!/bin/sh\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dryLog := filepath.Join(dir, "dryrun.log")
+	if err := os.WriteFile(dryLog, []byte("log line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := Record{
+		ID:         NewID(now),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Actor:      "test",
+		Status:     StatusPending,
+		Draft:      validDraft(),
+		FilterText: "[Definition]\nfailregex = ^<HOST> - -",
+		DryRunLog:  dryLog,
+	}
+	if err := SaveRecord(dir, rec); err != nil {
+		t.Fatalf("保存 pending 草案失败: %v", err)
+	}
+
+	lg, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.F2B.FilterDir = f2bDir
+	cfg.F2B.JailDir = f2bDir
+
+	opt := Options{
+		StateDir: dir,
+		Audit:    lg,
+		Actor:    "test",
+		Now:      func() time.Time { return now },
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 3, Missed: 1}, nil
+		},
+	}
+
+	got, err := Confirm(cfg, opt, rec.ID, "tester", 30)
+	if err != nil {
+		t.Fatalf("Confirm 失败: %v", err)
+	}
+	if got.Status != StatusShadow {
+		t.Fatalf("状态应为 shadow，实际 %s", got.Status)
+	}
+	if got.ApprovedAt == nil || !got.ApprovedAt.Equal(now) {
+		t.Fatalf("ApprovedAt 应为 %s，实际 %v", now, got.ApprovedAt)
+	}
+	if got.ShadowUntil == nil {
+		t.Fatal("ShadowUntil 不应为空")
+	}
+	wantUntil := now.Add(30 * time.Minute)
+	if !got.ShadowUntil.Equal(wantUntil) {
+		t.Fatalf("ShadowUntil 应为 %s，实际 %s", wantUntil, got.ShadowUntil)
+	}
 }
 
 func jsonString(s string) string {

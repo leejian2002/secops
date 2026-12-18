@@ -288,6 +288,58 @@ func Promote(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 	return rec, nil
 }
 
+// Confirm 是合并了 approve 与 promote 的一步确认：用户在界面点"确认启用"即调用此函数。
+//
+// 行为：复核干跑后写入 fail2ban 影子期 jail（与 Approve 一致），并设置 ShadowUntil
+// 倒计时。后台 Watch goroutine 会在 ShadowMinutes 到期后自动调用 Promote 转为正式封禁。
+// 用户无需再操作第二次。
+func Confirm(cfg *config.Config, opt Options, id, actor string, shadowMinutes int) (Record, error) {
+	rec, err := LoadRecord(opt.StateDir, id)
+	if err != nil {
+		return rec, err
+	}
+	if rec.Status != StatusPending {
+		return rec, fmt.Errorf("草案状态为 %s，只有 pending 才能 confirm", rec.Status)
+	}
+	if err := recheckGate(opt, &rec, "ai.confirm"); err != nil {
+		return rec, err
+	}
+	if actor == "" {
+		actor = opt.actor()
+	}
+	res, err := f2b.Apply(f2b.Params{
+		Name: rec.Draft.Name, Filter: rec.Draft.Name, LogPath: rec.Draft.LogPath,
+		MaxRetry: rec.Draft.Jail.MaxRetry, FindTime: rec.Draft.Jail.FindTime,
+		BanTime: rec.Draft.Jail.BanTime, Port: rec.Draft.Jail.Port,
+		Action: BanActionShadow, Backend: BanBackend, Enabled: true,
+	}, f2b.ApplyOptions{
+		FilterDir:  cfg.F2B.FilterDir,
+		JailDir:    cfg.F2B.JailDir,
+		FilterText: rec.FilterText,
+		Reload:     false,
+	})
+	if err != nil {
+		rec.Error = "写入 fail2ban 失败（已回滚）: " + err.Error()
+		opt.auditNamed(rec, actor, "ai.confirm", "error")
+		_ = SaveRecord(opt.StateDir, rec)
+		return rec, err
+	}
+	now := opt.now()
+	shadowEnd := now.Add(time.Duration(shadowMinutes) * time.Minute)
+	rec.Status = StatusShadow
+	rec.Actor = actor
+	rec.ApprovedAt = &now
+	rec.ShadowUntil = &shadowEnd
+	rec.InstalledFilter = res.FilterPath
+	rec.InstalledJail = res.JailPath
+	rec.Error = ""
+	if err := SaveRecord(opt.StateDir, rec); err != nil {
+		return rec, err
+	}
+	opt.auditNamed(rec, actor, "ai.confirm", "ok")
+	return rec, nil
+}
+
 func recheckGate(opt Options, rec *Record, action string) error {
 	if rec.DryRunLog == "" {
 		return fmt.Errorf("草案缺少干跑日志路径，拒绝在没有复核的情况下写入 fail2ban")

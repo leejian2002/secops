@@ -64,6 +64,7 @@ type Record struct {
 	InstalledJail   string     `json:"installed_jail,omitempty"`
 	ApprovedAt      *time.Time `json:"approved_at,omitempty"`
 	LiveAt          *time.Time `json:"live_at,omitempty"`
+	ShadowUntil     *time.Time `json:"shadow_until,omitempty"`
 	Error           string     `json:"error,omitempty"`
 	Warnings        []string   `json:"warnings,omitempty"`
 }
