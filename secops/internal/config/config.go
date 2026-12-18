@@ -231,6 +231,15 @@ type Config struct {
 		KeyRuntime     string `json:"-"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
 		MaxTokens      int    `json:"max_tokens"`
+		// DailyAt 是每日自动预处理的触发时刻，格式 HH:MM 或 DOW HH:MM（如 "02:00"、"MON 03:00"）。
+		DailyAt string `json:"daily_at,omitempty"`
+		// LogSources 是每日任务要处理的日志源列表。
+		LogSources []AILogSource `json:"log_sources,omitempty"`
+		// ShadowMinutes 是确认启用后影子期时长（分钟），默认 30。
+		ShadowMinutes int `json:"shadow_minutes,omitempty"`
+		// MaxLines / TopClusters 复用 Options 的对应字段（0 = 默认值）。
+		MaxLines    int `json:"max_lines,omitempty"`
+		TopClusters int `json:"top_clusters,omitempty"`
 	} `json:"ai"`
 
 	Notify struct {
@@ -266,6 +275,13 @@ type Config struct {
 		// 端口暴露面与拓扑线索，明文 SMTP 等于把它们写在公网上。
 		AllowPlainSMTP bool `json:"allow_plain_smtp,omitempty"`
 	} `json:"report"`
+}
+
+// AILogSource 描述一个每日任务要处理的日志源。
+type AILogSource struct {
+	Name    string `json:"name"`
+	LogPath string `json:"log_path"`
+	Hint    string `json:"hint,omitempty"`
 }
 
 // Default 返回一份可直接跑起来的默认配置。
@@ -345,6 +361,7 @@ func Default() *Config {
 	c.AI.KeyEnv = "SECOPS_AI_KEY"
 	c.AI.TimeoutSeconds = 30
 	c.AI.MaxTokens = 1024
+	c.AI.ShadowMinutes = 30
 	c.Report.Enabled = true
 	c.Report.KeepDays = 90
 	return c
@@ -577,7 +594,20 @@ func (c *Config) ValidateAI() error {
 	if c.AI.Model == "" {
 		return fmt.Errorf("ai.enabled=true 时必须配置 ai.model 或 ai.models")
 	}
-	return ValidateAIEndpoint(c.AI.Endpoint)
+	if err := ValidateAIEndpoint(c.AI.Endpoint); err != nil {
+		return err
+	}
+	if c.AI.DailyAt != "" {
+		if _, err := scansched.Parse(c.AI.DailyAt); err != nil {
+			return fmt.Errorf("ai.daily_at 格式非法（应为 HH:MM 或 DOW HH:MM）: %q", c.AI.DailyAt)
+		}
+	}
+	for _, src := range c.AI.LogSources {
+		if src.LogPath == "" {
+			return fmt.Errorf("ai.log_sources 中 %q 缺少 log_path", src.Name)
+		}
+	}
+	return nil
 }
 
 var tableRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,32}$`)
