@@ -762,7 +762,18 @@ ignoreregex ="></textarea>
       保存后配置变更进审计，只记协议 / Base URL 主机名 / 请求路径 / 模型，不记 Key。
       「测试连接」只发一句“你好”（非流式、限制长度），不落库、不写业务数据；它只验证当前填写的上游是否可达。
     </p>
-    <h3 style="font-size:13px;margin:18px 0 8px">AI 规则草案（生成 → 干跑 → 通过 → 发布）</h3>
+    <h3 style="font-size:13px;margin:18px 0 8px">AI 规则草案（生成 → 干跑 → 确认启用 → 影子期 → 自动发布）</h3>
+    <div class="rptcard" style="margin-bottom:10px">
+      <h3>每日调度</h3>
+      <div id="ai-sched-state" class="msg">（加载中…）</div>
+      <div class="row" style="margin-top:8px">
+        <button id="ai-preprocess-btn">立即预处理</button>
+      </div>
+      <div id="ai-preprocess-result" class="msg" style="margin-top:8px"></div>
+      <p style="color:var(--muted);margin:8px 0 0;font-size:12px">
+        每日按 daily_at 自动预处理日志：提取 HTTP 200 行、剔除现有 fail2ban 规则已覆盖的，剩余行触发 AI 生成草案，产出待确认草案。
+      </p>
+    </div>
     <div class="rptgrid">
       <div class="rptcard">
         <h3>生成草案</h3>
@@ -783,7 +794,7 @@ ignoreregex ="></textarea>
         <div id="aid-jobstate" class="msg">尚未生成</div>
         <p style="color:var(--muted);margin:8px 0 0;font-size:12px">
           生成走异步任务：读日志 → 脱敏后模板聚类采样 → 调模型 → fail2ban-regex 干跑（命中 0 条直接拒绝）。
-          只落草案，不会改动 fail2ban；「通过」进入 dummy 影子期，「发布」才会真正封禁，两者都要二次确认。
+          只落草案，不会改动 fail2ban；「确认启用」一步进入 dummy 影子期，到期后台自动转为正式封禁，无需二次操作。
         </p>
       </div>
     </div>
@@ -2238,6 +2249,7 @@ async function loadAISettings() {
   updateAIHint();
   refreshOverview();
   loadAIDraftSources().catch(function () {});
+  loadAISchedule().catch(function () {});
   loadAIDrafts().catch(function () {
     const box = $('aid-list');
     box.style.color = 'var(--muted)';
@@ -2288,7 +2300,7 @@ $('ai-test').onclick = async () => {
 };
 
 // ---------- AI 规则草案：生成 → 干跑 → 通过 → 发布 ----------
-const AID_STATUS_LABEL = { pending: '待通过', shadow: '影子期', live: '已发布', rejected: '已拒绝' };
+const AID_STATUS_LABEL = { pending: '待启用', shadow: '影子期', live: '已发布', rejected: '已拒绝' };
 let aidJobTimer = null;
 let aidCurrent = null;
 
@@ -2387,14 +2399,15 @@ async function loadAIDrafts() {
     ops.appendChild(view);
     if (it.status === 'pending') {
       const ok = document.createElement('button');
-      ok.textContent = '通过';
-      ok.onclick = function () { aidConfirmAction(it, 'approve'); };
+      ok.className = 'primary';
+      ok.textContent = '确认启用';
+      ok.onclick = function () { aidConfirmAction(it, 'confirm'); };
       ops.appendChild(ok);
     } else if (it.status === 'shadow') {
-      const go = document.createElement('button');
-      go.textContent = '发布';
-      go.onclick = function () { aidConfirmAction(it, 'promote'); };
-      ops.appendChild(go);
+      const cd = document.createElement('span');
+      cd.className = 'msg warn';
+      cd.textContent = it.shadow_until ? '倒计时 ' + aidCountdown(it.shadow_until) : '影子期';
+      ops.appendChild(cd);
     }
     tr.appendChild(ops);
     t.appendChild(tr);
@@ -2424,7 +2437,7 @@ function renderAIDraft(rec) {
   const tok = rec.total_tokens
     ? ((rec.prompt_tokens || 0) + ' + ' + (rec.completion_tokens || 0) + ' = ' + rec.total_tokens)
     : '上游未返回 usage';
-  aidKV(meta, [
+  const kvRows = [
     ['规则名', d.name || '-'],
     ['日志', (d.log_source || '-') + ' · ' + (d.log_path || '-')],
     ['模型', (rec.model || '-') + (rec.provider ? ' @ ' + rec.provider : '') + ' · ' + (rec.duration_ms || 0) + ' ms'],
@@ -2435,12 +2448,16 @@ function renderAIDraft(rec) {
       gate.passed ? 'ok' : 'bad'],
     ['jail', (d.jail ? ('重试 ' + d.jail.maxretry + ' / 窗口 ' + d.jail.findtime + 's / 封禁 ' + d.jail.bantime + 's' +
       (d.jail.port ? ' / 端口 ' + d.jail.port : '')) : '-')]
-  ]);
+  ];
+  if (rec.shadow_until) {
+    kvRows.push(['影子期截止', fmtTime(rec.shadow_until) + '（' + aidCountdown(rec.shadow_until) + '后自动发布）']);
+  }
+  aidKV(meta, kvRows);
   box.appendChild(meta);
 
   const risks = [];
   (rec.warnings || []).forEach(function (w) { risks.push(w); });
-  risks.push('草案不会自动生效：通过 = dummy 影子期（只记录不封禁），发布 = nftables-multiport（真正封禁）');
+  risks.push('草案不会自动生效：确认启用 = dummy 影子期（只记录不封禁），到期后后台自动转为正式封禁');
   risks.push('规则来自模型输出，请人工核对 failregex 与日志是否匹配；本工具不调用 fw apply');
   const rk = document.createElement('div');
   rk.className = 'msg warn';
@@ -2475,37 +2492,45 @@ function renderAIDraft(rec) {
   if (rec.status === 'pending') {
     const b = document.createElement('button');
     b.className = 'primary';
-    b.textContent = '通过（dummy 影子期）';
-    b.onclick = function () { aidConfirmAction(rec, 'approve'); };
+    b.textContent = '确认启用（进入影子期）';
+    b.onclick = function () { aidConfirmAction(rec, 'confirm'); };
     acts.appendChild(b);
   } else if (rec.status === 'shadow') {
-    const b = document.createElement('button');
-    b.className = 'primary';
-    b.textContent = '发布（nftables-multiport）';
-    b.onclick = function () { aidConfirmAction(rec, 'promote'); };
-    acts.appendChild(b);
+    const cd = document.createElement('span');
+    cd.className = 'msg warn';
+    cd.textContent = rec.shadow_until ? '影子期倒计时：' + aidCountdown(rec.shadow_until) + '（到期自动发布）' : '影子期（等待自动发布）';
+    acts.appendChild(cd);
   }
   if (acts.children.length) box.appendChild(acts);
 }
 
 async function aidConfirmAction(rec, action) {
-  const approve = action === 'approve';
-  const first = approve
-    ? '通过草案 ' + rec.id + '？\n\n· 写入 fail2ban filter.d/jail.d，banaction=dummy（只记录、不封禁）\n· 不会调用 fw apply'
-    : '发布草案 ' + rec.id + '？\n\n· 切换为 banaction=nftables-multiport 并重启该 jail（真正封禁）\n· 发布前会再干跑复核一次';
+  if (action !== 'confirm') return;
+  const first = '确认启用草案 ' + rec.id + '？\n\n· 写入 fail2ban filter.d/jail.d，banaction=dummy（只记录、不封禁）\n· 进入影子期，到期后后台自动转为正式封禁\n· 不会调用 fw apply';
   if (!confirm(first)) return;
-  if (!confirm('二次确认：' + (approve ? '通过（影子期）' : '发布（正式封禁）') + ' ' + rec.id + '，确认执行？')) return;
+  if (!confirm('二次确认：确认启用 ' + rec.id + '，进入影子期，确认执行？')) return;
   try {
-    const r = await api('/api/v1/ai/drafts/' + action, {
-      method: 'POST', json: true, body: JSON.stringify({ id: rec.id, confirm: true })
+    const r = await api('/api/v1/ai/drafts/confirm', {
+      method: 'POST', json: true, body: JSON.stringify({ id: rec.id })
     });
-    setMsg('aid-msg', (approve ? '已通过（影子期）' : '已发布（正式封禁）') + '：' + r.record.id, 'ok');
+    setMsg('aid-msg', '已确认启用，进入影子期：' + r.record.id, 'ok');
     renderAIDraft(r.record);
     await loadAIDrafts();
   } catch (e) {
-    setMsg('aid-msg', (approve ? '通过' : '发布') + '失败：' + e.message, 'bad');
+    setMsg('aid-msg', '确认启用失败：' + e.message, 'bad');
     loadAIDrafts().catch(function () {});
   }
+}
+
+function aidCountdown(untilStr) {
+  const until = new Date(untilStr);
+  const diff = until - Date.now();
+  if (diff <= 0) return '即将自动发布';
+  const m = Math.floor(diff / 60000);
+  if (m < 60) return m + ' 分钟';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + ' 小时 ' + (m % 60) + ' 分';
+  return Math.floor(h / 24) + ' 天 ' + (h % 24) + ' 小时';
 }
 
 function pollAIDraftJob(id) {
@@ -2556,8 +2581,51 @@ $('aid-generate').onclick = () => withBusy($('aid-generate'), '提交中…', as
   pollAIDraftJob(r.job.id);
 }).catch(e => setMsg('aid-msg', '生成失败：' + e.message, 'bad'));
 
-$('aid-refresh').onclick = () => withBusy($('aid-refresh'), '刷新中…', () => loadAIDrafts())
+$('aid-refresh').onclick = () => withBusy($('aid-refresh'), '刷新中…', async () => {
+  await loadAIDrafts();
+  await loadAISchedule().catch(function () {});
+})
   .catch(e => setMsg('aid-msg', '刷新失败：' + e.message, 'bad'));
+
+async function loadAISchedule() {
+  const box = $('ai-sched-state');
+  try {
+    const r = await api('/api/v1/ai/schedule');
+    if (!r.enabled) {
+      box.className = 'msg warn';
+      box.textContent = 'AI 调度未启用（config.json 设 ai.enabled=true 并配置 ai.daily_at）';
+      return;
+    }
+    box.className = 'msg';
+    box.innerHTML = '每日 ' + r.daily_at + ' · 下次 ' + fmtTime(r.next_run) +
+      (r.last_run ? ' · 上次 ' + fmtTime(r.last_run) : '') +
+      ' · 日志源 ' + (r.log_sources || []).length + ' 个';
+  } catch (e) {
+    box.className = 'msg bad';
+    box.textContent = '调度状态加载失败：' + e.message;
+  }
+}
+
+$('ai-preprocess-btn').onclick = () => withBusy($('ai-preprocess-btn'), '预处理中…', async () => {
+  const logs = aidSelectedSources();
+  if (!logs.length) { setMsg('ai-preprocess-result', '请至少选择一个日志源', 'bad'); return; }
+  try {
+    const r = await api('/api/v1/ai/preprocess', {
+      method: 'POST', json: true,
+      body: JSON.stringify({ log_paths: logs })
+    });
+    const msg = '总行 ' + r.total_lines + ' · HTTP200 ' + r.http_200_lines +
+      ' · 去重剔除 ' + r.removed_by_dedup + ' · 剩余 ' + r.remaining +
+      ' · 跳过过滤器 ' + r.skipped_filters +
+      (r.preview && r.preview.length ? ' · 预览前 ' + r.preview.length + ' 行' : '');
+    setMsg('ai-preprocess-result', msg, r.remaining > 0 ? 'ok' : 'warn');
+    if (r.remaining > 0) {
+      await loadAIDrafts().catch(function () {});
+    }
+  } catch (e) {
+    setMsg('ai-preprocess-result', '预处理失败：' + e.message, 'bad');
+  }
+});
 
 $('geo-save').onclick = async () => {  try {
     await api('/api/v1/geo/settings', { method: 'POST', json: true,
