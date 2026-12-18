@@ -216,11 +216,28 @@ func TestRunPreprocess(t *testing.T) {
 	if res.RemovedByDedup != 1 {
 		t.Fatalf("RemovedByDedup 应为 1，实际 %d", res.RemovedByDedup)
 	}
-	if len(res.Remaining) != 1 {
-		t.Fatalf("Remaining 应为 1 行，实际 %d:\n%s", len(res.Remaining), strings.Join(res.Remaining, "\n"))
+	// 新语义：Remaining 保留全部 HTTP 200 行（含被现有规则覆盖的行），
+	// 覆盖信息体现在簇的 MatchedFilter 字段，供前端标识并不可选。
+	if len(res.Remaining) != 2 {
+		t.Fatalf("Remaining 应为全部 2 行 200，实际 %d:\n%s", len(res.Remaining), strings.Join(res.Remaining, "\n"))
 	}
-	if strings.Contains(res.Remaining[0], "wp-login.php") {
-		t.Fatalf("Remaining 不应包含被现有 filter 覆盖的行: %s", res.Remaining[0])
+	if !strings.Contains(strings.Join(res.Remaining, "\n"), "wp-login.php") {
+		t.Fatalf("Remaining 应包含被现有 filter 覆盖的行（覆盖信息由簇标注）: %v", res.Remaining)
+	}
+	// 两个不同模板各成一簇，覆盖行对应的簇应标注 MatchedFilter。
+	if len(res.Clusters) != 2 {
+		t.Fatalf("应聚出 2 个簇，实际 %d", len(res.Clusters))
+	}
+	var covered, uncovered int
+	for _, cl := range res.Clusters {
+		if cl.MatchedFilter == "cover" {
+			covered++
+		} else if cl.MatchedFilter == "" {
+			uncovered++
+		}
+	}
+	if covered != 1 || uncovered != 1 {
+		t.Fatalf("应 1 簇被覆盖、1 簇未覆盖: covered=%d uncovered=%d", covered, uncovered)
 	}
 	if len(res.Sources) != 1 || res.Sources[0] != logPath {
 		t.Fatalf("Sources 应包含日志路径: %v", res.Sources)

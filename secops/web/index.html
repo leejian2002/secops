@@ -2644,8 +2644,9 @@ function renderAIClusters(p) {
     return;
   }
   const parts = [];
+  const covered = clusters.filter(function (c) { return c.matched_filter; }).length;
   parts.push('<div class="row" style="justify-content:space-between;align-items:center">');
-  parts.push('<span class="msg ok">共 ' + clusters.length + ' 个簇，勾选后点击「发送选中簇」生成规则</span>');
+  parts.push('<span class="msg ok">共 ' + clusters.length + ' 个簇（已覆盖 ' + covered + ' · 未覆盖 ' + (clusters.length - covered) + '），勾选未覆盖簇后点击「发送选中簇」生成规则</span>');
   parts.push('<span class="row">');
   parts.push('<button id="ai-clusters-selectall">全选</button>');
   parts.push('<button id="ai-clusters-clear">清空</button>');
@@ -2660,25 +2661,31 @@ function renderAIClusters(p) {
     const ipText = c.distinct_ips > 0
       ? '来源 IP ' + c.distinct_ips + ' 个（最高频占 ' + c.top_ip_share + '%，地址已脱敏）'
       : '';
+    const covered = !!c.matched_filter;
+    const badge = covered
+      ? '<span class="msg bad" style="margin-left:8px">已匹配：' + esc(c.matched_filter) + '（不可选）</span>'
+      : '';
     const card = document.createElement('div');
     card.className = 'rptcard';
     card.style.marginTop = '8px';
     card.style.padding = '10px 12px';
+    card.style.opacity = covered ? '0.75' : '1';
     card.innerHTML =
       '<div class="row" style="align-items:flex-start;gap:12px">' +
-      '<input type="checkbox" class="ai-cluster-check" data-idx="' + (c.index || 0) + '" style="margin-top:3px">' +
+      '<input type="checkbox" class="ai-cluster-check" data-idx="' + (c.index || 0) + '"' +
+      (covered ? ' disabled' : '') + ' style="margin-top:3px">' +
       '<div style="flex:1;min-width:0">' +
       '<div style="font-weight:600">【簇 ' + (c.index || 0) + '】出现 ' + c.count + ' 次 · 来源 ' + (sources || '-') +
-      ' · 首次 ' + (c.first_seen || '-') + ' · 最近 ' + (c.last_seen || '-') + ' ' + ipText + '</div>' +
+      ' · 首次 ' + (c.first_seen || '-') + ' · 最近 ' + (c.last_seen || '-') + ' ' + ipText + badge + '</div>' +
       '<pre class="ai-cluster-samples" style="margin:6px 0 0;font-size:12px;white-space:pre-wrap;word-break:break-all">' +
       esc((c.samples || []).join('\n')) + '</pre>' +
       '</div></div>';
     box.appendChild(card);
   });
 
-  // 绑定全选/清空
+  // 绑定全选/清空：全选只勾选未被现有规则覆盖（未禁用）的簇。
   $('ai-clusters-selectall').onclick = function () {
-    box.querySelectorAll('.ai-cluster-check').forEach(function (cb) { cb.checked = true; });
+    box.querySelectorAll('.ai-cluster-check:not(:disabled)').forEach(function (cb) { cb.checked = true; });
   };
   $('ai-clusters-clear').onclick = function () {
     box.querySelectorAll('.ai-cluster-check').forEach(function (cb) { cb.checked = false; });

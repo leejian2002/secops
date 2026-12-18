@@ -163,6 +163,23 @@ func FilterUnmatched(lines []string, filters []ExistingFilter) (unmatched, match
 	return
 }
 
+// matchFilterLine 检查一行是否被某条现有 filter 的 failregex 命中（忽略 ignoreregex）。
+// 返回首个匹配的 filter 名；无匹配返回空字符串。
+func matchFilterLine(line string, filters []ExistingFilter) string {
+	for _, f := range filters {
+		if f.compiled == nil {
+			continue
+		}
+		if f.ignore != nil && f.ignore.MatchString(line) {
+			continue
+		}
+		if f.compiled.MatchString(line) {
+			return f.Name
+		}
+	}
+	return ""
+}
+
 // PreprocessResult 是一次预处理的统计与产物。
 type PreprocessResult struct {
 	TotalLines     int       `json:"total_lines"`
@@ -177,8 +194,9 @@ type PreprocessResult struct {
 	ClusterTotal int       `json:"cluster_total,omitempty"`
 }
 
-// RunPreprocess 对给定日志文件执行每日预处理：提取 HTTP 200 行，剔除能被现有
-// fail2ban 规则匹配的行，剩余行作为 AI 生成规则的候选，并聚类返回簇列表供前端展示选择。
+// RunPreprocess 对给定日志文件执行每日预处理：提取 HTTP 200 行，对全部 HTTP 200 行
+// 做聚类采样返回簇列表。逐簇用代表行检查是否被现有 fail2ban 规则覆盖，已覆盖的簇
+// 标注 MatchedFilter，供前端标识并不可选。
 func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error) {
 	res := PreprocessResult{
 		Remaining: []string{},
@@ -192,8 +210,8 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 		return res, err
 	}
 
-	// 逐文件读取 → 提取 HTTP 200 → 剔除已匹配行，保留每文件的剩余行。
-	// 这样聚类时来源标注准确（每个 Source 对应一个日志文件）。
+	// 逐文件读取 → 提取 HTTP 200 → 统计被现有规则覆盖的行数，
+	// 但对全部 HTTP 200 行做聚类（含已覆盖行），以便前端标识哪些簇已被覆盖。
 	var allRemaining []string
 	sources := make([]Source, 0, len(logPaths))
 	for _, p := range logPaths {
@@ -209,9 +227,14 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 		http200 := ExtractHTTP200(lines)
 		res.HTTP200Lines += len(http200)
 
-		unmatched, matched, _ := FilterUnmatched(http200, filters)
-		res.RemovedByDedup += len(matched)
-		if len(unmatched) == 0 {
+		// 统计被现有规则覆盖的行数（基于原始行匹配）。
+		for _, ln := range http200 {
+			if matchFilterLine(ln, filters) != "" {
+				res.RemovedByDedup++
+			}
+		}
+
+		if len(http200) == 0 {
 			continue
 		}
 		name := filepath.Base(p)
@@ -219,22 +242,31 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 			name = filepath.Base(p)
 		}
 		var b strings.Builder
-		for _, ln := range unmatched {
+		for _, ln := range http200 {
 			b.WriteString(ln)
 			b.WriteString("\n")
 		}
 		sources = append(sources, Source{Name: name, Path: p, Log: []byte(b.String())})
-		allRemaining = append(allRemaining, unmatched...)
+		allRemaining = append(allRemaining, http200...)
 	}
 	res.Remaining = allRemaining
 
-	// 对剩余行做聚类采样，返回簇列表（含代表行）供前端展示与选择。
+	// 对全部 HTTP 200 行做聚类采样，返回簇列表（含代表行）供前端展示与选择。
 	if len(sources) > 0 {
 		sample := BuildSample(sources, SampleOptions{
 			MaxLines:          DefaultSampleLines,
 			TopClusters:       DefaultTopClusters,
 			SamplesPerCluster: DefaultSamplesPerClust,
 		})
+		// 逐簇用代表行检查是否被现有 fail2ban 规则覆盖，标注 MatchedFilter。
+		for i := range sample.Clusters {
+			for _, s := range sample.Clusters[i].Samples {
+				if name := matchFilterLine(s, filters); name != "" {
+					sample.Clusters[i].MatchedFilter = name
+					break
+				}
+			}
+		}
 		res.Clusters = sample.Clusters
 		res.ClusterTotal = sample.ClusterTotal
 	}

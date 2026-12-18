@@ -41,14 +41,16 @@ type Source struct {
 }
 
 // ClusterSummary 是可落盘/可审计的簇统计：只有脱敏模板与计数，没有原始行。
+// MatchedFilter 记录覆盖该簇的现有 fail2ban 规则名；空字符串表示未被覆盖。
 type ClusterSummary struct {
-	Template    string         `json:"template"`
-	Count       int            `json:"count"`
-	Sources     map[string]int `json:"sources,omitempty"`
-	DistinctIPs int            `json:"distinct_ips"`
-	TopIPShare  int            `json:"top_ip_share"`
-	FirstSeen   string         `json:"first_seen,omitempty"`
-	LastSeen    string         `json:"last_seen,omitempty"`
+	Template      string         `json:"template"`
+	Count         int            `json:"count"`
+	Sources       map[string]int `json:"sources,omitempty"`
+	DistinctIPs   int            `json:"distinct_ips"`
+	TopIPShare    int            `json:"top_ip_share"`
+	FirstSeen     string         `json:"first_seen,omitempty"`
+	LastSeen      string         `json:"last_seen,omitempty"`
+	MatchedFilter string         `json:"matched_filter,omitempty"`
 }
 
 // Cluster 在统计之外还带代表行（仅用于拼 prompt，可落盘但已脱敏）。
