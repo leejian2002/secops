@@ -156,7 +156,11 @@ func Generate(ctx context.Context, opt Options, in Input) (Record, error) {
 	draft, err := Parse(res.Content)
 	if err != nil {
 		rec.Status = StatusRejected
-		rec.Error = "草案被拒绝: " + err.Error()
+		if res.Truncated {
+			rec.Error = "草案被拒绝: " + err.Error() + "（模型输出因 max_tokens 不足被截断，请增大 ai.max_tokens）"
+		} else {
+			rec.Error = "草案被拒绝: " + err.Error()
+		}
 		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
 	}
 	rec.Draft = draft

@@ -111,10 +111,44 @@ func TestParseRejectsUnknownField(t *testing.T) {
 	}
 }
 
-func TestParseRejectsMarkdownFence(t *testing.T) {
-	raw := "```json\n" + `{"kind":"fail2ban_filter"}` + "\n```"
-	if _, err := Parse(raw); err == nil {
-		t.Fatal("Markdown 代码块必须拒绝（不做猜意图的容错）")
+func TestParseAcceptsMarkdownFence(t *testing.T) {
+	d := validDraft()
+	b, _ := json.Marshal(d)
+	raw := "```json\n" + string(b) + "\n```"
+	got, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Markdown 代码块应自动提取 JSON 并接受: %v", err)
+	}
+	if got.Name != d.Name {
+		t.Fatalf("提取结果错误: %+v", got)
+	}
+}
+
+func TestParseRepairsTruncatedJSON(t *testing.T) {
+	d := validDraft()
+	b, _ := json.Marshal(d)
+	// 模拟 max_tokens 不足导致输出截断：砍掉末尾 20 字符
+	truncated := string(b)[:len(b)-20]
+	got, err := Parse(truncated)
+	if err != nil {
+		t.Fatalf("截断的 JSON 应机械修复后接受: %v", err)
+	}
+	if got.Name != d.Name {
+		t.Fatalf("修复结果错误: %+v", got)
+	}
+}
+
+func TestParseRepairsTruncatedJSONInFence(t *testing.T) {
+	d := validDraft()
+	b, _ := json.Marshal(d)
+	truncated := string(b)[:len(b)-15]
+	raw := "```json\n" + truncated + "\n```"
+	got, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("代码块内截断 JSON 应修复后接受: %v", err)
+	}
+	if got.Name != d.Name {
+		t.Fatalf("修复结果错误: %+v", got)
 	}
 }
 

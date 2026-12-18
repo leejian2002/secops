@@ -94,6 +94,9 @@ type Result struct {
 	// EmptyContent 只有 Probe 会置位：上游通了、返回结构合法，但正文为空。
 	// 典型是推理模型（如 spark-x2.6）在很小的 max_tokens 下把额度全用在 reasoning_content 上。
 	EmptyContent bool
+	// Truncated 标记输出因 max_tokens 不足被截断（finish_reason=length/MAX_TOKENS）。
+	// 此时正文可能不完整，调用方（规则工厂）可据此提示增大 max_tokens。
+	Truncated bool
 }
 
 // HTTPError 表示上游返回了非 2xx。
@@ -358,7 +361,7 @@ func (c *Client) do(ctx context.Context, system, user string, maxTokens int, all
 		return Result{}, &HTTPError{StatusCode: resp.StatusCode, Body: string(raw)}
 	}
 
-	content, usage, model, perr := parseReply(c.protocol, raw)
+	content, usage, model, finishReason, perr := parseReply(c.protocol, raw)
 	if perr != nil {
 		if allowEmpty && errors.Is(perr, ErrEmptyReply) {
 			// 连通性已确认：上游 2xx、响应结构可解析，只是没有正文（推理模型吃掉了输出额度）。
@@ -382,6 +385,7 @@ func (c *Client) do(ctx context.Context, system, user string, maxTokens int, all
 		Duration:   time.Since(start),
 		StatusCode: resp.StatusCode,
 		Model:      strings.TrimSpace(model),
+		Truncated:  isTruncationReason(finishReason),
 	}
 	if content == "" {
 		if allowEmpty {
@@ -549,8 +553,8 @@ func (c *Client) buildGemini(system, user string, maxTokens int) requestEnvelope
 
 // ---------- 响应解析 ----------
 
-// parseReply 按协议解析响应，返回正文、usage、模型名。
-func parseReply(proto Protocol, raw []byte) (string, Usage, string, error) {
+// parseReply 按协议解析响应，返回正文、usage、模型名、finish_reason。
+func parseReply(proto Protocol, raw []byte) (string, Usage, string, string, error) {
 	switch proto {
 	case ProtocolChat:
 		return parseChatReply(raw)
@@ -561,7 +565,17 @@ func parseReply(proto Protocol, raw []byte) (string, Usage, string, error) {
 	case ProtocolGemini:
 		return parseGeminiReply(raw)
 	}
-	return "", Usage{}, "", fmt.Errorf("%w: 不支持的协议 %q", ErrBadEndpoint, proto)
+	return "", Usage{}, "", "", fmt.Errorf("%w: 不支持的协议 %q", ErrBadEndpoint, proto)
+}
+
+// isTruncationReason 判断 finish_reason 是否表示输出因 max_tokens 不足被截断。
+// 各协议的截断标识不同：Chat=length，Gemini=MAX_TOKENS，Anthropic=max_tokens。
+func isTruncationReason(reason string) bool {
+	switch reason {
+	case "length", "MAX_TOKENS", "max_tokens":
+		return true
+	}
+	return false
 }
 
 type chatResponse struct {
@@ -579,18 +593,18 @@ type chatResponse struct {
 	} `json:"error"`
 }
 
-func parseChatReply(raw []byte) (string, Usage, string, error) {
+func parseChatReply(raw []byte) (string, Usage, string, string, error) {
 	var cr chatResponse
 	if err := json.Unmarshal(raw, &cr); err != nil {
-		return "", Usage{}, "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
+		return "", Usage{}, "", "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
 	}
 	if cr.Error != nil && cr.Error.Message != "" {
-		return "", Usage{}, "", fmt.Errorf("模型返回错误: %s", cr.Error.Message)
+		return "", Usage{}, "", "", fmt.Errorf("模型返回错误: %s", cr.Error.Message)
 	}
 	if len(cr.Choices) == 0 {
-		return "", Usage{}, "", ErrEmptyReply
+		return "", Usage{}, "", "", ErrEmptyReply
 	}
-	return cr.Choices[0].Message.Content, cr.Usage, cr.Model, nil
+	return cr.Choices[0].Message.Content, cr.Usage, cr.Model, cr.Choices[0].FinishReason, nil
 }
 
 type responsesResponse struct {
@@ -613,13 +627,13 @@ type responsesResponse struct {
 	} `json:"error"`
 }
 
-func parseResponsesReply(raw []byte) (string, Usage, string, error) {
+func parseResponsesReply(raw []byte) (string, Usage, string, string, error) {
 	var rr responsesResponse
 	if err := json.Unmarshal(raw, &rr); err != nil {
-		return "", Usage{}, "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
+		return "", Usage{}, "", "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
 	}
 	if rr.Error != nil && rr.Error.Message != "" {
-		return "", Usage{}, "", fmt.Errorf("模型返回错误: %s", rr.Error.Message)
+		return "", Usage{}, "", "", fmt.Errorf("模型返回错误: %s", rr.Error.Message)
 	}
 	var b strings.Builder
 	for _, out := range rr.Output {
@@ -630,19 +644,20 @@ func parseResponsesReply(raw []byte) (string, Usage, string, error) {
 		}
 	}
 	if b.Len() == 0 {
-		return "", Usage{}, "", ErrEmptyReply
+		return "", Usage{}, "", "", ErrEmptyReply
 	}
 	return b.String(), Usage{
 		PromptTokens:     rr.Usage.InputTokens,
 		CompletionTokens: rr.Usage.OutputTokens,
 		TotalTokens:      rr.Usage.TotalTokens,
-	}, rr.Model, nil
+	}, rr.Model, "", nil
 }
 
 type anthropicResponse struct {
-	Model   string `json:"model"`
-	Type    string `json:"type"`
-	Content []struct {
+	Model      string `json:"model"`
+	Type       string `json:"type"`
+	StopReason string `json:"stop_reason"`
+	Content    []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
@@ -656,13 +671,13 @@ type anthropicResponse struct {
 	} `json:"error"`
 }
 
-func parseAnthropicReply(raw []byte) (string, Usage, string, error) {
+func parseAnthropicReply(raw []byte) (string, Usage, string, string, error) {
 	var ar anthropicResponse
 	if err := json.Unmarshal(raw, &ar); err != nil {
-		return "", Usage{}, "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
+		return "", Usage{}, "", "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
 	}
 	if ar.Error != nil && ar.Error.Message != "" {
-		return "", Usage{}, "", fmt.Errorf("模型返回错误: %s", ar.Error.Message)
+		return "", Usage{}, "", "", fmt.Errorf("模型返回错误: %s", ar.Error.Message)
 	}
 	var b strings.Builder
 	for _, c := range ar.Content {
@@ -671,13 +686,13 @@ func parseAnthropicReply(raw []byte) (string, Usage, string, error) {
 		}
 	}
 	if b.Len() == 0 {
-		return "", Usage{}, "", ErrEmptyReply
+		return "", Usage{}, "", "", ErrEmptyReply
 	}
 	return b.String(), Usage{
 		PromptTokens:     ar.Usage.InputTokens,
 		CompletionTokens: ar.Usage.OutputTokens,
 		TotalTokens:      ar.Usage.InputTokens + ar.Usage.OutputTokens,
-	}, ar.Model, nil
+	}, ar.Model, ar.StopReason, nil
 }
 
 type geminiResponse struct {
@@ -698,26 +713,30 @@ type geminiResponse struct {
 	} `json:"error"`
 }
 
-func parseGeminiReply(raw []byte) (string, Usage, string, error) {
+func parseGeminiReply(raw []byte) (string, Usage, string, string, error) {
 	var gr geminiResponse
 	if err := json.Unmarshal(raw, &gr); err != nil {
-		return "", Usage{}, "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
+		return "", Usage{}, "", "", fmt.Errorf("模型响应不是合法 JSON: %w", err)
 	}
 	if gr.Error != nil && gr.Error.Message != "" {
-		return "", Usage{}, "", fmt.Errorf("模型返回错误: %s", gr.Error.Message)
+		return "", Usage{}, "", "", fmt.Errorf("模型返回错误: %s", gr.Error.Message)
 	}
 	var b strings.Builder
+	finishReason := ""
 	for _, cand := range gr.Candidates {
+		if cand.FinishReason != "" {
+			finishReason = cand.FinishReason
+		}
 		for _, p := range cand.Content.Parts {
 			b.WriteString(p.Text)
 		}
 	}
 	if b.Len() == 0 {
-		return "", Usage{}, "", ErrEmptyReply
+		return "", Usage{}, "", "", ErrEmptyReply
 	}
 	return b.String(), Usage{
 		PromptTokens:     gr.UsageMetadata.PromptTokenCount,
 		CompletionTokens: gr.UsageMetadata.CandidatesTokenCount,
 		TotalTokens:      gr.UsageMetadata.TotalTokenCount,
-	}, gr.ModelVersion, nil
+	}, gr.ModelVersion, finishReason, nil
 }

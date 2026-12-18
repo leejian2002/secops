@@ -73,14 +73,23 @@ var (
 
 // Parse 严格解析模型输出。
 //
-// 只接受单个 JSON 对象：Markdown 代码块、前后解释文字、多个对象、未知字段都会被拒绝。
+// 容错范围（均为机械操作，不猜测意图）：
+//   - 自动提取 JSON：剥离 Markdown 代码块（```json ... ```）和前后解释文字，定位首个 {；
+//   - 截断修复：max_tokens 不足导致输出截断时，机械关闭未结束的字符串与括号后重试。
+// 未知字段、危险正则、多余内容仍严格拒绝。
 func Parse(raw string) (Draft, error) {
 	var d Draft
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return d, fmt.Errorf("模型输出为空")
 	}
-	dec := json.NewDecoder(strings.NewReader(raw))
+	extracted := extractJSON(raw)
+	if extracted == "" {
+		return d, fmt.Errorf("模型输出不符合受控 JSON 结构: 未找到 JSON 对象")
+	}
+	// repairTruncatedJSON 对完整 JSON 是恒等操作，故统一先修复再解析。
+	repaired := repairTruncatedJSON(extracted)
+	dec := json.NewDecoder(strings.NewReader(repaired))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&d); err != nil {
 		return d, fmt.Errorf("模型输出不符合受控 JSON 结构（拒绝猜测/修复）: %w", err)
@@ -101,6 +110,74 @@ func Parse(raw string) (Draft, error) {
 		return d, err
 	}
 	return d, nil
+}
+
+// extractJSON 从模型输出中提取 JSON 对象字符串。
+// 处理 Markdown 代码块（```json/``` 包裹）和前后解释文字，定位首个 '{'。
+func extractJSON(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "```"); idx >= 0 {
+		rest := s[idx+3:]
+		// 跳过语言标识行（如 json）和其后的换行
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[nl+1:]
+		}
+		if end := strings.LastIndex(rest, "```"); end >= 0 {
+			rest = rest[:end]
+		}
+		s = strings.TrimSpace(rest)
+	}
+	if idx := strings.Index(s, "{"); idx >= 0 {
+		s = s[idx:]
+	}
+	return s
+}
+
+// repairTruncatedJSON 机械修复被截断的 JSON：关闭未结束的字符串与未闭合的括号。
+// 不修改已有内容，仅在末尾补全结构。对完整 JSON 是恒等操作。
+func repairTruncatedJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	b.WriteString(s)
+	var stack []byte
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			stack = append(stack, c)
+		case '}', ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	// 关闭未结束的字符串
+	if inStr {
+		b.WriteByte('"')
+	}
+	// 逆序关闭未闭合的括号
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i] == '{' {
+			b.WriteByte('}')
+		} else {
+			b.WriteByte(']')
+		}
+	}
+	return b.String()
 }
 
 // normalizeName 对模型返回的 name 做机械规范化：强制 secops-ai- 前缀、
