@@ -103,8 +103,11 @@ func Parse(raw string) (Draft, error) {
 	d.Name = normalizeName(d.Name)
 	d.LogSource = strings.TrimSpace(d.LogSource)
 	d.LogPath = strings.TrimSpace(d.LogPath)
-	d.FailRegex = strings.TrimSpace(d.FailRegex)
-	d.IgnoreRegex = strings.TrimSpace(d.IgnoreRegex)
+	// 模型常误把 {DATE} 写进 failregex/ignoreregex：{DATE} 是 datepattern 的
+	// 占位符，fail2ban 不会在 failregex 中替换它，导致干跑 0 命中。这里做确定性
+	// 替换为 .*，不改变匹配意图（日期部分由 datepattern 负责解析）。
+	d.FailRegex = normalizeRegexPlaceholder(strings.TrimSpace(d.FailRegex))
+	d.IgnoreRegex = normalizeRegexPlaceholder(strings.TrimSpace(d.IgnoreRegex))
 	d.DatePattern = normalizeDatePattern(d.DatePattern)
 	if err := d.Validate(); err != nil {
 		return d, err
@@ -223,13 +226,25 @@ func isAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
+// normalizeRegexPlaceholder 对 failregex/ignoreregex 中的 {DATE} 做确定性替换。
+// {DATE} 是 datepattern 的占位符，fail2ban 只将其用于 datepattern，不会在
+// failregex 中替换。模型常误将 {DATE} 写进 failregex，导致干跑 0 命中。
+// 这里将 {DATE} 替换为 .*（日期部分由 datepattern 负责解析，failregex 只需
+// 匹配日期之外的字面内容），不猜测意图。
+func normalizeRegexPlaceholder(s string) string {
+	if s == "" || !strings.Contains(s, "{DATE}") {
+		return s
+	}
+	return strings.ReplaceAll(s, "{DATE}", ".*")
+}
+
 // normalizeDatePattern 对模型返回的 datepattern 做机械规范化：
 // 模型偶尔遗漏 {DATE} 占位符（如直接返回具体日期正则），这里将常见日期格式
 // 替换为 {DATE}，避免整条草案仅因占位符缺失被废。
 // 只做确定性替换，不猜测意图；无法识别的格式仍交由 Validate 拒绝。
 func normalizeDatePattern(s string) string {
 	s = strings.TrimSpace(s)
-	if s == "" || strings.Contains(s, "{DATE}") {
+	if s == "" {
 		return s
 	}
 	// 统一数字表示：模型可能用 [0-9] 或 \d，统一为 \d 后匹配
@@ -266,6 +281,12 @@ func normalizeDatePattern(s string) string {
 			s = strings.Replace(s, pat, "{DATE}", 1)
 			break
 		}
+	}
+	// 模型常生成 ^\[({DATE})，但 nginx 等日志行首是 IP 而非 [，
+	// ^ 锚定导致 fail2ban 无法提取日期。官方 filter 写法是 ^[^\[]*\[({DATE})
+	// （先匹配行首到 [ 之间的内容，再匹配日期）。这里做确定性修正。
+	if strings.HasPrefix(s, `^\[({DATE})`) {
+		s = `^[^\[]*\[({DATE})` + s[len(`^\[({DATE})`):]
 	}
 	return s
 }

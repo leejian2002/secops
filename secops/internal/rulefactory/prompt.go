@@ -16,9 +16,9 @@ const systemPrompt = `你是 secops 的 fail2ban 规则工厂，只能输出一�
   "name": "secops-ai-<小写字母数字中划线，总长<=32>",
   "log_source": "nginx|sshd|postfix|mysql 等，<=64",
   "log_path": "/var/log/ 下的绝对路径",
-  "failregex": "以 ^ 开头、必须且只能包含一个 <HOST>，<=500 字符",
-  "ignoreregex": "可空；非空时同样禁止危险写法",
-  "datepattern": "必须包含 {DATE} 占位符，例如 nginx 用 ^\[({DATE})，sshd 用 ^({DATE})",
+  "failregex": "以 ^ 开头、必须且只能包含一个 <HOST>，<=500 字符；禁止包含 {DATE}（日期由 datepattern 负责解析，failregex 中用 .* 匹配日期部分）",
+  "ignoreregex": "可空；非空时同样禁止危险写法，也禁止包含 {DATE}",
+  "datepattern": "必须包含 {DATE} 占位符；nginx 等行首非 [ 的日志用 ^[^\[]*\[({DATE})，sshd 等行首即日期的用 ^({DATE})",
   "jail": {"maxretry": 5, "findtime": 600, "bantime": 3600, "port": "http,https"},
   "rationale": "为什么这样写，<=1000 字符",
   "matched_samples": ["最多 50 条，每条 <=500 字符"]
@@ -28,7 +28,7 @@ const systemPrompt = `你是 secops 的 fail2ban 规则工厂，只能输出一�
 1. 只允许基础 Python re 语法；禁止 (?=、?!、?<=、?<!、?P、?< 等扩展，禁止反向引用 \1..\9。
 2. 禁止嵌套重复量词，如 (a+)+、(.*)*、(\w+)*；禁止 (a|aa)+ 这类被量词修饰的择一分支。
 3. 禁止换行/回车/NUL；failregex 首尾不得有空白。
-4. failregex 必须以 ^ 锚定，且除 <HOST> 外至少含 4 个连续字面量；禁止 "^<HOST>.*$" 这种匹配一切的规则。
+4. failregex 必须以 ^ 锚定，且除 <HOST> 外至少含 4 个连续字面量；禁止 "^<HOST>.*$" 这种匹配一切的规则。failregex/ignoreregex 中禁止出现 {DATE}——日期由 datepattern 解析，failregex 用 .* 匹配日期部分即可。
 5. 日志样本已脱敏：IP 已被替换为保留地址。不要把样本里的具体 IP/邮箱/令牌写死，必须用 <HOST>。
 6. log_path 必须是 /var/log/ 下、已规范化的绝对路径。
 7. maxretry 1..100；findtime 10..86400 秒；bantime 60..31536000 秒；port 只允许小写字母数字/_,.-。

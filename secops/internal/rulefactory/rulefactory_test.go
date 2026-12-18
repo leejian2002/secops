@@ -76,7 +76,7 @@ func TestParseNormalizesDatePattern(t *testing.T) {
 		{"nginx strftime 仅日期", `%d/%b/%Y`, `{DATE}`},
 		{"nginx regex 带时间", `\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}`, `{DATE}`},
 		{"nginx regex 仅日期", `\d{2}/[A-Za-z]{3}/\d{4}`, `{DATE}`},
-		{"nginx 带前缀后缀", `^\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2})`, `^\[({DATE})`},
+		{"nginx 带前缀后缀", `^\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2})`, `^[^\[]*\[({DATE})`},
 		{"nginx 用 [0-9] 字符类", `[0-9]{2}/[A-Za-z]{3}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2}`, `{DATE}`},
 		{"syslog regex", `[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`, `{DATE}`},
 		{"strftime syslog", `%b %d %H:%M:%S`, `{DATE}`},
@@ -104,6 +104,43 @@ func TestParseNormalizesDatePattern(t *testing.T) {
 				t.Fatalf("datepattern 规范化结果不对: got %q want %q", got.DatePattern, c.want)
 			}
 		})
+	}
+}
+
+func TestParseNormalizesRegexPlaceholder(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"failregex 含 {DATE}", `^<HOST> - - \[({DATE}) \+0800\] "HEAD /phpMyAdmin-`, `^<HOST> - - \[(.*) \+0800\] "HEAD /phpMyAdmin-`},
+		{"failregex 无 {DATE} 不变", `^<HOST> - - \[.*\] "GET /wp-login\.php" 404`, `^<HOST> - - \[.*\] "GET /wp-login\.php" 404`},
+		{"ignoreregex 含 {DATE}", `^<HOST> \[({DATE})\]`, `^<HOST> \[(.*)\]`},
+		{"空串不变", ``, ``},
+		{"多个 {DATE}", `^<HOST> {DATE} {DATE}`, `^<HOST> .* .*`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := normalizeRegexPlaceholder(c.in)
+			if got != c.want {
+				t.Fatalf("normalizeRegexPlaceholder 结果不对: got %q want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestParseNormalizesDatePatternAnchor(t *testing.T) {
+	// 模型生成 ^\[({DATE}) 时，应被修正为官方写法 ^[^\[]*\[({DATE})
+	d := validDraft()
+	d.DatePattern = `^\[({DATE})`
+	b, _ := json.Marshal(d)
+	got, err := Parse(string(b))
+	if err != nil {
+		t.Fatalf("不应被拒绝: %v", err)
+	}
+	want := `^[^\[]*\[({DATE})`
+	if got.DatePattern != want {
+		t.Fatalf("datepattern 锚点修正不对: got %q want %q", got.DatePattern, want)
 	}
 }
 
