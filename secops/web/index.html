@@ -2667,9 +2667,9 @@ function renderAIClusters(p) {
   parts.push('</div>');
 
   clusters.forEach(function (c) {
-    const sources = (c.sources || []).map(function (k, i) {
-      return k + '×' + Object.values(c.sources)[i];
-    }).join('、');
+    const sources = c.sources
+      ? Object.keys(c.sources).map(function (k) { return k + '×' + c.sources[k]; }).join('、')
+      : '';
     const ipText = c.distinct_ips > 0
       ? '来源 IP ' + c.distinct_ips + ' 个（最高频占 ' + c.top_ip_share + '%，地址已脱敏）'
       : '';
