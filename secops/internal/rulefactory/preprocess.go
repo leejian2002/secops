@@ -194,9 +194,9 @@ type PreprocessResult struct {
 	ClusterTotal int       `json:"cluster_total,omitempty"`
 }
 
-// RunPreprocess 对给定日志文件执行每日预处理：提取 HTTP 200 行，对全部 HTTP 200 行
-// 做聚类采样返回簇列表。逐簇用代表行检查是否被现有 fail2ban 规则覆盖，已覆盖的簇
-// 标注 MatchedFilter，供前端标识并不可选。
+// RunPreprocess 对给定日志文件执行每日预处理：读取全部日志行（不限状态码），
+// 对全部行做聚类采样返回簇列表。逐簇用代表行检查是否被现有 fail2ban 规则覆盖，
+// 已覆盖的簇标注 MatchedFilter，供前端标识并不可选。
 func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error) {
 	res := PreprocessResult{
 		Remaining: []string{},
@@ -210,8 +210,8 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 		return res, err
 	}
 
-	// 逐文件读取 → 提取 HTTP 200 → 统计被现有规则覆盖的行数，
-	// 但对全部 HTTP 200 行做聚类（含已覆盖行），以便前端标识哪些簇已被覆盖。
+	// 逐文件读取 → 统计被现有规则覆盖的行数，并对全部日志行（不限状态码）
+	// 做聚类（含已覆盖行），以便前端标识哪些簇已被覆盖。
 	var allRemaining []string
 	sources := make([]Source, 0, len(logPaths))
 	for _, p := range logPaths {
@@ -223,18 +223,16 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 			return res, err
 		}
 		res.TotalLines += len(lines)
+		res.HTTP200Lines += len(ExtractHTTP200(lines))
 
-		http200 := ExtractHTTP200(lines)
-		res.HTTP200Lines += len(http200)
-
-		// 统计被现有规则覆盖的行数（基于原始行匹配）。
-		for _, ln := range http200 {
+		// 统计被现有规则覆盖的行数（基于全部原始行匹配）。
+		for _, ln := range lines {
 			if matchFilterLine(ln, filters) != "" {
 				res.RemovedByDedup++
 			}
 		}
 
-		if len(http200) == 0 {
+		if len(lines) == 0 {
 			continue
 		}
 		name := filepath.Base(p)
@@ -242,16 +240,16 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 			name = filepath.Base(p)
 		}
 		var b strings.Builder
-		for _, ln := range http200 {
+		for _, ln := range lines {
 			b.WriteString(ln)
 			b.WriteString("\n")
 		}
 		sources = append(sources, Source{Name: name, Path: p, Log: []byte(b.String())})
-		allRemaining = append(allRemaining, http200...)
+		allRemaining = append(allRemaining, lines...)
 	}
 	res.Remaining = allRemaining
 
-	// 对全部 HTTP 200 行做聚类采样，返回簇列表（含代表行）供前端展示与选择。
+	// 对全部日志行做聚类采样，返回簇列表（含代表行）供前端展示与选择。
 	if len(sources) > 0 {
 		sample := BuildSample(sources, SampleOptions{
 			MaxLines:          DefaultSampleLines,

@@ -358,7 +358,7 @@ func TestPreprocessAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 无 filter 目录时，所有 HTTP 200 行都应保留。
+	// 无 filter 目录时，所有日志行（不限状态码）都应保留。
 	filterDir := filepath.Join(logDir, "filter.d")
 	if err := os.MkdirAll(filterDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -377,8 +377,8 @@ func TestPreprocessAPI(t *testing.T) {
 	if resp.Result.TotalLines != 3 || resp.Result.HTTP200Lines != 2 {
 		t.Fatalf("预处理统计错误: total=%d http200=%d", resp.Result.TotalLines, resp.Result.HTTP200Lines)
 	}
-	if len(resp.Result.Remaining) != 2 {
-		t.Fatalf("无现有规则时应保留全部 200 行，实际 %d", len(resp.Result.Remaining))
+	if len(resp.Result.Remaining) != 3 {
+		t.Fatalf("无现有规则时应保留全部日志行，实际 %d", len(resp.Result.Remaining))
 	}
 }
 
