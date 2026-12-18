@@ -138,6 +138,7 @@ func Generate(ctx context.Context, opt Options, in Input) (Record, error) {
 	rec.ClusterPicked = sample.PickedClusters
 	rec.Clusters = sample.Summaries
 	rec.SampleSHA256 = sha256Hex(sample.Text)
+	rec.SampleText = sample.Text
 
 	system, user := buildPrompt(in, sample)
 	res, err := opt.Client.Complete(ctx, system, user)

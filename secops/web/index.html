@@ -2442,6 +2442,9 @@ function renderAIDraft(rec) {
     ['日志', (d.log_source || '-') + ' · ' + (d.log_path || '-')],
     ['模型', (rec.model || '-') + (rec.provider ? ' @ ' + rec.provider : '') + ' · ' + (rec.duration_ms || 0) + ' ms'],
     ['token', tok],
+    ['failregex', d.failregex || '-'],
+    ['ignoreregex', d.ignoreregex || '-'],
+    ['datepattern', d.datepattern || '-'],
     ['采样', '总 ' + (rec.total_lines || 0) + ' 行 / ' + (rec.cluster_total || 0) + ' 簇，取 top ' +
       (rec.cluster_picked || 0) + '（' + (rec.sample_lines || 0) + ' 条代表行）'],
     ['干跑', 'matched ' + (gate.matched || 0) + ' · missed ' + (gate.missed || 0) + (gate.passed ? '（通过）' : '（未通过）'),
@@ -2482,6 +2485,9 @@ function renderAIDraft(rec) {
     p.textContent = text;
     box.appendChild(t); box.appendChild(p);
   }
+  pre('发送给 AI 的日志样本（已脱敏）', rec.sample_text);
+  pre('rationale（AI 生成依据）', d.rationale);
+  pre('matched_samples（AI 给出的匹配样本）', (d.matched_samples || []).join('\n'));
   pre('filter（草案）', rec.filter_text);
   pre('jail（影子期预览）', rec.jail_shadow);
   pre('nft 侧说明（不会被执行）', rec.nft_preview);
