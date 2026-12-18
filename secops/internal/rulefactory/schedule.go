@@ -76,19 +76,26 @@ func saveScheduleState(statePath string, lastRun time.Time) error {
 	return os.Rename(tmp, statePath)
 }
 
-// Watch 启动 AI 规则工厂每日调度。
+// Watch 启动 AI 规则工厂的定时调度。
 //
-// tickerInterval <= 0 时默认 30s。cfg.AI.DailyAt 为空或解析失败时直接返回（不启动调度）。
+// tickerInterval <= 0 时默认 30s。每个 tick 始终执行影子期到期自动 promote；
+// 每日生成调度（RunDaily）仅当 cfg.AI.DailyAt 配置合法且到了触发点时才执行。
 // 防重入：同一时刻只允许一个 RunDaily 在跑。stop 通道关闭时退出。
 func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, llmClient *llm.Client, tickerInterval time.Duration, stop <-chan struct{}) {
 	if tickerInterval <= 0 {
 		tickerInterval = 30 * time.Second
 	}
-	spec, err := scansched.Parse(cfg.AI.DailyAt)
-	if err != nil {
-		// DailyAt 为空或格式非法：不启动调度。
-		return
+	spec, specErr := scansched.Parse(cfg.AI.DailyAt)
+
+	opt := Options{
+		Client:      llmClient,
+		Audit:       lg,
+		StateDir:    paths.StateDir,
+		Actor:       "schedule",
+		MaxLines:    cfg.AI.MaxLines,
+		TopClusters: cfg.AI.TopClusters,
 	}
+
 	statePath := filepath.Join(paths.StateDir, "ai-schedule-state.json")
 	running := false
 	var mu sync.Mutex
@@ -99,6 +106,13 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, llmClient *llm
 		case <-stop:
 			return
 		case now := <-t.C:
+			// 影子期到期自动 promote：始终运行，不依赖 DailyAt 配置。
+			promoteExpired(cfg, opt, now.UTC(), lg)
+
+			// 每日生成调度：仅当 DailyAt 配置合法时才检查是否触发。
+			if specErr != nil {
+				continue
+			}
 			mu.Lock()
 			if running {
 				mu.Unlock()
@@ -118,8 +132,8 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, llmClient *llm
 	}
 }
 
-// RunDaily 执行一次每日调度：预处理所有日志源 → 有剩余行则调 Generate 产出草案；
-// 同时检查影子期到期的记录，自动 Promote 转为正式封禁。
+// RunDaily 执行一次每日调度：预处理所有日志源 → 有剩余行则调 Generate 产出草案。
+// 影子期到期自动 promote 已由 Watch 统一在每次 tick 中处理，不在此重复。
 func RunDaily(cfg *config.Config, paths config.Paths, lg *audit.Log, llmClient *llm.Client, statePath string) {
 	now := time.Now().UTC()
 
@@ -170,8 +184,7 @@ func RunDaily(cfg *config.Config, paths config.Paths, lg *audit.Log, llmClient *
 		auditMsg(lg, "ai.scheduled_skip", "无剩余日志行，跳过生成")
 	}
 
-	// 自动 promote：检查影子期到期的记录。
-	promoteExpired(cfg, opt, now, lg)
+	// 影子期到期自动 promote 已由 Watch 统一处理，不在此重复。
 
 	// 更新调度状态，标记本次已运行。
 	if err := saveScheduleState(statePath, now); err != nil {

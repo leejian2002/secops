@@ -763,3 +763,152 @@ func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+// stubFail2banClient 在 PATH 前置一个桩 fail2ban-client，使 f2b.Apply 的配置校验通过。
+func stubFail2banClient(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stub string
+	if runtime.GOOS == "windows" {
+		stub = "@exit /b 0\r\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client.bat"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		stub = "#!/bin/sh\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestPromoteExpiredShadow 验证 promoteExpired 能将影子期已到期的记录自动转正式封禁。
+// 这是 Watch 在每次 tick 中始终执行的核心逻辑，不依赖 cfg.AI.DailyAt 是否配置。
+func TestPromoteExpiredShadow(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	f2bDir := t.TempDir()
+	stubFail2banClient(t)
+
+	dryLog := filepath.Join(dir, "dryrun.log")
+	if err := os.WriteFile(dryLog, []byte("log line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造一条影子期已过期的记录：ShadowUntil 在过去。
+	shadowUntil := now.Add(-1 * time.Hour)
+	rec := Record{
+		ID:          NewID(now),
+		CreatedAt:   now.Add(-2 * time.Hour),
+		UpdatedAt:   now.Add(-1 * time.Hour),
+		Actor:       "test",
+		Status:      StatusShadow,
+		Draft:       validDraft(),
+		FilterText:  "[Definition]\nfailregex = ^<HOST> - -",
+		DryRunLog:   dryLog,
+		ShadowUntil: &shadowUntil,
+	}
+	if err := SaveRecord(dir, rec); err != nil {
+		t.Fatalf("保存 shadow 草案失败: %v", err)
+	}
+
+	lg, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.F2B.FilterDir = f2bDir
+	cfg.F2B.JailDir = f2bDir
+
+	opt := Options{
+		StateDir: dir,
+		Audit:    lg,
+		Actor:    "schedule",
+		Now:      func() time.Time { return now },
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 3, Missed: 1}, nil
+		},
+	}
+
+	promoteExpired(cfg, opt, now, lg)
+
+	got, err := LoadRecord(dir, rec.ID)
+	if err != nil {
+		t.Fatalf("加载记录失败: %v", err)
+	}
+	if got.Status != StatusLive {
+		t.Fatalf("影子期到期后状态应为 live，实际 %s", got.Status)
+	}
+	if got.LiveAt == nil {
+		t.Fatal("LiveAt 不应为空")
+	}
+	if !got.LiveAt.Equal(now) {
+		t.Fatalf("LiveAt 应为 %s，实际 %s", now, got.LiveAt)
+	}
+}
+
+// TestPromoteExpiredSkipsNotYetDue 验证 promoteExpired 不会 premature 地 promote 尚未到期的记录。
+func TestPromoteExpiredSkipsNotYetDue(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	f2bDir := t.TempDir()
+	stubFail2banClient(t)
+
+	dryLog := filepath.Join(dir, "dryrun.log")
+	if err := os.WriteFile(dryLog, []byte("log line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// ShadowUntil 在将来，不应被 promote。
+	shadowUntil := now.Add(30 * time.Minute)
+	rec := Record{
+		ID:          NewID(now),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		Actor:       "test",
+		Status:      StatusShadow,
+		Draft:       validDraft(),
+		FilterText:  "[Definition]\nfailregex = ^<HOST> - -",
+		DryRunLog:   dryLog,
+		ShadowUntil: &shadowUntil,
+	}
+	if err := SaveRecord(dir, rec); err != nil {
+		t.Fatalf("保存 shadow 草案失败: %v", err)
+	}
+
+	lg, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.F2B.FilterDir = f2bDir
+	cfg.F2B.JailDir = f2bDir
+
+	opt := Options{
+		StateDir: dir,
+		Audit:    lg,
+		Actor:    "schedule",
+		Now:      func() time.Time { return now },
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 3, Missed: 1}, nil
+		},
+	}
+
+	promoteExpired(cfg, opt, now, lg)
+
+	got, err := LoadRecord(dir, rec.ID)
+	if err != nil {
+		t.Fatalf("加载记录失败: %v", err)
+	}
+	if got.Status != StatusShadow {
+		t.Fatalf("影子期未到期时状态应保持 shadow，实际 %s", got.Status)
+	}
+	if got.LiveAt != nil {
+		t.Fatalf("影子期未到期时 LiveAt 应为空，实际 %v", got.LiveAt)
+	}
+}
+
