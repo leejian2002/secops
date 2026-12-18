@@ -91,16 +91,79 @@ func Parse(raw string) (Draft, error) {
 	}
 	// 模型常把 failregex/datepattern 写成带首尾空白的字符串（真机 spark-x2.6 复现）。
 	// 去首尾空白不改变匹配语义，且能恢复 ^ 锚定；内部换行/控制字符仍严格拒绝。
-	d.Name = strings.TrimSpace(d.Name)
+	d.Name = normalizeName(d.Name)
 	d.LogSource = strings.TrimSpace(d.LogSource)
 	d.LogPath = strings.TrimSpace(d.LogPath)
 	d.FailRegex = strings.TrimSpace(d.FailRegex)
 	d.IgnoreRegex = strings.TrimSpace(d.IgnoreRegex)
-	d.DatePattern = strings.TrimSpace(d.DatePattern)
+	d.DatePattern = normalizeDatePattern(d.DatePattern)
 	if err := d.Validate(); err != nil {
 		return d, err
 	}
 	return d, nil
+}
+
+// normalizeName 对模型返回的 name 做机械规范化：强制 secops-ai- 前缀、
+// 过滤非法字符、截断超长。模型偶尔会漏掉前缀（如 secops-nginx-curl-scan），
+// 这里做确定性修正而非直接拒绝，避免整条草案仅因命名格式被废。
+// 安全相关字段（正则等）仍严格校验，不在此放宽。
+func normalizeName(name string) string {
+	const prefix = "secops-ai-"
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return name
+	}
+	if strings.HasPrefix(name, prefix) {
+		return truncateNameBody(name, prefix)
+	}
+	// 去掉模型误加的 secops- 前缀，避免 secops-ai-secops-xxx
+	if strings.HasPrefix(name, "secops-") {
+		name = strings.TrimPrefix(name, "secops-")
+	}
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	name = b.String()
+	if name != "" && !isAlnum(name[0]) {
+		name = "x" + name
+	}
+	return truncateNameBody(prefix+name, prefix)
+}
+
+// truncateNameBody 保证前缀之后的主体不超过 22 字符（总长≤31，匹配 aiNameRe）。
+func truncateNameBody(name, prefix string) string {
+	body := name[len(prefix):]
+	if len(body) > 22 {
+		return prefix + body[:22]
+	}
+	return name
+}
+
+func isAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// normalizeDatePattern 对模型返回的 datepattern 做机械规范化：
+// 模型偶尔遗漏 {DATE} 占位符（如直接返回 %Y-%m-%d 或 \d{4}-\d{2}-\d{2}），
+// 这里将常见的 ISO 日期格式替换为 {DATE}，避免整条草案仅因占位符缺失被废。
+// 只做确定性替换，不猜测意图；无法识别的格式仍交由 Validate 拒绝。
+func normalizeDatePattern(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.Contains(s, "{DATE}") {
+		return s
+	}
+	// strftime 格式（ISO 日期变体）
+	s = strings.Replace(s, "%Y-%m-%d", "{DATE}", 1)
+	s = strings.Replace(s, "%Y/%m/%d", "{DATE}", 1)
+	s = strings.Replace(s, "%Y.%m.%d", "{DATE}", 1)
+	// 正则格式（ISO 日期变体）
+	s = strings.Replace(s, `\d{4}-\d{2}-\d{2}`, "{DATE}", 1)
+	s = strings.Replace(s, `\d{4}/\d{2}/\d{2}`, "{DATE}", 1)
+	s = strings.Replace(s, `\d{4}\.\d{2}\.\d{2}`, "{DATE}", 1)
+	return s
 }
 
 // Validate 做字段级硬校验。

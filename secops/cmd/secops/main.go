@@ -186,9 +186,8 @@ func loadBase(configPath, root string) (*base, error) {
 	if root != "" {
 		cfg.Rebase(root)
 	}
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
+	// 校验统一在运行时设置合并之后进行：AI 的 enabled 来自 config.json，
+	// 而 model/models 由界面写入运行时设置文件，先校验会因 model 尚未合并而误报。
 	// 保证数据目录与 root 自洽（config 里的绝对路径可能仍指着出厂根）。
 	// 出厂根下不需要迁移：否则 /etc/secops/web.token 会被搬到 /var/lib/secops，
 	// 和文档、systemd 单元里的路径对不上。
@@ -205,6 +204,9 @@ func loadBase(configPath, root string) (*base, error) {
 		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateAI(); err != nil {
 		return nil, err
 	}
 	if err := p.EnsureDirs(); err != nil {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"secops/internal/audit"
@@ -21,6 +22,15 @@ import (
 
 // fullRetryCooldown 全盘失败后的重试间隔，防止持久故障时每 30 秒重跑。
 const fullRetryCooldown = 30 * time.Minute
+
+// fullRunning 标记当前是否有全盘扫描在执行。与扫描游标共用 stateMu 保护，
+// 保证"检查并设置"与游标读写是原子的，避免多轮触发堆叠多个全盘 goroutine。
+var fullRunning bool
+
+// stateMu 保护扫描游标的读-改-写和 fullRunning 标志。
+// 全盘扫描异步执行后，全盘 goroutine 与 Watch 循环的增量扫描可能并发
+// 修改 ScanState，必须串行化。
+var stateMu sync.Mutex
 
 // ScanState 是扫描调度游标（daemon 重启后继续，不会重复全盘）。
 type ScanState struct {
@@ -173,16 +183,20 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 	eng, engNote, derr := SelectEngine(true, 30*time.Second)
 	if derr != nil {
 		res.Error = derr.Error()
+		// 引擎选不到也推进游标并留退避，避免每 30 秒重试一次。
+		stateMu.Lock()
+		st2, _ := LoadScanState(ScanStatePath(p.StateDir))
 		if plan.Full {
-			st.FullAttemptFor = plan.FullTrigger
-			st.FullAttemptAt = now
+			st2.FullAttemptFor = plan.FullTrigger
+			st2.FullAttemptAt = now
 		}
 		if plan.Incremental {
-			st.LastIncremental = now
+			st2.LastIncremental = now
 		}
-		st.LastError = derr.Error()
-		st.LastErrorAt = now
-		_ = SaveScanState(ScanStatePath(p.StateDir), st)
+		st2.LastError = derr.Error()
+		st2.LastErrorAt = now
+		_ = SaveScanState(ScanStatePath(p.StateDir), st2)
+		stateMu.Unlock()
 		if lg != nil {
 			lg.Append(audit.Entry{Actor: "scheduler", Action: "av.scan", Target: "engine",
 				Result: "error", Detail: map[string]any{"error": derr.Error()}})
@@ -199,42 +213,22 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 	yr, yaraNote := ResolveYara(cfg.AV.ScanYara, cfg.AV.YaraRulesDirs)
 	engNote = joinNotes(engNote, yaraNote)
 
-	record := func(rep ScanReport, runErr error) {
-		res.Reports = append(res.Reports, rep)
-		LogScan(lg, "scheduler", rep)
-		if _, aerr := Alert(cfg, lg, "scheduler", rep.Mode, rep); aerr != nil {
-			// 告警失败已写审计，不改变扫描结论
-			_ = aerr
-		}
-		st.LastHits = len(rep.Hits)
-		if runErr != nil {
-			st.LastError = runErr.Error()
-			st.LastErrorAt = now
+	// 全盘扫描异步执行：发起后立即返回，不阻塞 Watch 循环，增量扫描照常调度。
+	// fullRunning 与扫描游标共用 stateMu，保证"检查并置位"与游标读写原子。
+	if plan.Full {
+		stateMu.Lock()
+		if fullRunning {
+			// 已有全盘在跑，跳过本轮发起。
+			stateMu.Unlock()
 		} else {
-			st.LastError = ""
-			st.LastErrorAt = time.Time{}
+			fullRunning = true
+			stateMu.Unlock()
+			go runFullScan(cfg, p, lg, eng, engNote, yr, q, excludes, plan.FullTrigger)
 		}
 	}
 
-	if plan.Full {
-		rep, runErr := Execute(eng, ScanRequest{
-			Mode:          "full",
-			Roots:         firstNonEmpty(cfg.AV.FullScanRoots, cfg.AV.ScanRoots),
-			ExcludeDirs:   excludes,
-			MaxFileSizeMB: cfg.AV.MaxFileSizeMB,
-			Action:        cfg.AV.Action,
-			Yara:          yr,
-		}, q, lg, "scheduler")
-		st.FullAttemptFor = plan.FullTrigger
-		st.FullAttemptAt = rep.StartedAt
-		rep.EngineNote = engNote
-		if runErr == nil {
-			st.LastFull = plan.FullTrigger
-		}
-		// 全盘已经覆盖本轮，把增量游标一并推进，避免 30 秒后又跑一次增量。
-		st.LastIncremental = rep.StartedAt
-		record(rep, runErr)
-	} else if plan.Incremental {
+	// 增量扫描保持同步执行，结果直接写入 DueResult 供调用方观察。
+	if plan.Incremental {
 		rep, runErr := Execute(eng, ScanRequest{
 			Mode:          "incremental",
 			Roots:         firstNonEmpty(cfg.AV.IncrementalRoots, cfg.AV.FullScanRoots, cfg.AV.ScanRoots),
@@ -244,23 +238,85 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 			Action:        cfg.AV.Action,
 			Yara:          yr,
 		}, q, lg, "scheduler")
-		// 无论成败都推进游标：失败后 10 分钟再试，而不是每 30 秒重试一次。
-		st.LastIncremental = rep.StartedAt
 		rep.EngineNote = engNote
-		record(rep, runErr)
-	}
+		res.Reports = append(res.Reports, rep)
+		LogScan(lg, "scheduler", rep)
+		if _, aerr := Alert(cfg, lg, "scheduler", rep.Mode, rep); aerr != nil {
+			// 告警失败已写审计，不改变扫描结论
+			_ = aerr
+		}
 
-	if err := SaveScanState(ScanStatePath(p.StateDir), st); err != nil && lg != nil {
-		lg.Append(audit.Entry{Actor: "scheduler", Action: "av.state", Target: "scan-state",
-			Result: "error", Detail: map[string]any{"error": err.Error()}})
+		// 无论成败都推进游标：失败后 10 分钟再试，而不是每 30 秒重试一次。
+		stateMu.Lock()
+		st2, serr := LoadScanState(ScanStatePath(p.StateDir))
+		if serr != nil {
+			st2 = ScanState{Version: 1}
+		}
+		st2.LastIncremental = rep.StartedAt
+		st2.LastHits = len(rep.Hits)
+		if runErr != nil {
+			st2.LastError = runErr.Error()
+			st2.LastErrorAt = rep.StartedAt
+		} else {
+			st2.LastError = ""
+			st2.LastErrorAt = time.Time{}
+		}
+		_ = SaveScanState(ScanStatePath(p.StateDir), st2)
+		stateMu.Unlock()
 	}
 	return res
+}
+
+// runFullScan 在独立 goroutine 中执行全盘扫描，完成后更新游标并释放 fullRunning。
+// 不阻塞 Watch 循环，增量扫描可在此期间正常调度。
+func runFullScan(cfg *config.Config, p config.Paths, lg *audit.Log, eng Engine, engNote string, yr *YaraEngine, q Quarantine, excludes []string, trigger time.Time) {
+	rep, runErr := Execute(eng, ScanRequest{
+		Mode:          "full",
+		Roots:         firstNonEmpty(cfg.AV.FullScanRoots, cfg.AV.ScanRoots),
+		ExcludeDirs:   excludes,
+		MaxFileSizeMB: cfg.AV.MaxFileSizeMB,
+		Action:        cfg.AV.Action,
+		Yara:          yr,
+	}, q, lg, "scheduler")
+	rep.EngineNote = engNote
+	LogScan(lg, "scheduler", rep)
+	if _, aerr := Alert(cfg, lg, "scheduler", rep.Mode, rep); aerr != nil {
+		// 告警失败已写审计，不改变扫描结论
+		_ = aerr
+	}
+
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, serr := LoadScanState(ScanStatePath(p.StateDir))
+	if serr != nil {
+		st = ScanState{Version: 1}
+	}
+	st.FullAttemptFor = trigger
+	st.FullAttemptAt = rep.StartedAt
+	if runErr == nil {
+		st.LastFull = trigger
+	}
+	// 全盘已覆盖本轮，把增量游标一并推进，避免 30 秒后又跑一次增量。
+	st.LastIncremental = rep.StartedAt
+	st.LastHits = len(rep.Hits)
+	if runErr != nil {
+		st.LastError = runErr.Error()
+		st.LastErrorAt = rep.StartedAt
+	} else {
+		st.LastError = ""
+		st.LastErrorAt = time.Time{}
+	}
+	_ = SaveScanState(ScanStatePath(p.StateDir), st)
+	fullRunning = false
 }
 
 // Watch 是 daemon 的扫描调度循环。
 //
 // 刻意不在这里因"当前未启用"而退出：扫描计划可以在 Web 上随时打开，
 // 调度器一旦退出就不会再回来。是否该跑由每轮的 PlanDue 决定。
+//
+// 全盘扫描已改为异步执行：RunDue 发起全盘后立即返回，本轮不会阻塞，
+// 增量扫描和其他到期任务照常调度。全盘 goroutine 完成后自行更新游标。
 func Watch(cfg *config.Config, p config.Paths, lg *audit.Log, every time.Duration, stop <-chan struct{}) {
 	if every <= 0 {
 		every = 30 * time.Second

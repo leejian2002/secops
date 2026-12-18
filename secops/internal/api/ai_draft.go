@@ -123,7 +123,7 @@ func (s *Server) getAIDrafts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createAIDraft(w http.ResponseWriter, r *http.Request) {
 	if !s.Cfg.AI.Enabled {
-		writeErr(w, http.StatusBadRequest, "AI 规则工厂未启用：请先在 config.json 设置 ai.enabled=true（默认关闭，避免把日志发往外部）")
+		writeErr(w, http.StatusBadRequest, "AI 规则工厂未启用：请在 config.json 设置 ai.enabled=true（默认关闭，避免把日志发往外部），保存后执行 sudo systemctl restart secopsd 加载新配置")
 		return
 	}
 	var req aiDraftReq

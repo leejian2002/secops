@@ -58,6 +58,43 @@ func TestParseTrimsSurroundingWhitespace(t *testing.T) {
 	}
 }
 
+func TestParseNormalizesDatePattern(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"strftime ISO", `%Y-%m-%d`, `{DATE}`},
+		{"strftime slash", `%Y/%m/%d`, `{DATE}`},
+		{"strftime dot", `%Y.%m.%d`, `{DATE}`},
+		{"regex ISO", `\d{4}-\d{2}-\d{2}`, `{DATE}`},
+		{"regex slash", `\d{4}/\d{2}/\d{2}`, `{DATE}`},
+		{"regex dot", `\d{4}\.\d{2}\.\d{2}`, `{DATE}`},
+		{"已含占位符不变", `^[^\[]*\[({DATE})`, `^[^\[]*\[({DATE})`},
+		{"无法识别仍拒绝", `^%d/%b/%Y`, ``},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := validDraft()
+			d.DatePattern = c.in
+			b, _ := json.Marshal(d)
+			got, err := Parse(string(b))
+			if c.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "{DATE}") {
+					t.Fatalf("应因缺 {DATE} 被拒绝，实际 %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("不应被拒绝: %v", err)
+			}
+			if got.DatePattern != c.want {
+				t.Fatalf("datepattern 规范化结果不对: got %q want %q", got.DatePattern, c.want)
+			}
+		})
+	}
+}
+
 func TestParseRejectsUnknownField(t *testing.T) {
 	b := []byte(`{
 		"kind":"fail2ban_filter","name":"secops-ai-x","log_source":"nginx",

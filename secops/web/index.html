@@ -2350,7 +2350,7 @@ async function loadAIDrafts() {
   const items = r.items || [];
   if (!items.length) {
     box.style.color = 'var(--muted)';
-    box.textContent = r.enabled ? '暂无草案：选日志源后点「生成草案」' : 'AI 未启用（config.json ai.enabled=true）';
+    box.textContent = r.enabled ? '暂无草案：选日志源后点「生成草案」' : 'AI 未启用（config.json 设 ai.enabled=true，改后重启 secopsd 生效）';
     return;
   }
   const t = document.createElement('table');
@@ -3671,6 +3671,20 @@ function createPicker(host, opts) {
       render();
     },
     refresh: function () { summary(); render(); },
+    // 重建/删除集合后，已展开的省/市子项缓存可能已过期。
+    // 清空后对已展开节点重新拉取，避免界面停留在“未生成”旧状态。
+    invalidateKids: function () {
+      Object.keys(state.kids).forEach(function (k) { delete state.kids[k]; });
+      const parents = Array.from(state.expanded);
+      if (!parents.length) { render(); return; }
+      Promise.all(parents.map(function (pv) {
+        const it = state.items[pv];
+        if (!it || !opts.onExpand) return null;
+        return opts.onExpand(it).then(function (kids) {
+          state.kids[pv] = kids || [];
+        }).catch(function () { state.kids[pv] = []; });
+      })).then(function () { render(); });
+    },
   };
 }
 
@@ -3828,6 +3842,11 @@ async function rebuildCollection(c, btn) {
     const got = built.length ? built[0].prefixes : 0;
     invalidateGeoHierarchy();
     await loadGeoCollections(true);
+    // 重建会改变已展开省/市的“已生成/条数”，清掉 picker 的层级缓存并重拉，
+    // 否则待选项下拉仍停留在重建前的旧状态（新前缀不出现）。
+    Object.keys(entryPickers).forEach(function (k) {
+      try { entryPickers[k].invalidateKids(); } catch (e) {}
+    });
     await loadPolicy().catch(function () {});
     setMsg('geo-msg', '已重建集合 ' + c.label + '：' + got + ' 个前缀（需重新应用策略才生效）', 'ok');
   } catch (e) {

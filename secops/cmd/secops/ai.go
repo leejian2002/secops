@@ -81,7 +81,7 @@ func aiDraft(args []string) int {
 		return die(err)
 	}
 	if !b.cfg.AI.Enabled {
-		return die(fmt.Errorf("AI 规则工厂未启用：请在 config.json 设置 ai.enabled=true（默认关闭，避免把日志发往外部）"))
+		return die(fmt.Errorf("AI 规则工厂未启用：请在 config.json 设置 ai.enabled=true（默认关闭，避免把日志发往外部），保存后执行 sudo systemctl restart secopsd 加载新配置"))
 	}
 	key, err := b.cfg.AIKey()
 	if err != nil {

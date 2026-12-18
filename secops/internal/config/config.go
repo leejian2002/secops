@@ -562,10 +562,22 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("配置解析失败 %s: %w", path, err)
 	}
-	if err := c.Validate(); err != nil {
-		return nil, err
-	}
+	// 不在此处校验：AI 的 enabled/model 关系依赖运行时设置（界面配置的模型），
+	// 必须由调用方在合并运行时设置后再校验（见 loadBase / web）。
 	return c, nil
+}
+
+// ValidateAI 校验 AI 规则工厂在启用状态下的完整性。
+// 必须在合并运行时设置（界面写入的模型/endpoint）之后调用，
+// 否则会因基线 config.json 里 enabled=true 而模型尚未合并而误报。
+func (c *Config) ValidateAI() error {
+	if !c.AI.Enabled {
+		return nil
+	}
+	if c.AI.Model == "" {
+		return fmt.Errorf("ai.enabled=true 时必须配置 ai.model 或 ai.models")
+	}
+	return ValidateAIEndpoint(c.AI.Endpoint)
 }
 
 var tableRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,32}$`)
@@ -858,14 +870,9 @@ func (c *Config) Validate() error {
 	if !AIProtocolChatFamily(c.AI.Protocol) || c.AI.Endpoint == "" {
 		c.AI.Endpoint = AIProtocolEndpoint(c.AI.Protocol, c.AI.BaseURL, c.AI.Model)
 	}
-	if c.AI.Enabled {
-		if c.AI.Model == "" {
-			return fmt.Errorf("ai.enabled=true 时必须配置 ai.model 或 ai.models")
-		}
-		if err := ValidateAIEndpoint(c.AI.Endpoint); err != nil {
-			return err
-		}
-	}
+	// AI 的 enabled/model 存在性与 endpoint 校验单独放在 ValidateAI，由调用方
+	// 在合并运行时设置（界面配置的模型）之后执行，避免基线配置里 enabled=true
+	// 而模型来自运行时设置时被误判为缺失。
 	if c.Web.UsersFile == "" {
 		c.Web.UsersFile = DefaultRoot + "/web/users.json"
 	}
