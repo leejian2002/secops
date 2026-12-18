@@ -248,6 +248,9 @@ func Approve(cfg *config.Config, opt Options, id, actor string) (Record, error) 
 	rec.InstalledFilter = res.FilterPath
 	rec.InstalledJail = res.JailPath
 	rec.Error = ""
+	if err := registerTemplate(opt.StateDir, rec); err != nil {
+		rec.Warnings = append(rec.Warnings, "模板注册失败: "+err.Error())
+	}
 	if err := SaveRecord(opt.StateDir, rec); err != nil {
 		return rec, err
 	}
@@ -348,6 +351,9 @@ func Confirm(cfg *config.Config, opt Options, id, actor string, shadowMinutes in
 	rec.InstalledFilter = res.FilterPath
 	rec.InstalledJail = res.JailPath
 	rec.Error = ""
+	if err := registerTemplate(opt.StateDir, rec); err != nil {
+		rec.Warnings = append(rec.Warnings, "模板注册失败: "+err.Error())
+	}
 	if err := SaveRecord(opt.StateDir, rec); err != nil {
 		return rec, err
 	}
@@ -461,4 +467,31 @@ func truncateText(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// registerTemplate 把 AI 草案注册为自定义模板，使其出现在模板列表中。
+// 规则已写入 fail2ban，注册失败不阻断主流程，调用方应将错误记入警告。
+func registerTemplate(stateDir string, rec Record) error {
+	ct := f2b.CustomTemplate{
+		Params: f2b.Params{
+			Name:     rec.Draft.Name,
+			Filter:   rec.Draft.Name,
+			LogPath:  rec.Draft.LogPath,
+			MaxRetry: rec.Draft.Jail.MaxRetry,
+			FindTime: rec.Draft.Jail.FindTime,
+			BanTime:  rec.Draft.Jail.BanTime,
+			Port:     rec.Draft.Jail.Port,
+			Action:   BanActionLive,
+			Backend:  BanBackend,
+			Enabled:  true,
+			Desc:     truncateText(rec.Draft.Rationale, 200),
+		},
+		FilterText: rec.FilterText,
+	}
+	store, err := f2b.LoadTemplateStore(stateDir)
+	if err != nil {
+		return err
+	}
+	store.UpsertCustom(ct)
+	return store.Save(stateDir)
 }

@@ -672,6 +672,93 @@ func TestConfirmEntersShadow(t *testing.T) {
 	}
 }
 
+func TestConfirmRegistersCustomTemplate(t *testing.T) {
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	f2bDir := t.TempDir()
+
+	// 桩 fail2ban-client
+	bin := t.TempDir()
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stub string
+	if runtime.GOOS == "windows" {
+		stub = "@exit /b 0\r\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client.bat"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		stub = "#!/bin/sh\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dryLog := filepath.Join(dir, "dryrun.log")
+	if err := os.WriteFile(dryLog, []byte("log line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := Record{
+		ID:         NewID(now),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Actor:      "test",
+		Status:     StatusPending,
+		Draft:      validDraft(),
+		FilterText: "[Definition]\nfailregex = ^<HOST> - -",
+		DryRunLog:  dryLog,
+	}
+	if err := SaveRecord(dir, rec); err != nil {
+		t.Fatalf("保存 pending 草案失败: %v", err)
+	}
+
+	lg, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.F2B.FilterDir = f2bDir
+	cfg.F2B.JailDir = f2bDir
+
+	opt := Options{
+		StateDir: dir,
+		Audit:    lg,
+		Actor:    "test",
+		Now:      func() time.Time { return now },
+		DryRun: func(string, string) (f2b.DryRunResult, error) {
+			return f2b.DryRunResult{Matched: 3, Missed: 1}, nil
+		},
+	}
+
+	if _, err := Confirm(cfg, opt, rec.ID, "tester", 30); err != nil {
+		t.Fatalf("Confirm 失败: %v", err)
+	}
+
+	// 验证模板 store 中包含生成的规则
+	store, err := f2b.LoadTemplateStore(dir)
+	if err != nil {
+		t.Fatalf("加载模板 store 失败: %v", err)
+	}
+	found := false
+	for _, ct := range store.Custom {
+		if ct.Name == rec.Draft.Name {
+			found = true
+			if ct.FilterText != rec.FilterText {
+				t.Fatalf("FilterText 应为 %q，实际 %q", rec.FilterText, ct.FilterText)
+			}
+			if !ct.Enabled {
+				t.Fatal("模板应为启用状态")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("模板列表中应包含 %s，实际 Custom: %+v", rec.Draft.Name, store.Custom)
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
