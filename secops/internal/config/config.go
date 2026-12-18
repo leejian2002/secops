@@ -360,7 +360,10 @@ func Default() *Config {
 	c.AI.KeyFile = "/etc/secops/ai.key"
 	c.AI.KeyEnv = "SECOPS_AI_KEY"
 	c.AI.TimeoutSeconds = 30
-	c.AI.MaxTokens = 1024
+	// 推理模型（如 spark-x2.6）的 reasoning_content 会占用输出额度，1024 太小
+	// 容易在正文 JSON 输出中途截断（finish_reason=length），导致 datepattern
+	// 等字段残缺而校验失败。4096 足以覆盖推理 + 完整 JSON 正文。
+	c.AI.MaxTokens = 4096
 	c.AI.ShadowMinutes = 30
 	c.Report.Enabled = true
 	c.Report.KeepDays = 90
@@ -829,7 +832,7 @@ func (c *Config) Validate() error {
 		c.AI.TimeoutSeconds = 30
 	}
 	if c.AI.MaxTokens == 0 {
-		c.AI.MaxTokens = 1024
+		c.AI.MaxTokens = 4096
 	}
 	if c.AI.KeyEnv == "" {
 		c.AI.KeyEnv = "SECOPS_AI_KEY"

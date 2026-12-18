@@ -118,7 +118,7 @@
     "key_file": "/etc/secops/ai.key",
     "key_env": "SECOPS_AI_KEY",
     "timeout_seconds": 30,
-    "max_tokens": 1024
+    "max_tokens": 4096
   },
   "notify": {
     "smtp_host": "",
