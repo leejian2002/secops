@@ -2663,7 +2663,7 @@ function renderAIClusters(p) {
       : '';
     const covered = !!c.matched_filter;
     const badge = covered
-      ? '<span class="msg bad" style="margin-left:8px">已匹配：' + esc(c.matched_filter) + '（不可选）</span>'
+      ? '<span class="msg bad" style="margin-left:8px">规则模板：' + esc(c.matched_filter) + '（已覆盖，不可选）</span>'
       : '';
     const card = document.createElement('div');
     card.className = 'rptcard';
