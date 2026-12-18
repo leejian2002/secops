@@ -770,14 +770,13 @@ ignoreregex ="></textarea>
         <button id="ai-preprocess-btn">立即预处理</button>
       </div>
       <div id="ai-preprocess-result" class="msg" style="margin-top:8px"></div>
-      <div id="ai-clusters" style="margin-top:10px"></div>
       <p style="color:var(--muted);margin:8px 0 0;font-size:12px">
         每日按 daily_at 自动预处理日志：提取 HTTP 200 行、剔除现有 fail2ban 规则已覆盖的，剩余行触发 AI 生成草案，产出待确认草案。
       </p>
     </div>
     <div class="rptgrid">
       <div class="rptcard">
-        <h3>生成草案</h3>
+        <h3>预处理并生成草案</h3>
         <label>日志源（来自 scanwatch 配置，可多选；也可在下面手填）</label>
         <div id="aid-sources" class="msg" style="margin:4px 0 8px">（加载中…）</div>
         <label>手填日志路径（逗号/换行分隔，必须在 /var/log/ 下）</label>
@@ -785,10 +784,11 @@ ignoreregex ="></textarea>
         <label>额外提示（可选，最多 2000 字符）</label>
         <input type="text" id="aid-hint" placeholder="例如：只看 404 的 wp-login 探测">
         <div class="row">
-          <button class="primary" id="aid-generate">生成草案</button>
+          <button class="primary" id="aid-generate">预处理并生成</button>
           <button id="aid-refresh">刷新列表</button>
         </div>
         <div class="row" style="margin-top:8px"><span id="aid-msg" class="msg"></span></div>
+        <div id="ai-clusters" style="margin-top:10px"></div>
       </div>
       <div class="rptcard">
         <h3>生成状态</h3>
@@ -2575,18 +2575,29 @@ function pollAIDraftJob(id) {
   aidJobTimer = setInterval(tick, 1500);
 }
 
-$('aid-generate').onclick = () => withBusy($('aid-generate'), '提交中…', async () => {
+$('aid-generate').onclick = () => withBusy($('aid-generate'), '预处理中…', async () => {
   const logs = aidSelectedSources();
   if (!logs.length) { setMsg('aid-msg', '请至少选择一个日志源，或在下方手填 /var/log/ 下的路径', 'bad'); return; }
-  const r = await api('/api/v1/ai/drafts', {
-    method: 'POST', json: true,
-    body: JSON.stringify({ log_sources: logs, hint: $('aid-hint').value.trim() })
-  });
-  setMsg('aid-msg', '已提交后台生成（任务 ' + r.job.id + '）', 'ok');
-  $('aid-jobstate').textContent = '排队中…';
-  $('aid-jobstate').className = 'msg warn';
-  pollAIDraftJob(r.job.id);
-}).catch(e => setMsg('aid-msg', '生成失败：' + e.message, 'bad'));
+  // 先做预处理：提取 HTTP 200 行、聚类、逐簇匹配现有规则。
+  // 匹配到的簇标灰不可选，未匹配的簇可多选，用户勾选后点"发送选中簇"才发给 AI。
+  try {
+    const r = await api('/api/v1/ai/preprocess', {
+      method: 'POST', json: true,
+      body: JSON.stringify({ log_paths: logs })
+    });
+    const p = r.result || r;
+    const msg = '总行 ' + p.total_lines + ' · HTTP200 ' + p.http_200_lines +
+      ' · 去重剔除 ' + p.removed_by_dedup + ' · 剩余 ' + p.remaining +
+      ' · 跳过过滤器 ' + (p.skipped_filters || []).length +
+      ' · 簇 ' + (p.cluster_total || 0) + ' 个';
+    setMsg('aid-msg', msg + '，请勾选未覆盖簇后点「发送选中簇」', p.remaining > 0 ? 'ok' : 'warn');
+    renderAIClusters(p);
+    // 滚动到簇列表区域，方便用户操作。
+    $('ai-clusters').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    setMsg('aid-msg', '预处理失败：' + e.message, 'bad');
+  }
+}).catch(e => setMsg('aid-msg', '预处理失败：' + e.message, 'bad'));
 
 $('aid-refresh').onclick = () => withBusy($('aid-refresh'), '刷新中…', async () => {
   await loadAIDrafts();
@@ -2628,6 +2639,7 @@ $('ai-preprocess-btn').onclick = () => withBusy($('ai-preprocess-btn'), '预处�
       ' · 簇 ' + (p.cluster_total || 0) + ' 个';
     setMsg('ai-preprocess-result', msg, p.remaining > 0 ? 'ok' : 'warn');
     renderAIClusters(p);
+    $('ai-clusters').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (e) {
     setMsg('ai-preprocess-result', '预处理失败：' + e.message, 'bad');
     $('ai-clusters').innerHTML = '';
