@@ -199,6 +199,31 @@ func TestParseRepairsTruncatedJSONInFence(t *testing.T) {
 	}
 }
 
+func TestParseRepairsInvalidJSONEscapes(t *testing.T) {
+	// 模型输出正则中含 \[ \] \. 等写法，在 JSON 字符串值中是非法转义。
+	// repairInvalidJSONEscapes 应将其修复为 \\[ \\] \\. 并正常解析。
+	raw := `{
+	  "kind":"fail2ban_filter",
+	  "name":"secops-ai-nginx-scan",
+	  "log_source":"nginx",
+	  "log_path":"/var/log/nginx/access.log",
+	  "failregex":"^<HOST> - - \[.*\] \"GET /wp-login\.php HTTP/[0-9.]+\" (?:404|403)",
+	  "datepattern":"^[^\[]*\[({DATE})",
+	  "jail":{"maxretry":5,"findtime":600,"bantime":3600},
+	  "rationale":"检测 wp-login 探测请求，只匹配 4xx"
+	}`
+	d, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("含非法 JSON 转义的模型输出应被修复后接受: %v", err)
+	}
+	if d.FailRegex != `^<HOST> - - \[.*\] "GET /wp-login\.php HTTP/[0-9.]+" (?:404|403)` {
+		t.Fatalf("failregex 修复结果错误: %q", d.FailRegex)
+	}
+	if d.DatePattern != `^[^\[]*\[({DATE})` {
+		t.Fatalf("datepattern 修复结果错误: %q", d.DatePattern)
+	}
+}
+
 func TestParseRejectsDangerousRegex(t *testing.T) {
 	cases := []struct {
 		name string

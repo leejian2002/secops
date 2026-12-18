@@ -87,6 +87,10 @@ func Parse(raw string) (Draft, error) {
 	if extracted == "" {
 		return d, fmt.Errorf("模型输出不符合受控 JSON 结构: 未找到 JSON 对象")
 	}
+	// 模型输出的正则常含 \[ \] \. 等写法，在 JSON 字符串值中是非法转义
+	// （JSON 只允许 \" \\ \/ \b \f \n \r \t \uXXXX）。这里做确定性修复：
+	// 对字符串值内的非法 \X 插入额外反斜杠变为 \\X，不猜测意图。
+	extracted = repairInvalidJSONEscapes(extracted)
 	// repairTruncatedJSON 对完整 JSON 是恒等操作，故统一先修复再解析。
 	repaired := repairTruncatedJSON(extracted)
 	dec := json.NewDecoder(strings.NewReader(repaired))
@@ -134,6 +138,61 @@ func extractJSON(raw string) string {
 		s = s[idx:]
 	}
 	return s
+}
+
+// repairInvalidJSONEscapes 修复 JSON 字符串值中的非法转义序列。
+// 模型输出的正则常含 \[ \] \. \( \) \* \+ 等写法，在 JSON 字符串中只有
+// \" \\ \/ \b \f \n \r \t \uXXXX 是合法转义。此函数在字符串值内遇到
+// 非法的 \X 时，将反斜杠本身转义为 \\X，使其成为合法的字面反斜杠+X，
+// 不改变正则的匹配意图。对合法 JSON 是恒等操作。
+func repairInvalidJSONEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if c == '\\' {
+				// 前看：根据下一个字符判断是否为合法 JSON 转义
+				if i+1 < len(s) {
+					next := s[i+1]
+					if isValidJSONEscape(next) {
+						// 合法转义（如 \n \" \\ \/ \b \f \r \t \u），原样输出
+						b.WriteByte('\\')
+						b.WriteByte(next)
+					} else {
+						// 非法转义（如 \[ \] \.），将反斜杠本身转义为 \\
+						b.WriteString(`\\`)
+						b.WriteByte(next)
+					}
+					i++ // 跳过已处理的下一个字符
+					continue
+				}
+				// 字符串末尾的孤立反斜杠，原样输出
+				b.WriteByte('\\')
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '"' {
+			inStr = true
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// isValidJSONEscape 判断字符是否为 JSON 合法的转义目标字符。
+func isValidJSONEscape(c byte) bool {
+	switch c {
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u':
+		return true
+	}
+	return false
 }
 
 // repairTruncatedJSON 机械修复被截断的 JSON：关闭未结束的字符串与未闭合的括号。
