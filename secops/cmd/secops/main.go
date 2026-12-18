@@ -23,10 +23,12 @@ import (
 	"secops/internal/geo"
 	"secops/internal/hostinfo"
 	"secops/internal/intel"
+	"secops/internal/llm"
 	"secops/internal/netutil"
 	"secops/internal/policy"
 	"secops/internal/reconcile"
 	"secops/internal/report"
+	"secops/internal/rulefactory"
 	"secops/internal/rollback"
 	"secops/internal/scanwatch"
 	"secops/internal/store"
@@ -165,9 +167,10 @@ func usage() {
 // ---------- 装配 ----------
 
 type base struct {
-	cfg *config.Config
-	p   config.Paths
-	lg  *audit.Log
+	cfg      *config.Config
+	p        config.Paths
+	lg       *audit.Log
+	llmClient *llm.Client
 }
 
 func newFS(name string) (*flag.FlagSet, *string, *string) {
@@ -1471,6 +1474,21 @@ func cmdDaemon(args []string) int {
 	if err != nil {
 		return die(err)
 	}
+	// 构造 AI 模型客户端：daemon 常驻调度需要它。
+	if b.cfg.AI.Enabled {
+		key, _, kerr := b.cfg.AIKeySource()
+		if kerr == nil {
+			timeout := time.Duration(b.cfg.AI.TimeoutSeconds) * time.Second
+			client, cerr := llm.NewClient(llm.Options{
+				Protocol: b.cfg.AI.Protocol, BaseURL: b.cfg.AI.BaseURL,
+				Endpoint: b.cfg.AI.Endpoint, Model: b.cfg.AI.Model,
+				Key: key, Timeout: timeout, MaxTokens: b.cfg.AI.MaxTokens,
+			})
+			if cerr == nil {
+				b.llmClient = client
+			}
+		}
+	}
 	srv := api.New(b.cfg, b.p, b.lg)
 	// 启动自愈：nft 规则不跨重启持久化，先恢复再提供服务
 	rep := reconcile.Boot(b.cfg, b.p, b.lg)
@@ -1493,6 +1511,10 @@ func cmdDaemon(args []string) int {
 	// 可疑扫描识别：常驻读 nginx access log，只产出事件（审计 + 告警），
 	// 不写防火墙。开关/阈值在管理台可改，所以始终启动循环（未启用时空转）。
 	go scanwatch.Watch(b.cfg, b.p, b.lg, nil)
+	// AI 规则工厂每日调度：始终启动，由 cfg.AI.DailyAt 和 cfg.AI.LogSources 决定是否触发。
+	if b.cfg.AI.Enabled && b.llmClient != nil {
+		go rulefactory.Watch(b.cfg, b.p, b.lg, b.llmClient, 30*time.Second, nil)
+	}
 
 	fmt.Printf("secops daemon 监听 unix://%s\n", b.cfg.APISocket)
 	if err := srv.Serve(); err != nil {

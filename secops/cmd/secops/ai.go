@@ -39,7 +39,7 @@ func firstNonEmpty(list []string, fallback string) string {
 
 func cmdAI(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: secops ai draft|list|show|approve|promote")
+		fmt.Fprintln(os.Stderr, "用法: secops ai draft|list|show|approve|promote|confirm|preprocess")
 		return 2
 	}
 	switch args[0] {
@@ -53,6 +53,10 @@ func cmdAI(args []string) int {
 		return aiApprove(args[1:])
 	case "promote":
 		return aiPromote(args[1:])
+	case "confirm":
+		return aiConfirmCmd(args[1:])
+	case "preprocess":
+		return aiPreprocess(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "未知 ai 子命令 %q\n", args[0])
 		return 2
@@ -273,6 +277,79 @@ func aiConfirm(args []string, action string) int {
 	} else {
 		fmt.Fprintln(os.Stderr, "已切换到正式封禁（banaction=nftables-multiport）。如需回滚，删除对应 jail/filter 并 reload fail2ban。")
 	}
+	return 0
+}
+
+// aiConfirmCmd 是一步确认启用：pending → shadow，后台到期后自动 promote。
+func aiConfirmCmd(args []string) int {
+	fs, cp, root := newFS("ai confirm")
+	yes := fs.Bool("yes", false, "确认执行（必须显式给出）")
+	shadowMinutes := fs.Int("shadow-minutes", 0, "影子期分钟数；0 表示使用配置默认值")
+	flags, rest := splitFlags(args)
+	if err := fs.Parse(flags); err != nil {
+		return 2
+	}
+	id, err := oneID(rest)
+	if err != nil {
+		return die(err)
+	}
+	if !*yes {
+		return die(fmt.Errorf("必须显式加 --yes；此操作会写入 fail2ban 影子期 jail"))
+	}
+	b, err := loadBase(*cp, *root)
+	if err != nil {
+		return die(err)
+	}
+	minutes := *shadowMinutes
+	if minutes <= 0 {
+		minutes = b.cfg.AI.ShadowMinutes
+	}
+	opts := rulefactory.Options{Audit: b.lg, StateDir: b.p.StateDir, Actor: "cli"}
+	rec, err := rulefactory.Confirm(b.cfg, opts, id, "cli", minutes)
+	if rec.ID != "" {
+		printDraft(rec)
+	}
+	if err != nil {
+		return die(err)
+	}
+	fmt.Fprintln(os.Stderr, "已确认启用，进入影子期。到期后后台自动转为正式封禁（banaction=nftables-multiport）。")
+	return 0
+}
+
+// aiPreprocess 执行日志预处理：提取 HTTP 200 → 剔除被现有规则匹配的行 → 输出剩余行。
+func aiPreprocess(args []string) int {
+	fs, cp, root := newFS("ai preprocess")
+	var logs stringList
+	fs.Var(&logs, "log-path", "日志文件路径（可重复）")
+	filterDir := fs.String("filter-dir", "", "fail2ban 规则目录；默认使用配置值")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if len(logs) == 0 {
+		fmt.Fprintln(os.Stderr, "必须至少指定一个 --log-path")
+		return 2
+	}
+	b, err := loadBase(*cp, *root)
+	if err != nil {
+		return die(err)
+	}
+	fd := *filterDir
+	if fd == "" {
+		fd = b.cfg.F2B.FilterDir
+	}
+	result, err := rulefactory.RunPreprocess(logs, fd)
+	if err != nil {
+		return die(err)
+	}
+	out := map[string]any{
+		"total_lines":      result.TotalLines,
+		"http_200_lines":   result.HTTP200Lines,
+		"removed_by_dedup": result.RemovedByDedup,
+		"remaining":        len(result.Remaining),
+		"skipped_filters":  result.SkippedFilters,
+		"preview":          result.Remaining[:min(10, len(result.Remaining))],
+	}
+	printJSON(out)
 	return 0
 }
 
