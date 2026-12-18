@@ -18,7 +18,7 @@ const systemPrompt = `你是 secops 的 fail2ban 规则工厂，只能输出一�
   "log_path": "/var/log/ 下的绝对路径",
   "failregex": "以 ^ 开头、必须且只能包含一个 <HOST>，<=500 字符",
   "ignoreregex": "可空；非空时同样禁止危险写法",
-  "datepattern": "必须包含 {DATE}",
+  "datepattern": "必须包含 {DATE} 占位符，例如 nginx 用 ^\[({DATE})，sshd 用 ^({DATE})",
   "jail": {"maxretry": 5, "findtime": 600, "bantime": 3600, "port": "http,https"},
   "rationale": "为什么这样写，<=1000 字符",
   "matched_samples": ["最多 50 条，每条 <=500 字符"]

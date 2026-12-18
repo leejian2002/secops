@@ -224,22 +224,49 @@ func isAlnum(b byte) bool {
 }
 
 // normalizeDatePattern 对模型返回的 datepattern 做机械规范化：
-// 模型偶尔遗漏 {DATE} 占位符（如直接返回 %Y-%m-%d 或 \d{4}-\d{2}-\d{2}），
-// 这里将常见的 ISO 日期格式替换为 {DATE}，避免整条草案仅因占位符缺失被废。
+// 模型偶尔遗漏 {DATE} 占位符（如直接返回具体日期正则），这里将常见日期格式
+// 替换为 {DATE}，避免整条草案仅因占位符缺失被废。
 // 只做确定性替换，不猜测意图；无法识别的格式仍交由 Validate 拒绝。
 func normalizeDatePattern(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" || strings.Contains(s, "{DATE}") {
 		return s
 	}
-	// strftime 格式（ISO 日期变体）
-	s = strings.Replace(s, "%Y-%m-%d", "{DATE}", 1)
-	s = strings.Replace(s, "%Y/%m/%d", "{DATE}", 1)
-	s = strings.Replace(s, "%Y.%m.%d", "{DATE}", 1)
-	// 正则格式（ISO 日期变体）
-	s = strings.Replace(s, `\d{4}-\d{2}-\d{2}`, "{DATE}", 1)
-	s = strings.Replace(s, `\d{4}/\d{2}/\d{2}`, "{DATE}", 1)
-	s = strings.Replace(s, `\d{4}\.\d{2}\.\d{2}`, "{DATE}", 1)
+	// 统一数字表示：模型可能用 [0-9] 或 \d，统一为 \d 后匹配
+	s = strings.ReplaceAll(s, "[0-9]", `\d`)
+	// 按特异性从高到低替换：先长后短，避免部分匹配截断
+	// 如 \d{2}/[A-Za-z]{3}/\d{4} 会先于 \d{4}-\d{2}-\d{2} 命中
+	for _, pat := range []string{
+		// nginx access.log 带时间: 18/Dec/2026:06:43:54
+		`\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}`,
+		// nginx access.log 仅日期: 18/Dec/2026
+		`\d{2}/[A-Za-z]{3}/\d{4}`,
+		// strftime nginx 带时间: %d/%b/%Y:%H:%M:%S
+		`%d/%b/%Y:%H:%M:%S`,
+		// strftime nginx 仅日期: %d/%b/%Y
+		`%d/%b/%Y`,
+		// syslog: Dec 18 06:43:54
+		`[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`,
+		// strftime syslog: %b %d %H:%M:%S
+		`%b %d %H:%M:%S`,
+		// ISO datetime with T: 2026-12-18T06:43:54
+		`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}`,
+		// strftime ISO datetime: %Y-%m-%dT%H:%M:%S
+		`%Y-%m-%dT%H:%M:%S`,
+		// ISO date 变体: 2026-12-18 / 2026/12/18 / 2026.12.18
+		`\d{4}-\d{2}-\d{2}`,
+		`\d{4}/\d{2}/\d{2}`,
+		`\d{4}\.\d{2}\.\d{2}`,
+		// strftime ISO date 变体: %Y-%m-%d / %Y/%m/%d / %Y.%m.%d
+		`%Y-%m-%d`,
+		`%Y/%m/%d`,
+		`%Y.%m.%d`,
+	} {
+		if strings.Contains(s, pat) {
+			s = strings.Replace(s, pat, "{DATE}", 1)
+			break
+		}
+	}
 	return s
 }
 

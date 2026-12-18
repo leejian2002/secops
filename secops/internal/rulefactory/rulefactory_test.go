@@ -72,8 +72,18 @@ func TestParseNormalizesDatePattern(t *testing.T) {
 		{"regex ISO", `\d{4}-\d{2}-\d{2}`, `{DATE}`},
 		{"regex slash", `\d{4}/\d{2}/\d{2}`, `{DATE}`},
 		{"regex dot", `\d{4}\.\d{2}\.\d{2}`, `{DATE}`},
+		{"nginx strftime", `%d/%b/%Y:%H:%M:%S`, `{DATE}`},
+		{"nginx strftime 仅日期", `%d/%b/%Y`, `{DATE}`},
+		{"nginx regex 带时间", `\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}`, `{DATE}`},
+		{"nginx regex 仅日期", `\d{2}/[A-Za-z]{3}/\d{4}`, `{DATE}`},
+		{"nginx 带前缀后缀", `^\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2})`, `^\[({DATE})`},
+		{"nginx 用 [0-9] 字符类", `[0-9]{2}/[A-Za-z]{3}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2}`, `{DATE}`},
+		{"syslog regex", `[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`, `{DATE}`},
+		{"strftime syslog", `%b %d %H:%M:%S`, `{DATE}`},
+		{"ISO datetime T", `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}`, `{DATE}`},
+		{"strftime ISO datetime T", `%Y-%m-%dT%H:%M:%S`, `{DATE}`},
 		{"已含占位符不变", `^[^\[]*\[({DATE})`, `^[^\[]*\[({DATE})`},
-		{"无法识别仍拒绝", `^%d/%b/%Y`, ``},
+		{"无法识别仍拒绝", `^%Y`, ``},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
