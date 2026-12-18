@@ -224,6 +224,28 @@ func TestParseRepairsInvalidJSONEscapes(t *testing.T) {
 	}
 }
 
+func TestParseRepairsNestedQuantifiers(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"单层嵌套量词", `^<HOST> - GET /(a+)+$`, `^<HOST> - GET /(a+)$`},
+		{"星号嵌套量词", `^<HOST> - GET /(.*)*$`, `^<HOST> - GET /(.*)$`},
+		{"双层嵌套量词", `^<HOST> - GET /((a+))+$`, `^<HOST> - GET /((a+))$`},
+		{"多层嵌套量词", `^<HOST> - GET /((a+)+)+$`, `^<HOST> - GET /((a+))$`},
+		{"无嵌套不变", `^<HOST> - GET /wp-login\.php$`, `^<HOST> - GET /wp-login\.php$`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := repairNestedQuantifiers(c.in)
+			if got != c.want {
+				t.Fatalf("repairNestedQuantifiers 结果不对: got %q want %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestParseRejectsDangerousRegex(t *testing.T) {
 	cases := []struct {
 		name string
@@ -373,7 +395,7 @@ func TestGenerateRejectsMalformedOutput(t *testing.T) {
 
 func TestGenerateRejectsDangerousRule(t *testing.T) {
 	d := validDraft()
-	d.FailRegex = `^<HOST> - GET /(a+)+$`
+	d.FailRegex = `^<HOST> - GET /\1$`
 	body, _ := json.Marshal(d)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + jsonString(string(body)) + `}}]}`))
@@ -384,7 +406,7 @@ func TestGenerateRejectsDangerousRule(t *testing.T) {
 	if !errors.As(err, &rej) {
 		t.Fatalf("危险规则应返回 RejectedError，实际 %v", err)
 	}
-	if rec.Status != StatusRejected || !strings.Contains(rec.Error, "嵌套重复量词") {
+	if rec.Status != StatusRejected || !strings.Contains(rec.Error, "反向引用") {
 		t.Fatalf("危险规则拒绝原因错误: %+v", rec)
 	}
 }

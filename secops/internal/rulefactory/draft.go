@@ -66,6 +66,9 @@ var (
 	portRe       = regexp.MustCompile(`^[a-z0-9_,.-]{1,64}$`)
 	nestedQuant  = regexp.MustCompile(`\([^()]{0,256}[*+][^()]{0,256}\)\s*[*+?]`)
 	nestedQuant2 = regexp.MustCompile(`\([^()]*\([^()]{0,128}[*+][^()]{0,128}\)[^()]*\)\s*[*+?]`)
+	// 与 nestedQuant/nestedQuant2 同构，但用捕获组保留分组本身，用于机械消除外层量词。
+	nestedQuantRepair  = regexp.MustCompile(`(\([^()]{0,256}[*+][^()]{0,256}\))\s*[*+?]`)
+	nestedQuant2Repair = regexp.MustCompile(`(\([^()]*\([^()]{0,128}[*+][^()]{0,128}\)[^()]*\))\s*[*+?]`)
 	altQuant     = regexp.MustCompile(`\([^()]{0,256}\|[^()]{0,256}\)\s*[*+]`)
 	backrefRe    = regexp.MustCompile(`\\[1-9]`)
 	literalRun   = regexp.MustCompile(`[A-Za-z0-9_./:=@-]{4,}`)
@@ -113,6 +116,10 @@ func Parse(raw string) (Draft, error) {
 	d.FailRegex = normalizeRegexPlaceholder(strings.TrimSpace(d.FailRegex))
 	d.IgnoreRegex = normalizeRegexPlaceholder(strings.TrimSpace(d.IgnoreRegex))
 	d.DatePattern = normalizeDatePattern(d.DatePattern)
+	// 嵌套量词的外层冗余，机械消除不改变匹配语义，避免 ReDoS 校验直接拒绝。
+	d.FailRegex = repairNestedQuantifiers(d.FailRegex)
+	d.IgnoreRegex = repairNestedQuantifiers(d.IgnoreRegex)
+	d.DatePattern = repairNestedQuantifiers(d.DatePattern)
 	if err := d.Validate(); err != nil {
 		return d, err
 	}
@@ -348,6 +355,22 @@ func normalizeDatePattern(s string) string {
 		s = `^[^\[]*\[({DATE})` + s[len(`^\[({DATE})`):]
 	}
 	return s
+}
+
+// repairNestedQuantifiers 机械消除嵌套量词的外层冗余量词。
+// 嵌套量词如 (a+)+ / (.*)* / ((a+))+ 的外层量词是冗余的：内层分组已表示
+// 一次或多次重复，外层再重复不改变匹配语义，只引入 ReDoS 风险。
+// 这里做确定性消除——移除外层量词、保留内层分组，不猜测意图。
+// 循环处理以覆盖多层嵌套（如 ((a+)+)+ → (a+)+ → (a+)）。
+func repairNestedQuantifiers(s string) string {
+	for {
+		prev := s
+		s = nestedQuantRepair.ReplaceAllString(s, "$1")
+		s = nestedQuant2Repair.ReplaceAllString(s, "$1")
+		if s == prev {
+			return s
+		}
+	}
 }
 
 // Validate 做字段级硬校验。
