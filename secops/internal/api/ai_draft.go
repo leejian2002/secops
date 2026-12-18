@@ -24,6 +24,7 @@ import (
 	"secops/internal/f2b"
 	"secops/internal/llm"
 	"secops/internal/rulefactory"
+	"secops/internal/scansched"
 )
 
 const (
@@ -67,6 +68,7 @@ type aiDraftItem struct {
 	Warnings         []string         `json:"warnings,omitempty"`
 	ApprovedAt       *time.Time       `json:"approved_at,omitempty"`
 	LiveAt           *time.Time       `json:"live_at,omitempty"`
+	ShadowUntil      *time.Time       `json:"shadow_until,omitempty"`
 	InstalledFilter  string           `json:"installed_filter,omitempty"`
 	InstalledJail    string           `json:"installed_jail,omitempty"`
 }
@@ -80,7 +82,7 @@ func aiDraftItemOf(r rulefactory.Record) aiDraftItem {
 		TotalLines: r.TotalLines, SampleLines: r.SampleLines,
 		ClusterTotal: r.ClusterTotal, ClusterPicked: r.ClusterPicked,
 		Gate: r.Gate, Error: r.Error, Warnings: r.Warnings,
-		ApprovedAt: r.ApprovedAt, LiveAt: r.LiveAt,
+		ApprovedAt: r.ApprovedAt, LiveAt: r.LiveAt, ShadowUntil: r.ShadowUntil,
 		InstalledFilter: r.InstalledFilter, InstalledJail: r.InstalledJail,
 	}
 }
@@ -393,4 +395,116 @@ func readLogTail(p string, max int64) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("读取日志 %s 末尾失败: %w", p, err)
 	}
 	return b, true, nil
+}
+
+// handleAIDraftConfirm 处理 POST /api/v1/ai/drafts/confirm。
+//
+// 一步确认启用：pending → shadow（设置 ShadowUntil 倒计时），后台 Watch 到期后自动 promote。
+func (s *Server) handleAIDraftConfirm(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		ID            string `json:"id"`
+		ShadowMinutes int    `json:"shadow_minutes"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少草案 ID")
+		return
+	}
+	if req.ShadowMinutes <= 0 {
+		req.ShadowMinutes = s.Cfg.AI.ShadowMinutes
+	}
+	actor := remoteActor(r)
+	opt := rulefactory.Options{
+		Audit:    s.Log,
+		StateDir: s.Paths.StateDir,
+		Actor:    actor,
+		DryRun:   s.aiDryRunFn(),
+	}
+	rec, err := rulefactory.Confirm(s.Cfg, opt, req.ID, actor, req.ShadowMinutes)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "record": rec})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "record": rec})
+}
+
+// handleAIPreprocess 处理 POST /api/v1/ai/preprocess。
+//
+// 对指定日志文件执行预处理：提取 HTTP 200 → 剔除被现有 fail2ban 规则匹配的行 → 返回剩余行。
+func (s *Server) handleAIPreprocess(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		LogPaths  []string `json:"log_paths"`
+		FilterDir string   `json:"filter_dir"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	if len(req.LogPaths) == 0 {
+		writeErr(w, http.StatusBadRequest, "缺少日志文件路径")
+		return
+	}
+	for _, p := range req.LogPaths {
+		if strings.TrimSpace(p) == "" {
+			writeErr(w, http.StatusBadRequest, "日志路径不能为空")
+			return
+		}
+	}
+	if req.FilterDir == "" {
+		req.FilterDir = s.Cfg.F2B.FilterDir
+	}
+	result, err := rulefactory.RunPreprocess(req.LogPaths, req.FilterDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "预处理失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": result})
+}
+
+// handleAISchedule 处理 GET /api/v1/ai/schedule。
+//
+// 返回调度状态：是否启用、调度表达式、上次运行时间、下次运行时间、日志源数量。
+func (s *Server) handleAISchedule(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	resp := map[string]any{
+		"enabled":    false,
+		"daily_at":   s.Cfg.AI.DailyAt,
+		"last_run":   "",
+		"next_run":   "",
+		"log_sources": len(s.Cfg.AI.LogSources),
+	}
+	spec, err := scansched.Parse(s.Cfg.AI.DailyAt)
+	if err != nil {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp["enabled"] = true
+	now := time.Now()
+	resp["next_run"] = spec.Next(now, time.Local).Format(time.RFC3339)
+
+	statePath := filepath.Join(s.Paths.StateDir, "ai-schedule-state.json")
+	if b, err := os.ReadFile(statePath); err == nil && len(b) > 0 {
+		var st struct {
+			LastRun string `json:"last_run"`
+		}
+		if json.Unmarshal(b, &st) == nil {
+			resp["last_run"] = st.LastRun
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

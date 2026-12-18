@@ -2,14 +2,17 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"secops/internal/config"
 	"secops/internal/f2b"
 	"secops/internal/rulefactory"
 )
@@ -258,5 +261,158 @@ func TestReadLogTail(t *testing.T) {
 	}
 	if _, _, err := readLogTail(dir, 10); err == nil {
 		t.Fatal("目录应被拒绝")
+	}
+}
+
+// stubFail2banClient 创建跨平台 fail2ban-client 桩并注入 PATH。
+func stubFail2banClient(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stub string
+	if runtime.GOOS == "windows" {
+		stub = "@exit /b 0\r\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client.bat"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		stub = "#!/bin/sh\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "fail2ban-client"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestConfirmDraftAPI(t *testing.T) {
+	stubFail2banClient(t)
+	s := newAITestServer(t)
+
+	// 准备干跑日志文件。
+	logDir := t.TempDir()
+	dryLog := filepath.Join(logDir, "access.log")
+	if err := os.WriteFile(dryLog, []byte(`1.2.3.4 - - "GET /wp-login.php HTTP/1.1" 404 12`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	draft := rulefactory.Draft{
+		Kind: rulefactory.KindFail2banFilter, Name: "secops-ai-confirm-test",
+		LogSource: "nginx", LogPath: "/var/log/nginx/access.log",
+		Jail: rulefactory.Jail{MaxRetry: 5, FindTime: 600, BanTime: 3600},
+	}
+	if err := rulefactory.SaveRecord(s.Paths.StateDir, rulefactory.Record{
+		ID: "confirm-1", CreatedAt: now, Status: rulefactory.StatusPending, Draft: draft,
+		FilterText: "[Definition]\nfailregex = ^<HOST> - test\n",
+		DryRunLog:  dryLog,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 桩干跑函数，返回命中。
+	s.aiDryRun = func(logPath, filterFile string) (f2b.DryRunResult, error) {
+		return f2b.DryRunResult{Matched: 1, Missed: 0}, nil
+	}
+
+	rec := postJSON(t, s.handleAIDraftConfirm, `{"id":"confirm-1","shadow_minutes":30}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm 应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Record rulefactory.Record `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Record.Status != rulefactory.StatusShadow {
+		t.Fatalf("confirm 后状态应为 shadow，实际 %s", resp.Record.Status)
+	}
+	if resp.Record.ShadowUntil == nil {
+		t.Fatal("confirm 后 ShadowUntil 不应为空")
+	}
+	if resp.Record.ApprovedAt == nil {
+		t.Fatal("confirm 后 ApprovedAt 不应为空")
+	}
+
+	// 幂等：同一草案再次 confirm 应失败（已非 pending）。
+	rec2 := postJSON(t, s.handleAIDraftConfirm, `{"id":"confirm-1","shadow_minutes":30}`)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("重复 confirm 应 409，实际 %d: %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestPreprocessAPI(t *testing.T) {
+	s := newAITestServer(t)
+
+	// 准备日志文件。
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "access.log")
+	logText := strings.Join([]string{
+		`1.2.3.4 - - "GET /index.html HTTP/1.1" 200 1024`,
+		`5.6.7.8 - - "GET /wp-login.php HTTP/1.1" 200 12`,
+		`9.9.9.9 - - "GET /admin HTTP/1.1" 404 10`,
+	}, "\n")
+	if err := os.WriteFile(logPath, []byte(logText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 无 filter 目录时，所有 HTTP 200 行都应保留。
+	filterDir := filepath.Join(logDir, "filter.d")
+	if err := os.MkdirAll(filterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := postJSON(t, s.handleAIPreprocess, fmt.Sprintf(`{"log_paths":[%q],"filter_dir":%q}`, logPath, filterDir))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preprocess 应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Result rulefactory.PreprocessResult `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Result.TotalLines != 3 || resp.Result.HTTP200Lines != 2 {
+		t.Fatalf("预处理统计错误: total=%d http200=%d", resp.Result.TotalLines, resp.Result.HTTP200Lines)
+	}
+	if len(resp.Result.Remaining) != 2 {
+		t.Fatalf("无现有规则时应保留全部 200 行，实际 %d", len(resp.Result.Remaining))
+	}
+}
+
+func TestScheduleAPI(t *testing.T) {
+	s := newAITestServer(t)
+	s.Cfg.AI.DailyAt = "03:30"
+	s.Cfg.AI.LogSources = []config.AILogSource{
+		{Name: "nginx", LogPath: "/var/log/nginx/access.log"},
+	}
+
+	rec := getJSON(t, s.handleAISchedule, "/api/v1/ai/schedule")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("schedule 应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Enabled    bool   `json:"enabled"`
+		DailyAt    string `json:"daily_at"`
+		LastRun    string `json:"last_run"`
+		NextRun    string `json:"next_run"`
+		LogSources int    `json:"log_sources"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Enabled {
+		t.Fatal("DailyAt 已配置时应 enabled=true")
+	}
+	if resp.DailyAt != "03:30" {
+		t.Fatalf("daily_at 应为 03:30，实际 %s", resp.DailyAt)
+	}
+	if resp.LogSources != 1 {
+		t.Fatalf("log_sources 应为 1，实际 %d", resp.LogSources)
+	}
+	if resp.NextRun == "" {
+		t.Fatal("next_run 不应为空")
 	}
 }
