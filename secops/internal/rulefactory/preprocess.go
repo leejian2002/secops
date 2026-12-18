@@ -44,7 +44,11 @@ var (
 //
 // 步骤：<HOST> 替换为 IP/地址字符集 → 直接编译 → 失败则把 Python 命名组
 // (?P<name>) 替换为普通捕获组 ( 后再编译 → 仍失败返回 nil（表示该 filter 跳过）。
+// 空串直接返回 nil：空正则会匹配任意行，若误当作过滤器会把全部行判为已覆盖。
 func compileFailRegex(failRegex string) *regexp.Regexp {
+	if strings.TrimSpace(failRegex) == "" {
+		return nil
+	}
 	s := strings.ReplaceAll(failRegex, "<HOST>", "[0-9a-fA-F:.]+")
 	re, err := regexp.Compile(s)
 	if err == nil {
@@ -82,6 +86,12 @@ func LoadExistingFilters(filterDir string) ([]ExistingFilter, error) {
 		}
 		content := string(b)
 		failRegex, ignoreRegex := parseFilterRegexes(content)
+		// 跳过没有 failregex 的 .conf：它们是 fail2ban 的公共包含/配置文件
+		// （如 apache-common.conf、common.conf），不是可匹配的过滤器；
+		// 空 failregex 会匹配任意行，会把全部日志误判为已覆盖。
+		if strings.TrimSpace(failRegex) == "" {
+			continue
+		}
 		f := ExistingFilter{
 			Name:        name,
 			FailRegex:   failRegex,

@@ -441,7 +441,8 @@ func (s *Server) handleAIDraftConfirm(w http.ResponseWriter, r *http.Request) {
 
 // handleAIPreprocess 处理 POST /api/v1/ai/preprocess。
 //
-// 对指定日志文件执行预处理：提取 HTTP 200 → 剔除被现有 fail2ban 规则匹配的行 → 返回剩余行。
+// 对指定日志文件执行预处理：读取全部日志行（不限状态码）做聚类采样返回簇列表，
+// 逐簇标注是否被现有 fail2ban 规则覆盖（MatchedFilter），供前端标识并不可选。
 func (s *Server) handleAIPreprocess(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "仅支持 POST")

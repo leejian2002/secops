@@ -72,6 +72,31 @@ func TestLoadExistingFilters(t *testing.T) {
 	}
 }
 
+func TestLoadExistingFiltersSkipsNoFailRegex(t *testing.T) {
+	// apache-common.conf 等是 fail2ban 的公共包含/配置文件，没有 failregex，
+	// 必须跳过：否则空正则会匹配任意行，把全部日志误判为已覆盖。
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.conf"), []byte("[Definition]\nfailregex = ^<HOST> .*GET /wp-login\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "apache-common.conf"), []byte("[INCLUDES]\nbefore = common.conf\n[DEFAULT]\nlogging = logfile\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	filters, err := LoadExistingFilters(dir)
+	if err != nil {
+		t.Fatalf("LoadExistingFilters 失败: %v", err)
+	}
+	if len(filters) != 1 {
+		t.Fatalf("应只加载 1 个有 failregex 的 filter，实际 %d: %v", len(filters), filters)
+	}
+	if filters[0].Name != "real" {
+		t.Fatalf("应加载 real，实际 %q", filters[0].Name)
+	}
+	if filters[0].compiled == nil {
+		t.Fatal("real 的 compiled 不应为 nil")
+	}
+}
+
 func TestFilterUnmatched(t *testing.T) {
 	filters := []ExistingFilter{
 		{Name: "test", FailRegex: `<HOST> .*GET /wp-login`},
