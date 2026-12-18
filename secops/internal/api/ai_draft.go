@@ -41,6 +41,9 @@ type aiDraftReq struct {
 	TopClusters int      `json:"top_clusters"`
 	// DryRunLog 为空时使用第一个日志源。
 	DryRunLog string `json:"dry_run_log"`
+	// SelectedClusters 是用户从预处理簇列表中勾选的簇；非空时跳过全量聚类，
+	// 直接用选中簇构建样本发给 AI。格式与 PreprocessResult.Clusters 一致。
+	SelectedClusters []rulefactory.Cluster `json:"selected_clusters,omitempty"`
 }
 
 // aiDraftItem 是列表页需要的轻量记录（不含 filter/jail/簇明细）。
@@ -215,7 +218,7 @@ func (s *Server) createAIDraft(w http.ResponseWriter, r *http.Request) {
 		if per < 64<<10 {
 			per = 64 << 10
 		}
-		in := rulefactory.Input{Hint: hint, DryRunLogPath: dry, LogPath: paths[0], LogSource: filepath.Base(paths[0])}
+		in := rulefactory.Input{Hint: hint, DryRunLogPath: dry, LogPath: paths[0], LogSource: filepath.Base(paths[0]), SelectedClusters: req.SelectedClusters}
 		truncated := false
 		for _, p := range paths {
 			b, trunc, rerr := s.readAILog(p, per)

@@ -43,6 +43,9 @@ type Input struct {
 	Sources []Source
 	// DryRunLogPath 是干跑用的真实日志；为空时回退 Draft.LogPath。
 	DryRunLogPath string
+	// SelectedClusters 是用户从预处理簇列表中勾选的簇（非空时优先）。
+	// 此时跳过全量 BuildSample，直接用选中簇构建样本，保持用户选择的编号与代表行。
+	SelectedClusters []Cluster
 }
 
 // sources 归一化成待聚类来源列表。
@@ -126,8 +129,15 @@ func Generate(ctx context.Context, opt Options, in Input) (Record, error) {
 		rec.Error = fmt.Sprintf("采样日志超过 %d MiB，拒绝", maxLogInputBytes>>20)
 		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})
 	}
-	sample := BuildSample(sources, SampleOptions{MaxLines: opt.MaxLines, TopClusters: opt.TopClusters})
-	if sample.TotalLines == 0 {
+	// 用户在前端勾选了簇：直接用选中簇构建样本，跳过全量聚类。
+	// 否则走默认的全量 BuildSample。
+	var sample SampleResult
+	if len(in.SelectedClusters) > 0 {
+		sample = BuildSampleFromClusters(in.SelectedClusters)
+	} else {
+		sample = BuildSample(sources, SampleOptions{MaxLines: opt.MaxLines, TopClusters: opt.TopClusters})
+	}
+	if sample.TotalLines == 0 && sample.Text == "" {
 		rec.Status = StatusRejected
 		rec.Error = "采样日志为空（脱敏后无有效行）"
 		return rec, opt.reject(rec, &RejectedError{Reason: rec.Error})

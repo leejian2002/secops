@@ -172,10 +172,13 @@ type PreprocessResult struct {
 	SkippedFilters []string  `json:"skipped_filters,omitempty"`
 	Sources        []string  `json:"sources"`
 	RunAt          time.Time `json:"run_at"`
+	// Clusters 是剩余行聚类后的簇列表（含代表行），供前端展示与选择。
+	Clusters     []Cluster `json:"clusters,omitempty"`
+	ClusterTotal int       `json:"cluster_total,omitempty"`
 }
 
 // RunPreprocess 对给定日志文件执行每日预处理：提取 HTTP 200 行，剔除能被现有
-// fail2ban 规则匹配的行，剩余行作为 AI 生成规则的候选。
+// fail2ban 规则匹配的行，剩余行作为 AI 生成规则的候选，并聚类返回簇列表供前端展示选择。
 func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error) {
 	res := PreprocessResult{
 		Remaining: []string{},
@@ -183,8 +186,16 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 		RunAt:     time.Now().UTC(),
 	}
 
-	// 读取所有日志文件，行拼接。
-	var allLines []string
+	// 加载现有 filter（只需加载一次，多文件共用）。
+	filters, err := LoadExistingFilters(filterDir)
+	if err != nil {
+		return res, err
+	}
+
+	// 逐文件读取 → 提取 HTTP 200 → 剔除已匹配行，保留每文件的剩余行。
+	// 这样聚类时来源标注准确（每个 Source 对应一个日志文件）。
+	var allRemaining []string
+	sources := make([]Source, 0, len(logPaths))
 	for _, p := range logPaths {
 		lines, err := readLogLines(p)
 		if err != nil {
@@ -193,23 +204,40 @@ func RunPreprocess(logPaths []string, filterDir string) (PreprocessResult, error
 			}
 			return res, err
 		}
-		allLines = append(allLines, lines...)
-	}
-	res.TotalLines = len(allLines)
+		res.TotalLines += len(lines)
 
-	// 提取 HTTP 200 行。
-	http200 := ExtractHTTP200(allLines)
-	res.HTTP200Lines = len(http200)
+		http200 := ExtractHTTP200(lines)
+		res.HTTP200Lines += len(http200)
 
-	// 加载现有 filter 并剔除已匹配行。
-	filters, err := LoadExistingFilters(filterDir)
-	if err != nil {
-		return res, err
+		unmatched, matched, _ := FilterUnmatched(http200, filters)
+		res.RemovedByDedup += len(matched)
+		if len(unmatched) == 0 {
+			continue
+		}
+		name := filepath.Base(p)
+		if name == "" || name == "." {
+			name = filepath.Base(p)
+		}
+		var b strings.Builder
+		for _, ln := range unmatched {
+			b.WriteString(ln)
+			b.WriteString("\n")
+		}
+		sources = append(sources, Source{Name: name, Path: p, Log: []byte(b.String())})
+		allRemaining = append(allRemaining, unmatched...)
 	}
-	unmatched, matched, skipped := FilterUnmatched(http200, filters)
-	res.Remaining = unmatched
-	res.RemovedByDedup = len(matched)
-	res.SkippedFilters = skipped
+	res.Remaining = allRemaining
+
+	// 对剩余行做聚类采样，返回簇列表（含代表行）供前端展示与选择。
+	if len(sources) > 0 {
+		sample := BuildSample(sources, SampleOptions{
+			MaxLines:          DefaultSampleLines,
+			TopClusters:       DefaultTopClusters,
+			SamplesPerCluster: DefaultSamplesPerClust,
+		})
+		res.Clusters = sample.Clusters
+		res.ClusterTotal = sample.ClusterTotal
+	}
 	return res, nil
 }
 

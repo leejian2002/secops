@@ -770,6 +770,7 @@ ignoreregex ="></textarea>
         <button id="ai-preprocess-btn">立即预处理</button>
       </div>
       <div id="ai-preprocess-result" class="msg" style="margin-top:8px"></div>
+      <div id="ai-clusters" style="margin-top:10px"></div>
       <p style="color:var(--muted);margin:8px 0 0;font-size:12px">
         每日按 daily_at 自动预处理日志：提取 HTTP 200 行、剔除现有 fail2ban 规则已覆盖的，剩余行触发 AI 生成草案，产出待确认草案。
       </p>
@@ -2620,18 +2621,107 @@ $('ai-preprocess-btn').onclick = () => withBusy($('ai-preprocess-btn'), '预处�
       method: 'POST', json: true,
       body: JSON.stringify({ log_paths: logs })
     });
-    const msg = '总行 ' + r.total_lines + ' · HTTP200 ' + r.http_200_lines +
-      ' · 去重剔除 ' + r.removed_by_dedup + ' · 剩余 ' + r.remaining +
-      ' · 跳过过滤器 ' + r.skipped_filters +
-      (r.preview && r.preview.length ? ' · 预览前 ' + r.preview.length + ' 行' : '');
-    setMsg('ai-preprocess-result', msg, r.remaining > 0 ? 'ok' : 'warn');
-    if (r.remaining > 0) {
-      await loadAIDrafts().catch(function () {});
-    }
+    const p = r.result || r;
+    const msg = '总行 ' + p.total_lines + ' · HTTP200 ' + p.http_200_lines +
+      ' · 去重剔除 ' + p.removed_by_dedup + ' · 剩余 ' + p.remaining +
+      ' · 跳过过滤器 ' + (p.skipped_filters || []).length +
+      ' · 簇 ' + (p.cluster_total || 0) + ' 个';
+    setMsg('ai-preprocess-result', msg, p.remaining > 0 ? 'ok' : 'warn');
+    renderAIClusters(p);
   } catch (e) {
     setMsg('ai-preprocess-result', '预处理失败：' + e.message, 'bad');
+    $('ai-clusters').innerHTML = '';
   }
 });
+
+// 渲染预处理后的簇列表（可勾选），选中后可点"发送选中簇"发给 AI 生成规则。
+function renderAIClusters(p) {
+  const box = $('ai-clusters');
+  const clusters = p.clusters || [];
+  renderAIClusters._last = clusters; // 缓存完整簇数据，供发送时取统计字段。
+  if (!clusters.length) {
+    box.innerHTML = '<div class="msg warn">无候选簇（剩余行聚类后无有效簇）</div>';
+    return;
+  }
+  const parts = [];
+  parts.push('<div class="row" style="justify-content:space-between;align-items:center">');
+  parts.push('<span class="msg ok">共 ' + clusters.length + ' 个簇，勾选后点击「发送选中簇」生成规则</span>');
+  parts.push('<span class="row">');
+  parts.push('<button id="ai-clusters-selectall">全选</button>');
+  parts.push('<button id="ai-clusters-clear">清空</button>');
+  parts.push('<button class="primary" id="ai-clusters-send">发送选中簇</button>');
+  parts.push('</span>');
+  parts.push('</div>');
+
+  clusters.forEach(function (c) {
+    const sources = (c.sources || []).map(function (k, i) {
+      return k + '×' + Object.values(c.sources)[i];
+    }).join('、');
+    const ipText = c.distinct_ips > 0
+      ? '来源 IP ' + c.distinct_ips + ' 个（最高频占 ' + c.top_ip_share + '%，地址已脱敏）'
+      : '';
+    const card = document.createElement('div');
+    card.className = 'rptcard';
+    card.style.marginTop = '8px';
+    card.style.padding = '10px 12px';
+    card.innerHTML =
+      '<div class="row" style="align-items:flex-start;gap:12px">' +
+      '<input type="checkbox" class="ai-cluster-check" data-idx="' + (c.index || 0) + '" style="margin-top:3px">' +
+      '<div style="flex:1;min-width:0">' +
+      '<div style="font-weight:600">【簇 ' + (c.index || 0) + '】出现 ' + c.count + ' 次 · 来源 ' + (sources || '-') +
+      ' · 首次 ' + (c.first_seen || '-') + ' · 最近 ' + (c.last_seen || '-') + ' ' + ipText + '</div>' +
+      '<pre class="ai-cluster-samples" style="margin:6px 0 0;font-size:12px;white-space:pre-wrap;word-break:break-all">' +
+      esc((c.samples || []).join('\n')) + '</pre>' +
+      '</div></div>';
+    box.appendChild(card);
+  });
+
+  // 绑定全选/清空
+  $('ai-clusters-selectall').onclick = function () {
+    box.querySelectorAll('.ai-cluster-check').forEach(function (cb) { cb.checked = true; });
+  };
+  $('ai-clusters-clear').onclick = function () {
+    box.querySelectorAll('.ai-cluster-check').forEach(function (cb) { cb.checked = false; });
+  };
+  // 发送选中簇：收集勾选的簇，调用生成接口。
+  $('ai-clusters-send').onclick = async function () {
+    const checked = box.querySelectorAll('.ai-cluster-check:checked');
+    if (!checked.length) { setMsg('aid-msg', '请先勾选至少一个簇', 'bad'); return; }
+    const clusters = [];
+    checked.forEach(function (cb) {
+      const idx = parseInt(cb.getAttribute('data-idx'), 10);
+      const card = cb.closest('.rptcard');
+      const samples = card.querySelector('.ai-cluster-samples');
+      if (samples && idx > 0) {
+        clusters.push({
+          index: idx,
+          samples: samples.textContent.split('\n').filter(function (s) { return s.trim() !== ''; })
+        });
+      }
+    });
+    // 从预处理结果缓存取完整簇数据（含统计字段）。
+    const full = renderAIClusters._last || [];
+    const selected = clusters.map(function (c) {
+      const f = full.find(function (x) { return x.index === c.index; });
+      return f || c;
+    });
+    const logs = aidSelectedSources();
+    if (!logs.length) { setMsg('aid-msg', '请至少选择一个日志源', 'bad'); return; }
+    const hint = $('aid-hint').value.trim();
+    try {
+      const r = await api('/api/v1/ai/drafts', {
+        method: 'POST', json: true,
+        body: JSON.stringify({ log_sources: logs, hint: hint, selected_clusters: selected })
+      });
+      setMsg('aid-msg', '已提交后台生成（任务 ' + r.job.id + '），基于选中的 ' + selected.length + ' 个簇', 'ok');
+      $('aid-jobstate').textContent = '排队中…';
+      $('aid-jobstate').className = 'msg warn';
+      pollAIDraftJob(r.job.id);
+    } catch (e) {
+      setMsg('aid-msg', '发送失败：' + e.message, 'bad');
+    }
+  };
+}
 
 $('geo-save').onclick = async () => {  try {
     await api('/api/v1/geo/settings', { method: 'POST', json: true,

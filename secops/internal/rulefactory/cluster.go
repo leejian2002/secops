@@ -52,8 +52,10 @@ type ClusterSummary struct {
 }
 
 // Cluster 在统计之外还带代表行（仅用于拼 prompt，可落盘但已脱敏）。
+// Index 是簇在原始列表中的序号（从 1 起），用于选中簇后保持原始编号。
 type Cluster struct {
 	ClusterSummary
+	Index   int      `json:"index,omitempty"`
 	Samples []string `json:"samples,omitempty"`
 }
 
@@ -205,10 +207,42 @@ func BuildSample(sources []Source, opt SampleOptions) SampleResult {
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(renderClusterBlock(res.PickedClusters+1, c))
+		idx := res.PickedClusters + 1
+		c.Index = idx
+		b.WriteString(renderClusterBlock(idx, c))
 		used += len(c.Samples)
 		res.PickedClusters++
 		res.Clusters = append(res.Clusters, c)
+		res.Summaries = append(res.Summaries, c.ClusterSummary)
+	}
+	res.Text = b.String()
+	res.UsedLines = used
+	return res
+}
+
+// BuildSampleFromClusters 用用户选中的簇直接构建样本，跳过全量聚类。
+//
+// 用于"预处理展示簇 → 用户选择 → 发送给 AI"的交互流程：用户在前端勾选若干簇，
+// 后端据此拼接样本正文，保持簇的原始编号与代表行，供 Generate 调模型。
+func BuildSampleFromClusters(selected []Cluster) SampleResult {
+	res := SampleResult{
+		ClusterTotal:   len(selected),
+		PickedClusters: len(selected),
+		Clusters:       selected,
+	}
+	var b strings.Builder
+	used := 0
+	for _, c := range selected {
+		idx := c.Index
+		if idx <= 0 {
+			idx = res.PickedClusters
+		}
+		res.TotalLines += c.Count
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(renderClusterBlock(idx, c))
+		used += len(c.Samples)
 		res.Summaries = append(res.Summaries, c.ClusterSummary)
 	}
 	res.Text = b.String()
