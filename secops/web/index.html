@@ -462,6 +462,10 @@
         <textarea id="scan-excludes" rows="4"></textarea>
       </div>
     </div>
+    <p style="color:var(--muted);font-size:12.5px;margin:10px 0 0">
+      三者关系：<b>基础扫描根</b>是默认扫描范围基准，本身不触发扫描；<b>全盘扫描</b>低频递归整盘做兜底清查；<b>增量扫描</b>高频只查 mtime 变更的新文件做日常防护。
+      回退链：全盘根留空回退基础扫描根；增量根留空回退全盘根，再空则回退基础扫描根；实时监控目录留空沿增量 → 全盘 → 基础扫描根逐级回退。排除目录对全盘、增量、实时扫描一律生效。
+    </p>
     <div class="row">
       <button class="primary" id="scan-save">保存扫描计划</button>
       <span id="scan-msg" class="msg"></span>
