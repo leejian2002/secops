@@ -1,0 +1,20 @@
+[Unit]
+Description=secops 管理面（Web UI + API 反代）
+After=secopsd.service
+Requires=secopsd.service
+
+[Service]
+Type=simple
+User=secops
+Group=secops
+ExecStart=/usr/local/bin/secops web
+Restart=on-failure
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+StateDirectory=secops
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

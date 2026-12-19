@@ -18,8 +18,41 @@ sleep 3
 echo "--- 配置 netwatch 数据源（自动探测 conntrack，不可用则铺 nft-log）---"
 sudo /usr/local/bin/secops netwatch install
 
+echo "--- 修复 config.json 属组（secops 用户需可读以启动 Web）---"
+sudo chown root:secops /etc/secops/config.json
+sudo chmod 0640 /etc/secops/config.json
+
+echo "--- 部署 secops-web systemd 服务 ---"
+sudo tee /etc/systemd/system/secops-web.service > /dev/null << 'EOF'
+[Unit]
+Description=secops 管理面（Web UI + API 反代）
+After=secopsd.service
+Requires=secopsd.service
+
+[Service]
+Type=simple
+User=secops
+Group=secops
+ExecStart=/usr/local/bin/secops web
+Restart=on-failure
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+StateDirectory=secops
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now secops-web.service
+sleep 1
+
 echo "--- 服务状态 ---"
 sudo systemctl status secopsd --no-pager -l | head -15
+echo "--- Web 状态 ---"
+sudo systemctl status secops-web --no-pager -l | head -10
 
 echo "--- 端口 ---"
 sudo ss -tlnp | grep -E ':(8080|8443)' || echo "(未发现 8080/8443 监听)"
