@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"secops/internal/config"
 )
 
 // 安装相关默认路径与常量。
@@ -28,6 +30,7 @@ const (
 // Options 是 netwatch 安装选项。
 type Options struct {
 	ConfigPath    string // config.json 路径
+	StateDir      string // 运行时设置目录（同步 runtime-settings.json 用）
 	ConntrackPath string // conntrack 采样文件（空则默认）
 	NftLogDir     string // nft 日志目录（空则默认）
 	NftLogPath    string // nft 日志文件（空则默认）
@@ -91,6 +94,12 @@ func Apply(opts Options) (Result, error) {
 
 	// 2. 写 config.json
 	if err := applyConfig(opts, res.Source, &res); err != nil {
+		return res, err
+	}
+
+	// 2.1 同步运行时设置文件（runtime-settings.json 优先级高于 config.json，
+	// 不同步的话 daemon 启动时会被运行时设置的旧 source 覆盖）。
+	if err := applyRuntimeSettings(opts, res.Source, &res); err != nil {
 		return res, err
 	}
 
@@ -301,6 +310,50 @@ func applyConfig(opts Options, source string, res *Result) error {
 	} else {
 		res.Actions = append(res.Actions, "config.json netwatch 已启用，跳过")
 	}
+	return nil
+}
+
+// applyRuntimeSettings 同步运行时设置文件（runtime-settings.json）的 netwatch 段。
+//
+// 运行时设置优先级高于 config.json：daemon 启动时 ApplyRuntimeSettings 会用
+// runtime-settings.json 里的覆盖值覆盖 config.json。若只写 config.json 不同步
+// 这里，旧 source（如 conntrack）会把 install 写入的 nft-log 覆盖回去。
+func applyRuntimeSettings(opts Options, source string, res *Result) error {
+	if opts.StateDir == "" {
+		return nil
+	}
+	r, err := config.LoadRuntimeSettings(opts.StateDir)
+	if err != nil {
+		// 文件不存在不算错（首次部署还没运行时设置），跳过同步
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("读运行时设置: %w", err)
+	}
+	// 直接修改 r.NetWatch（值类型），避免局部副本导致修改不生效
+	if r.NetWatch.Enabled == nil || !*r.NetWatch.Enabled {
+		en := true
+		r.NetWatch.Enabled = &en
+	}
+	if r.NetWatch.Source == nil || *r.NetWatch.Source != source {
+		src := source
+		r.NetWatch.Source = &src
+	}
+	// 数据源相关路径也对齐，避免运行时设置与 install 不一致
+	if source == "nft-log" {
+		if r.NetWatch.NftLogPath == nil || *r.NetWatch.NftLogPath != opts.NftLogPath {
+			p := opts.NftLogPath
+			r.NetWatch.NftLogPath = &p
+		}
+	}
+	if opts.DryRun {
+		res.Actions = append(res.Actions, "将同步 runtime-settings.json netwatch 段（source="+source+"）")
+		return nil
+	}
+	if err := r.Save(opts.StateDir); err != nil {
+		return fmt.Errorf("写运行时设置: %w", err)
+	}
+	res.Actions = append(res.Actions, "已同步 runtime-settings.json netwatch 段（source="+source+"）")
 	return nil
 }
 

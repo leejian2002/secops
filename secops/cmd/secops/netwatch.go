@@ -19,6 +19,7 @@ func cmdNetWatch(args []string) int {
 	nftLogPath := fs.String("nft-log-path", netwatch.DefaultNftLogPath, "nft 日志文件")
 	rsyslogConf := fs.String("rsyslog-conf", netwatch.DefaultRsyslogConf, "rsyslog 片段路径")
 	nftTable := fs.String("nft-table", netwatch.DefaultNftTable, "nft 表名")
+	stateDir := fs.String("state-dir", "/var/lib/secops", "运行时设置目录（同步 runtime-settings.json）")
 	dry := fs.Bool("dry-run", false, "只打印将做的改动，不写文件、不执行命令")
 	noReload := fs.Bool("no-reload", false, "只写配置不 reload rsyslog")
 	asJSON := fs.Bool("json", false, "以 JSON 输出")
@@ -28,6 +29,7 @@ func cmdNetWatch(args []string) int {
 
 	res, err := netwatch.Apply(netwatch.Options{
 		ConfigPath:    *cp,
+		StateDir:      *stateDir,
 		ConntrackPath: *conntrack,
 		NftLogDir:     *nftLogDir,
 		NftLogPath:    *nftLogPath,
