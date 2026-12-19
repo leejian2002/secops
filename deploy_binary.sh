@@ -22,7 +22,7 @@ echo "--- 服务状态 ---"
 sudo systemctl status secopsd --no-pager -l | head -15
 
 echo "--- 端口 ---"
-sudo ss -tlnp | grep 8443
+sudo ss -tlnp | grep -E ':(8080|8443)' || echo "(未发现 8080/8443 监听)"
 
 echo "--- 最近日志 ---"
 sudo journalctl -u secopsd --no-pager -n 10
