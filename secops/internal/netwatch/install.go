@@ -128,6 +128,14 @@ func applyNftLog(opts Options, res *Result) error {
 			}
 			res.Actions = append(res.Actions, "已创建空日志文件 "+opts.NftLogPath)
 		}
+		// rsyslog 降权到 syslog 用户后才能写，预建文件属主需对齐，
+		// 否则 omfile 挂起（内核日志到不了文件）。
+		if out, err := exec.Command("chown", "syslog:adm", opts.NftLogPath).CombinedOutput(); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("chown %s syslog:adm 失败（rsyslog 可能无法写入）: %v %s",
+				opts.NftLogPath, err, string(out)))
+		} else {
+			res.Actions = append(res.Actions, "已设置日志文件属主 syslog:adm（rsyslog 可写）")
+		}
 	}
 
 	// 2. rsyslog 路由规则
