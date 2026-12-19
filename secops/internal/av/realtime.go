@@ -618,7 +618,7 @@ func scanRealtimeBatch(cfg *config.Config, p config.Paths, lg *audit.Log, batch 
 		}
 		return
 	}
-	yr, ynote := ResolveYara(cfg.AV.ScanYara, cfg.AV.YaraRulesDirs)
+	yr, ynote := ResolveYara(cfg.AV.ScanYara, p.StateDir, cfg.AV.YaraRulesDirs)
 	req := ScanRequest{
 		Mode: "realtime", Roots: batch,
 		MaxFileSizeMB: cfg.AV.MaxFileSizeMB, Action: cfg.AV.Action,

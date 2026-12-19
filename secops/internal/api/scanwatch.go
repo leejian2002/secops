@@ -54,6 +54,9 @@ type scanWatchView struct {
 	Events      []scanWatchEventView `json:"events"`
 	Total       int                  `json:"total_detected"`
 	Ignored     []string             `json:"ignored"`
+	// WhitelistedSuppressed 是近期被"加白名单"抑制、因而未在 events 里展示的条目数。
+	// 事件仍在事件库（审计留痕），只是不呈现给界面。
+	WhitelistedSuppressed int `json:"whitelisted_suppressed"`
 
 	AlertChannels []string `json:"alert_channels"`
 	Warnings      []string `json:"warnings,omitempty"`
@@ -100,7 +103,13 @@ func (s *Server) scanWatchView(limit int) scanWatchView {
 		store = &scanwatch.EventStore{}
 	}
 	v.Total = store.Total
+	// 白名单 IP 的条目不在界面呈现（事件仍留在事件库留痕），并统计被抑制数。
+	wl := scanwatch.LoadWhitelist(s.Paths.PolicyDir)
 	for _, rec := range store.Recent(limit) {
+		if wl.Contains(rec.IP) {
+			v.WhitelistedSuppressed++
+			continue
+		}
 		v.Events = append(v.Events, scanWatchEventView{
 			Record:   rec,
 			IPMasked: f2b.MaskIP(rec.IP),

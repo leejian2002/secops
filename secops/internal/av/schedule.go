@@ -210,7 +210,7 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 	excludes = append(excludes, p.QuarDir)
 
 	// 第二个引擎按配置解析一次，本轮全盘/增量共用同一份规则。
-	yr, yaraNote := ResolveYara(cfg.AV.ScanYara, cfg.AV.YaraRulesDirs)
+	yr, yaraNote := ResolveYara(cfg.AV.ScanYara, p.StateDir, cfg.AV.YaraRulesDirs)
 	engNote = joinNotes(engNote, yaraNote)
 
 	// 全盘扫描异步执行：发起后立即返回，不阻塞 Watch 循环，增量扫描照常调度。
@@ -241,6 +241,8 @@ func RunDue(cfg *config.Config, p config.Paths, lg *audit.Log, now time.Time) Du
 		rep.EngineNote = engNote
 		res.Reports = append(res.Reports, rep)
 		LogScan(lg, "scheduler", rep)
+		// 记录执行历史：无论成败都记，失败时 status=error 会带上原因。
+		_ = AppendHistory(HistoryPath(p.StateDir), rep)
 		if _, aerr := Alert(cfg, lg, "scheduler", rep.Mode, rep); aerr != nil {
 			// 告警失败已写审计，不改变扫描结论
 			_ = aerr
@@ -280,6 +282,8 @@ func runFullScan(cfg *config.Config, p config.Paths, lg *audit.Log, eng Engine, 
 	}, q, lg, "scheduler")
 	rep.EngineNote = engNote
 	LogScan(lg, "scheduler", rep)
+	// 记录执行历史：全盘完成后同样留档，供前端展示计划执行情况。
+	_ = AppendHistory(HistoryPath(p.StateDir), rep)
 	if _, aerr := Alert(cfg, lg, "scheduler", rep.Mode, rep); aerr != nil {
 		// 告警失败已写审计，不改变扫描结论
 		_ = aerr

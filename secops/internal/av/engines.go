@@ -11,10 +11,10 @@ type EngineInventory struct {
 }
 
 // Inventory 现场探测三把引擎。YARA 规则目录来自配置。
-func Inventory(yaraDirs []string) EngineInventory {
+func Inventory(stateDir string, yaraDirs []string) EngineInventory {
 	inv := EngineInventory{
 		ClamAV: Status(),
-		YARA:   YaraStatusCached(yaraDirs),
+		YARA:   YaraStatusCached(stateDir, yaraDirs),
 		LMD:    DetectLMD(),
 	}
 	parts := []string{}

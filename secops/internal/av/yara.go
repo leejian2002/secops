@@ -51,10 +51,7 @@ type YaraStatus struct {
 }
 
 var (
-	builtinOnce sync.Once
-	builtinPath string
-	builtinErr  error
-	builtinN    int
+	builtinN int
 )
 
 // BuiltinYaraRuleCount 返回内置规则条数（按 "rule " 行统计）。
@@ -68,29 +65,28 @@ func countYaraRules() {
 	builtinN = len(re.FindAllIndex(builtinYaraRules, -1))
 }
 
-// builtinYaraFile 把内置规则落到临时文件（只写一次），供 YARA 命令行加载。
-func builtinYaraFile() (string, error) {
-	builtinOnce.Do(func() {
-		countYaraRules()
-		dir := filepath.Join(os.TempDir(), "secops-yara")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			builtinErr = err
-			return
+// builtinYaraFile 把内置规则落到 state 目录下的 yara/ 子目录，供 YARA 命令行加载。
+// 每次调用都检查文件是否存在，不存在则重建——state 目录可能被清理，
+// 一次性写入会导致文件缺失时 YARA 无法加载规则。
+func builtinYaraFile(stateDir string) (string, error) {
+	countYaraRules()
+	dir := filepath.Join(stateDir, "yara")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, "secops-webshell.yar")
+	if _, err := os.Stat(p); err != nil {
+		if err := os.WriteFile(p, builtinYaraRules, 0o640); err != nil {
+			return "", err
 		}
-		p := filepath.Join(dir, "secops-webshell.yar")
-		if err := os.WriteFile(p, builtinYaraRules, 0o600); err != nil {
-			builtinErr = err
-			return
-		}
-		builtinPath = p
-	})
-	return builtinPath, builtinErr
+	}
+	return p, nil
 }
 
 // CollectYaraRuleFiles 汇总内置规则 + 自定义目录里的 *.yar/*.yara。
 // 目录不存在不算错误（用户可能只是还没建），但会记在 warnings 里由界面提示。
-func CollectYaraRuleFiles(dirs []string) (files []string, warnings []string) {
-	p, err := builtinYaraFile()
+func CollectYaraRuleFiles(stateDir string, dirs []string) (files []string, warnings []string) {
+	p, err := builtinYaraFile(stateDir)
 	if err != nil {
 		warnings = append(warnings, "内置 webshell 规则写入失败: "+err.Error())
 	} else {
@@ -121,8 +117,8 @@ func CollectYaraRuleFiles(dirs []string) (files []string, warnings []string) {
 }
 
 // DetectYara 探测本机 YARA 引擎。返回 nil 表示没有可用引擎（不是错误）。
-func DetectYara(dirs []string) *YaraEngine {
-	files, _ := CollectYaraRuleFiles(dirs)
+func DetectYara(stateDir string, dirs []string) *YaraEngine {
+	files, _ := CollectYaraRuleFiles(stateDir, dirs)
 	var e *YaraEngine
 	switch {
 	case haveBin("yara"):
@@ -153,11 +149,11 @@ func yaraVersion(bin string) string {
 }
 
 // YaraStatusNow 现场探测 + 规则编译检查（不缓存，测试与 CLI 用）。
-func YaraStatusNow(dirs []string) YaraStatus {
+func YaraStatusNow(stateDir string, dirs []string) YaraStatus {
 	st := YaraStatus{BuiltinRules: BuiltinYaraRuleCount(), RuleDirs: dirs}
-	files, warns := CollectYaraRuleFiles(dirs)
+	files, warns := CollectYaraRuleFiles(stateDir, dirs)
 	st.RuleFiles = len(files)
-	e := DetectYara(dirs)
+	e := DetectYara(stateDir, dirs)
 	if e == nil {
 		st.Skipped = true
 		st.Message = "未安装 yara / yara-x(yr)，已按 scan_yara=auto 跳过 webshell 规则扫描；" +
@@ -188,14 +184,14 @@ var (
 )
 
 // YaraStatusCached 是给状态接口用的带缓存版本。
-func YaraStatusCached(dirs []string) YaraStatus {
-	key := strings.Join(dirs, "\n")
+func YaraStatusCached(stateDir string, dirs []string) YaraStatus {
+	key := stateDir + "\n" + strings.Join(dirs, "\n")
 	yaraStatMu.Lock()
 	defer yaraStatMu.Unlock()
 	if yaraStatKey == key && time.Since(yaraStatAt) < yaraStatLife {
 		return yaraStatVal
 	}
-	val := YaraStatusNow(dirs)
+	val := YaraStatusNow(stateDir, dirs)
 	yaraStatKey, yaraStatAt, yaraStatVal = key, time.Now(), val
 	return val
 }
@@ -403,12 +399,12 @@ func FormatYaraVersion(kind, version string) string {
 // ResolveYara 按 scan_yara 配置决定本次扫描用不用 YARA。
 //
 // 返回的 note 会写进 ScanReport.EngineNote，说明"为什么没用/用了哪种"。
-func ResolveYara(mode string, dirs []string) (*YaraEngine, string) {
+func ResolveYara(mode string, stateDir string, dirs []string) (*YaraEngine, string) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "off":
 		return nil, "已按 av.scan_yara=off 关闭 YARA 引擎"
 	}
-	e := DetectYara(dirs)
+	e := DetectYara(stateDir, dirs)
 	if e == nil {
 		if strings.EqualFold(strings.TrimSpace(mode), "on") {
 			return nil, "av.scan_yara=on 但本机没有 yara / yara-x(yr)，本次只有 ClamAV 结果；装好 yara 后重新扫描"

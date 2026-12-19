@@ -96,6 +96,9 @@ type daemon struct {
 
 	events *EventStore
 	ignore *IgnoreList
+	// whitelist 是防火墙允许名单：已加白的 IP 不产生 scanwatch 事件（每轮重读，
+	// 与 ignore 名单一致，管理台点"加白名单"后下一轮即生效）。
+	whitelist *Whitelist
 
 	parsed   int64
 	unparsed int64
@@ -120,6 +123,7 @@ func Watch(cfg *config.Config, p config.Paths, lg *audit.Log, stop <-chan struct
 	if d.ignore == nil {
 		d.ignore = &IgnoreList{Version: 1}
 	}
+	d.whitelist = LoadWhitelist(p.PolicyDir)
 	for {
 		if !cfg.ScanWatch.Enabled {
 			d.pause()
@@ -206,6 +210,8 @@ func (d *daemon) pollOnce() {
 	if l, err := LoadIgnoreList(IgnoreListPath(d.p.StateDir)); err == nil {
 		d.ignore = l
 	}
+	// 白名单每轮重读：Web 上点"加白名单"后立刻生效，不产生新事件。
+	d.whitelist = LoadWhitelist(d.p.PolicyDir)
 
 	st := &Status{
 		UpdatedAt:     now.UTC(),
@@ -247,7 +253,8 @@ func (d *daemon) pollOnce() {
 			d.parsed++
 			d.lines[path]++
 			for _, ev := range d.w.Add(l) {
-				if d.ignore.Contains(ev.IP) {
+				// 忽略名单 = 不告警但 IP 仍可疑；白名单 = IP 已受信任，不产出事件。
+				if d.ignore.Contains(ev.IP) || d.whitelist.Contains(ev.IP) {
 					continue
 				}
 				rec := Record{Event: ev, DetectedAt: now.UTC()}

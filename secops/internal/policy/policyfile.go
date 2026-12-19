@@ -11,10 +11,12 @@ package policy
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 
 	"secops/internal/config"
+	"secops/internal/netutil"
 )
 
 const (
@@ -28,6 +30,25 @@ const (
 
 // BasePolicyPath 返回人的策略文件路径。
 func BasePolicyPath(policyDir string) string { return filepath.Join(policyDir, BasePolicyName) }
+
+// LoadAllowCIDRs 读取合并策略里的允许名单 CIDR（兼容旧版 Allow 与新版 AllowEntries），
+// 返回解析后的前缀列表。文件不存在或解析失败时返回 nil（调用方按"无白名单"处理）。
+func LoadAllowCIDRs(policyDir string) []netip.Prefix {
+	spec, err := LoadMerged(BasePolicyPath(policyDir), "")
+	if err != nil {
+		return nil
+	}
+	var cidrs []string
+	cidrs = append(cidrs, spec.Allow...)
+	for _, e := range spec.AllowEntries {
+		cidrs = append(cidrs, e.CIDRs...)
+	}
+	ps, err := netutil.ParseList(cidrs)
+	if err != nil {
+		return nil
+	}
+	return ps
+}
 
 // WriteBasePolicy 原子写入策略文件（0600）。
 // 调用方必须先通过 Compile 校验；这里只负责落盘。

@@ -185,7 +185,7 @@ func TestScanLMDSigsAndLink(t *testing.T) {
 }
 
 func TestResolveYaraOff(t *testing.T) {
-	e, note := ResolveYara("off", nil)
+	e, note := ResolveYara("off", "", nil)
 	if e != nil || !strings.Contains(note, "off") {
 		t.Fatalf("off 应返回 nil 并说明：%v %q", e, note)
 	}

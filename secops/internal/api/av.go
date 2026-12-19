@@ -98,7 +98,7 @@ func (s *Server) avStatusView() avStatusView {
 		v.InstallRunning = &j
 	}
 	v.InstallRecent = s.jobReg().listKind(avInstallJobKind, 3)
-	v.Engines = av.Inventory(s.Cfg.AV.YaraRulesDirs)
+	v.Engines = av.Inventory(s.Paths.StateDir, s.Cfg.AV.YaraRulesDirs)
 	v.Realtime = av.RealtimeSnapshot(s.Cfg)
 	v.RealtimeDirs = append([]string{}, s.Cfg.AV.RealtimeDirs...)
 	if j, ok := s.jobReg().running(avLMDJobKind); ok {
@@ -191,13 +191,15 @@ func (s *Server) handleAVScan(w http.ResponseWriter, r *http.Request) {
 		}
 		q := av.Quarantine{Dir: s.Paths.QuarDir}
 		// 第二个引擎：YARA（可用时）。不可用/关闭都会在 engine_note 里说明，不算失败。
-		yr, ynote := av.ResolveYara(s.Cfg.AV.ScanYara, s.Cfg.AV.YaraRulesDirs)
+		yr, ynote := av.ResolveYara(s.Cfg.AV.ScanYara, s.Paths.StateDir, s.Cfg.AV.YaraRulesDirs)
 		rep, runErr := av.Execute(eng, av.ScanRequest{
 			Mode: "path", Roots: []string{p}, ExcludeDirs: excludes,
 			MaxFileSizeMB: maxMB, Action: action, DryRun: dry, Yara: yr,
 		}, q, s.Log, actor)
 		rep.EngineNote = combineNotes(note, ynote)
 		av.LogScan(s.Log, actor, rep)
+		// 手动扫描也留档执行历史，与调度扫描一致。
+		_ = av.AppendHistory(av.HistoryPath(s.Paths.StateDir), rep)
 		if !dry && len(rep.Hits) > 0 {
 			// 手动扫描和定时扫描一样要即时告警；告警失败只留审计，不改变扫描结论。
 			_, _ = av.Alert(s.Cfg, s.Log, actor, rep.Mode, rep)
@@ -681,4 +683,36 @@ func (s *Server) handleAVLMDStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": j})
+}
+
+// avHistoryView 是扫描执行历史的返回结构。
+type avHistoryView struct {
+	Total int                 `json:"total"`
+	Limit int                 `json:"limit"`
+	Days  int                 `json:"days"`
+	Items []av.ScanHistoryEntry `json:"items"`
+}
+
+// handleAVHistory 返回扫描执行历史（最新在前，最多返回上限条）。
+func (s *Server) handleAVHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+		return
+	}
+	h, err := av.LoadHistory(av.HistoryPath(s.Paths.StateDir))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取扫描历史失败: "+err.Error())
+		return
+	}
+	// 返回最新在前，最多返回硬上限条，避免超大响应。
+	items := make([]av.ScanHistoryEntry, 0, len(h.Entries))
+	for i := len(h.Entries) - 1; i >= 0 && len(items) < 1000; i-- {
+		items = append(items, h.Entries[i])
+	}
+	writeJSON(w, http.StatusOK, avHistoryView{
+		Total: len(h.Entries),
+		Limit: 1000,
+		Days:  30,
+		Items: items,
+	})
 }

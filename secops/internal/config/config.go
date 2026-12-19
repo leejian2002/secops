@@ -202,6 +202,38 @@ type Config struct {
 		ReadGzip bool `json:"read_gzip"`
 	} `json:"scanwatch"`
 
+	// NetWatch 是网络层端口扫描识别（netwatch）的配置。
+	//
+	// 与 scanwatch 平级、互补：scanwatch 看 nginx access log（应用层），
+	// netwatch 看 conntrack / nft 日志（网络层）。判定口径见 internal/netwatch：
+	// 滑窗内同一源 IP 的连接数 > MinConns 且 覆盖的不同目标端口数 > MinPorts。
+	// 同样只读、只产出可疑事件，不写 nft、不调 fail2ban。
+	NetWatch struct {
+		Enabled bool `json:"enabled"`
+		// Source 是数据源类型：conntrack（读 /proc/net/nf_conntrack）或 nft-log（增量读 nft 日志文件）。
+		Source string `json:"source,omitempty"`
+		// NftLogPath 是 nft 日志文件路径（Source=nft-log 时使用）。
+		NftLogPath string `json:"nft_log_path,omitempty"`
+		// ConntrackPath 是 conntrack 文件路径（Source=conntrack 时使用；留空默认 /proc/net/nf_conntrack）。
+		ConntrackPath string `json:"conntrack_path,omitempty"`
+		// PollSeconds 是采集间隔（默认 10 秒）。
+		PollSeconds int `json:"poll_seconds"`
+		// WindowSeconds 是滑窗长度（默认 300 秒）。
+		WindowSeconds int `json:"window_seconds"`
+		// MinPorts 是窗口内不同目标端口数下限（严格大于，默认 20）。
+		MinPorts int `json:"min_ports"`
+		// MinConns 是窗口内连接总量下限（严格大于，默认 30）。
+		MinConns int `json:"min_conns"`
+		// Proto 是仅统计的协议（默认 tcp；空 = 全协议）。
+		Proto string `json:"proto,omitempty"`
+		// CooldownMinutes 是同 IP 静默期（默认 30 分钟）。
+		CooldownMinutes int `json:"cooldown_minutes"`
+		// RDNS 为 true 时对事件 IP 做正反查，只标注信任等级，不封禁。
+		RDNS bool `json:"rdns"`
+		// ReadGzip 为 true 时顺带读取已轮转的 <log>.N.gz（Source=nft-log 时有效）。
+		ReadGzip bool `json:"read_gzip"`
+	} `json:"netwatch"`
+
 	// AI 是 AI 规则工厂的模型接入配置。
 	//
 	// 刻意不提供 api_key 字段：key 只允许来自管理台保存的 0600 运行期设置、
@@ -348,6 +380,19 @@ func Default() *Config {
 	c.ScanWatch.CooldownMinutes = 30
 	c.ScanWatch.RDNS = false
 	c.ScanWatch.ReadGzip = false
+	// NetWatch 默认关闭：需要 conntrack 或 nft 日志支持，先由人确认数据源与阈值再打开。
+	c.NetWatch.Enabled = false
+	c.NetWatch.Source = "conntrack"
+	c.NetWatch.NftLogPath = "/var/log/netfilter/nft.log"
+	c.NetWatch.ConntrackPath = ""
+	c.NetWatch.PollSeconds = 10
+	c.NetWatch.WindowSeconds = 300
+	c.NetWatch.MinPorts = 20
+	c.NetWatch.MinConns = 30
+	c.NetWatch.Proto = "tcp"
+	c.NetWatch.CooldownMinutes = 30
+	c.NetWatch.RDNS = false
+	c.NetWatch.ReadGzip = false
 	// AI 规则工厂默认关闭；协议默认 OpenAI Chat Completions，Base URL 留空时
 	// 由协议补厂商默认（OpenAI 为 https://api.openai.com/v1，星火为
 	// https://maas-api.cn-huabei-1.xf-yun.com/v2）。模型名需按账号实际开通的版本填。
@@ -750,6 +795,57 @@ func (c *Config) Validate() error {
 	}
 	if c.ScanWatch.CooldownMinutes < 1 || c.ScanWatch.CooldownMinutes > 1440 {
 		return fmt.Errorf("scanwatch.cooldown_minutes 必须在 1..1440")
+	}
+	// netwatch 校验：与 scanwatch 对称，只校验阈值与数据源合法性。
+	c.NetWatch.Source = strings.ToLower(strings.TrimSpace(c.NetWatch.Source))
+	switch c.NetWatch.Source {
+	case "", "conntrack":
+		c.NetWatch.Source = "conntrack"
+	case "nft-log":
+	default:
+		return fmt.Errorf("netwatch.source 必须是 conntrack|nft-log: %q", c.NetWatch.Source)
+	}
+	if c.NetWatch.Source == "nft-log" && strings.TrimSpace(c.NetWatch.NftLogPath) == "" {
+		return fmt.Errorf("netwatch.nft_log_path 不能为空（source=nft-log 时必须指定日志文件）")
+	}
+	if c.NetWatch.PollSeconds == 0 {
+		c.NetWatch.PollSeconds = 10
+	}
+	if c.NetWatch.PollSeconds < 1 || c.NetWatch.PollSeconds > 120 {
+		return fmt.Errorf("netwatch.poll_seconds 必须在 1..120")
+	}
+	if c.NetWatch.WindowSeconds == 0 {
+		c.NetWatch.WindowSeconds = 300
+	}
+	if c.NetWatch.WindowSeconds < 30 || c.NetWatch.WindowSeconds > 3600 {
+		return fmt.Errorf("netwatch.window_seconds 必须在 30..3600")
+	}
+	if c.NetWatch.MinPorts == 0 {
+		c.NetWatch.MinPorts = 20
+	}
+	if c.NetWatch.MinPorts < 3 || c.NetWatch.MinPorts > 65535 {
+		return fmt.Errorf("netwatch.min_ports 必须在 3..65535")
+	}
+	if c.NetWatch.MinConns == 0 {
+		c.NetWatch.MinConns = 30
+	}
+	if c.NetWatch.MinConns < 3 || c.NetWatch.MinConns > 1000000 {
+		return fmt.Errorf("netwatch.min_conns 必须在 3..1000000")
+	}
+	c.NetWatch.Proto = strings.ToLower(strings.TrimSpace(c.NetWatch.Proto))
+	if c.NetWatch.Proto == "" {
+		c.NetWatch.Proto = "tcp"
+	}
+	switch c.NetWatch.Proto {
+	case "tcp", "udp", "icmp":
+	default:
+		return fmt.Errorf("netwatch.proto 必须是 tcp|udp|icmp: %q", c.NetWatch.Proto)
+	}
+	if c.NetWatch.CooldownMinutes == 0 {
+		c.NetWatch.CooldownMinutes = 30
+	}
+	if c.NetWatch.CooldownMinutes < 1 || c.NetWatch.CooldownMinutes > 1440 {
+		return fmt.Errorf("netwatch.cooldown_minutes 必须在 1..1440")
 	}
 	if c.Guard.ConfirmSeconds < 10 {
 		return fmt.Errorf("guard.confirm_seconds 不能小于 10（太小会导致正常变更被误回滚）")

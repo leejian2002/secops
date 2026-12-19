@@ -270,6 +270,14 @@
       只列"看起来像扫描"的来源（窗口内请求量 + 4xx/5xx 占比 + 请求间隔 CV，rDNS 只做标注）。
       <b>忽略</b>只是让本机不再对这个 IP 告警；<b>加白名单</b>走防火墙策略接口并进入 60 秒确认窗口，页面不直接执行 nft。
     </p>
+    <h3 style="font-size:13px;color:var(--muted);margin:18px 0 6px">
+      近期网络层扫描（netwatch） <span id="nw-summary" class="meta"></span>
+    </h3>
+    <div id="nw-events" class="readiness">加载中…</div>
+    <p class="msg" style="margin:8px 0 0">
+      只列从网络层连接（conntrack / nft 日志）里识别出的"疑似端口扫描"来源（窗口内连接数 + 覆盖端口数）。
+      与 scanwatch 互补：没打到 HTTP 层的扫描行为在这里能看到。忽略与加白名单口径与 scanwatch 一致。
+    </p>
   </section>
 <section class="wide" id="sec-suggestions">
     <h2>容器暴露面建议 <span id="sugcount" class="meta"></span></h2>
@@ -440,6 +448,11 @@
         <input type="text" id="scan-inc-min" placeholder="10">
         <label>扫描根（留空回退全盘/基础扫描根）</label>
         <textarea id="scan-inc-roots" rows="2"></textarea>
+        <p style="color:var(--muted);font-size:12.5px;margin:8px 0 0">
+          规则：按间隔触发，只扫上次扫描后 <b>mtime 变更</b>的文件（不全盘遍历）；首次运行只回看一个间隔，不整盘扫；
+          扫描起点回退 <b>2 分钟</b>重叠窗口，覆盖刚写入仍在落盘的文件；无论成败都推进游标，失败等 10 分钟再试；
+          与全盘扫描共用引擎，命中后按处置动作隔离/告警。
+        </p>
       </div>
       <div class="rptcard">
         <h3>基础扫描根 / 排除目录</h3>
@@ -456,6 +469,19 @@
     <p style="color:var(--muted);margin:10px 0 0">
       只写数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>；
       扫描根必须是绝对路径。修改从下一轮调度（最多 30 秒）开始生效。
+    </p>
+  </section>
+<section class="wide" id="sec-scanhistory">
+    <h2>扫描执行记录 <span id="scanhist-hint" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <button id="scanhist-refresh">刷新执行记录</button>
+      <span id="scanhist-msg" class="msg"></span>
+    </div>
+    <div id="scanhist-table" style="overflow-x:auto">
+      <div style="color:var(--muted);font-size:12.5px">（尚未加载）</div>
+    </div>
+    <p style="color:var(--muted);margin:8px 0 0">
+      每次全盘 / 增量扫描完成后自动记录，保留 30 天，上限 1000 条（超出后从最旧记录开始裁剪）。
     </p>
   </section>
 <section class="wide" id="sec-av">
@@ -645,6 +671,59 @@ ignoreregex ="></textarea>
       滑窗状态定期落 <code>scanwatch-state.json</code>，secopsd 重启后 offset 与窗口都会续上；同 IP 同类事件在静默期内只报一次。
     </p>
   </section>
+
+  <section class="wide" id="sec-netwatch">
+    <h2>网络层扫描（netwatch）<span id="nwstate" style="color:var(--muted);font-weight:400"></span></h2>
+    <div class="rptgrid">
+      <div class="rptcard">
+        <h3>采集</h3>
+        <label><input type="checkbox" id="nw-enabled"> 随 secopsd 常驻采集网络层连接</label>
+        <label>数据源</label>
+        <select id="nw-source">
+          <option value="conntrack">conntrack（读 /proc/net/nf_conntrack）</option>
+          <option value="nft-log">nft 日志（增量读 nftables 日志文件）</option>
+        </select>
+        <label>conntrack 文件路径（留空默认 /proc/net/nf_conntrack）</label>
+        <input type="text" id="nw-conntrack" placeholder="/proc/net/nf_conntrack">
+        <label>nft 日志文件路径（source=nft-log 时必填）</label>
+        <input type="text" id="nw-nftlog" placeholder="/var/log/netfilter/nft.log">
+        <label><input type="checkbox" id="nw-gzip"> 同时读取已轮转的 &lt;log&gt;.N.gz（nft-log 时有效）</label>
+        <label><input type="checkbox" id="nw-rdns"> 对事件 IP 做 rDNS 正反查（只标注 trust，不封禁）</label>
+        <label>轮询间隔（秒，1..120）</label>
+        <input type="text" id="nw-poll" placeholder="10">
+      </div>
+      <div class="rptcard">
+        <h3>判定阈值</h3>
+        <label>滑窗（秒，30..3600）</label>
+        <input type="text" id="nw-window" placeholder="300">
+        <label>窗口内不同目标端口数下限（严格大于）</label>
+        <input type="text" id="nw-minports" placeholder="20">
+        <label>窗口内连接总量下限（严格大于）</label>
+        <input type="text" id="nw-minconns" placeholder="30">
+        <label>仅统计协议</label>
+        <select id="nw-proto">
+          <option value="tcp">tcp</option>
+          <option value="udp">udp</option>
+          <option value="icmp">icmp</option>
+        </select>
+        <label>同 IP 事件静默期（分钟）</label>
+        <input type="text" id="nw-cooldown" placeholder="30">
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="nw-save">保存 netwatch 配置</button>
+      <button id="nw-refresh">刷新状态</button>
+      <span id="nw-msg" class="msg"></span>
+    </div>
+    <div id="nw-status" class="msg" style="margin-top:8px"></div>
+    <h3 style="font-size:13px;color:var(--muted);margin:14px 0 6px">忽略名单（与 scanwatch 共用同一份，两边抑制口径一致）</h3>
+    <div id="nw-ignored" class="iplist">（空）</div>
+    <p style="color:var(--muted);margin:10px 0 0">
+      写数据目录的 <code>runtime-settings.json</code>（0600），不改 <code>config.json</code>，保存后下一轮轮询（最多一个间隔）生效。
+      <b>本模块只产出事件</b>：审计 <code>netwatch.detect</code> + 既有告警通道（webhook/mail），不写 nft、不调 fail2ban。
+      与 scanwatch 互补：scanwatch 看 nginx access log（应用层），netwatch 看 conntrack / nft 日志（网络层），能发现没打到 HTTP 层的扫描行为。
+    </p>
+  </section>
   </div>
 </details>
 
@@ -831,7 +910,7 @@ ignoreregex ="></textarea>
     <div id="geobox" style="color:var(--muted)">（未加载）</div>
     <div class="row"><button id="georefresh">刷新</button></div>
     <div class="rptcard" style="margin-top:10px">
-      <h3>本地 CSV 构建（不联网）</h3>
+      <h3>本地 CSV 构建（无法联网环境，通过csv导入GeoIP）</h3>
       <label>库类型（决定列格式：Country/City 十列，ASN 四列）</label>
       <select id="geo-build-kind">
         <option value="country">Country（按国家）</option>
@@ -1979,6 +2058,55 @@ $('scan-save').onclick = async () => {
     setMsg('scan-msg', '保存失败：' + e.message, 'bad');
   }
 };
+
+function fmtDur(ms) {
+  if (!ms || ms <= 0) return '-';
+  if (ms < 1000) return ms + ' ms';
+  if (ms < 60000) return (ms / 1000).toFixed(1) + ' s';
+  const m = Math.floor(ms / 60000), s = Math.floor((ms % 60000) / 1000);
+  return m + ' 分 ' + s + ' 秒';
+}
+
+function renderScanHistory(items) {
+  const el = $('scanhist-table');
+  if (!items || items.length === 0) {
+    el.innerHTML = '<div style="color:var(--muted);font-size:12.5px">（暂无扫描执行记录）</div>';
+    return;
+  }
+  const rows = items.map(it => {
+    const modeLabel = it.mode === 'full' ? '全盘' : (it.mode === 'incremental' ? '增量' : (it.mode || '-'));
+    const statusCls = it.status === 'error' ? 'bad' : 'ok';
+    const statusLabel = it.status === 'error' ? '失败' : '成功';
+    const errPart = it.error ? ' · ' + esc(it.error) : '';
+    const notePart = it.note ? ' · ' + esc(it.note) : '';
+    return '<tr>'
+      + '<td>' + fmtTime(it.started_at) + '</td>'
+      + '<td>' + modeLabel + '</td>'
+      + '<td>' + fmtDur(it.duration_ms) + '</td>'
+      + '<td>' + (it.candidate_files || 0) + '</td>'
+      + '<td>' + (it.hit_count || 0) + '</td>'
+      + '<td class="' + statusCls + '">' + statusLabel + '</td>'
+      + '<td style="color:var(--muted);font-size:12px">' + (it.engine || '-') + errPart + notePart + '</td>'
+      + '</tr>';
+  }).join('');
+  el.innerHTML = '<table class="tbl"><thead><tr>'
+    + '<th>时间</th><th>类型</th><th>耗时</th><th>扫描文件</th><th>命中</th><th>状态</th><th>引擎/备注</th>'
+    + '</tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
+async function loadScanHistory() {
+  try {
+    const r = await api('/api/v1/av/history');
+    renderScanHistory(r.items || []);
+    $('scanhist-hint').textContent = '　共 ' + (r.total || 0) + ' 条 · 保留 ' + r.days + ' 天 / 上限 ' + r.limit + ' 条';
+    $('scanhist-hint').className = (r.total || 0) > 0 ? 'ok' : '';
+  } catch (e) {
+    $('scanhist-table').innerHTML = '<div style="color:var(--muted);font-size:12.5px">（加载失败：' + esc(e.message) + '）</div>';
+    $('scanhist-hint').textContent = '';
+  }
+}
+
+$('scanhist-refresh').onclick = () => { loadScanHistory(); };
 
 async function loadAlertSettings() {
   const r = await api('/api/v1/settings/alert');
@@ -5537,7 +5665,10 @@ function renderScanWatchEvents(r) {
   const evs = r.events || [];
   const pending = evs.filter(function (e) { return !e.ignored; });
   const summary = $('sw-summary');
-  summary.textContent = pending.length ? '· ' + pending.length + ' 条待处理' : '';
+  const suppressed = r.whitelisted_suppressed || 0;
+  let s = pending.length ? pending.length + ' 条待处理' : '无待处理';
+  if (suppressed) s += '（已加白名单抑制 ' + suppressed + ' 条）';
+  summary.textContent = s ? '· ' + s : '';
   box.innerHTML = '';
   if (!evs.length) {
     box.textContent = r.enabled
@@ -5617,6 +5748,154 @@ $('sw-save').onclick = () => withBusy($('sw-save'), '保存中…', async () => 
 $('sw-refresh').onclick = () => withBusy($('sw-refresh'), '刷新中…', () => loadScanWatch())
   .catch(e => setMsg('sw-msg', '刷新失败：' + e.message, 'bad'));
 
+// ---------- 网络层扫描（netwatch） ----------
+// 页面只渲染 secopsd 写下的 netwatch-*.json，不在这里算滑窗。
+async function loadNetWatch() {
+  const r = await api('/api/v1/netwatch?n=20');
+  $('nw-enabled').checked = !!r.enabled;
+  $('nw-source').value = r.source;
+  $('nw-conntrack').value = r.conntrack_path || '';
+  $('nw-nftlog').value = r.nft_log_path || '';
+  $('nw-gzip').checked = !!r.read_gzip;
+  $('nw-rdns').checked = !!r.rdns;
+  $('nw-poll').value = r.poll_seconds;
+  $('nw-window').value = r.window_seconds;
+  $('nw-minports').value = r.min_ports;
+  $('nw-minconns').value = r.min_conns;
+  $('nw-proto').value = r.proto;
+  $('nw-cooldown').value = r.cooldown_minutes;
+  renderNetWatchStatus(r);
+  renderNetWatchEvents(r);
+}
+
+function renderNetWatchStatus(r) {
+  const st = r.status || {};
+  const parts = [];
+  if (!r.enabled) {
+    parts.push('未启用：打开上面的开关并保存后，secopsd 会开始采集网络层连接');
+  } else if (!st.enabled) {
+    parts.push('secopsd 尚未开始采集（刚保存时最多等一个轮询间隔；长期如此请确认 secopsd 在运行）');
+  } else {
+    parts.push('采集中：数据源 ' + (r.source || '-') + '，轮询 ' + (st.poll_seconds || r.poll_seconds) + ' 秒，已采样 ' +
+      (st.samples || 0) + ' 条，在册 IP ' + (st.tracked_ips || 0) + ' 个');
+  }
+  parts.push('累计检出 ' + (r.total_detected || 0) + ' 条；告警通道 ' +
+    ((r.alert_channels || []).join('、') || '未配置'));
+  const lines = [parts.join('；')];
+  (st.sources || []).forEach(function (s) {
+    lines.push('· ' + s.name + '：采样 ' + s.samples +
+      (s.unparsed ? '，跳过 ' + s.unparsed + ' 条' : '') +
+      (s.last_error ? '，错误：' + s.last_error : ''));
+  });
+  (r.warnings || []).forEach(function (w) { lines.push('提示：' + w); });
+  const el = $('nw-status');
+  el.textContent = lines.join('\n');
+  el.style.whiteSpace = 'pre-line';
+  el.className = 'msg ' + (!r.enabled ? '' : ((r.warnings || []).length ? 'warn' : 'ok'));
+  $('nwstate').textContent = r.enabled ? (st.enabled ? '　采集中' : '　等待 daemon') : '　未启用';
+
+  const box = $('nw-ignored');
+  box.innerHTML = '';
+  const ig = r.ignored || [];
+  if (!ig.length) { box.textContent = '（空）'; return; }
+  ig.forEach(function (ip) {
+    const row = document.createElement('div');
+    row.className = 'pitem';
+    const code = document.createElement('code');
+    code.textContent = ip;
+    const btn = document.createElement('button');
+    btn.textContent = '取消忽略';
+    btn.onclick = function () { netWatchIgnore(ip, false); };
+    row.appendChild(code); row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+function renderNetWatchEvents(r) {
+  const box = $('nw-events');
+  if (!box) return;
+  const evs = r.events || [];
+  const summary = $('nw-summary');
+  summary.textContent = evs.length ? (evs.length + ' 条') : '';
+  box.innerHTML = '';
+  if (!evs.length) {
+    box.textContent = r.enabled
+      ? '暂无：网络层连接里出现明显端口扫描特征（大量不同目标端口）时会出现在这里'
+      : '未启用 netwatch（在「配置 → 扫描与防护 → 网络层扫描」打开）';
+    return;
+  }
+  evs.forEach(function (ev) {
+    const row = document.createElement('div');
+    row.className = 'ready-item ' + (ev.ignored ? '' : 'warn');
+    const main = document.createElement('div');
+    main.className = 'ready-main';
+    const b = document.createElement('b');
+    b.textContent = '端口扫描 · ' + ev.ip;
+    const span = document.createElement('span');
+    span.className = 'ready-text';
+    const when = ev.detected_at ? new Date(ev.detected_at).toLocaleString() : '';
+    span.textContent = when + ' · ' + ev.proto + ' · 连接 ' + ev.total_conns +
+      ' · 端口 ' + ev.distinct_ports + ' · 目标 ' + ev.distinct_targets +
+      ' · 跨度 ' + ev.port_span + ' · rDNS ' + (ev.trust || '未开启') +
+      (ev.ignored ? ' · 已忽略' : '');
+    main.appendChild(b); main.appendChild(span);
+    const acts = document.createElement('div');
+    acts.style.cssText = 'display:flex;gap:6px;flex:none';
+    const ig = document.createElement('button');
+    ig.textContent = ev.ignored ? '恢复' : '忽略';
+    ig.onclick = function () { netWatchIgnore(ev.ip, !ev.ignored); };
+    const wl = document.createElement('button');
+    wl.textContent = '加白名单';
+    wl.onclick = function () { policyEntry('allow', [ev.ip], []); };
+    acts.appendChild(ig); acts.appendChild(wl);
+    row.appendChild(main); row.appendChild(acts);
+    box.appendChild(row);
+  });
+}
+
+async function netWatchIgnore(ip, on) {
+  try {
+    await api('/api/v1/netwatch/ignore', { method: 'POST', json: true,
+      body: JSON.stringify({ ip: ip, ignore: on }) });
+    setMsg('nw-msg', (on ? '已忽略 ' : '已恢复 ') + ip + '（只影响本机告警，不动防火墙）', 'ok');
+    await loadNetWatch();
+  } catch (e) {
+    setMsg('nw-msg', '操作失败：' + e.message, 'bad');
+  }
+}
+
+function nwNum(id, def, parse) {
+  const v = parse($(id).value);
+  return isNaN(v) ? def : v;
+}
+
+$('nw-save').onclick = () => withBusy($('nw-save'), '保存中…', async () => {
+  const body = {
+    enabled: $('nw-enabled').checked,
+    source: $('nw-source').value,
+    conntrack_path: $('nw-conntrack').value.trim(),
+    nft_log_path: $('nw-nftlog').value.trim(),
+    read_gzip: $('nw-gzip').checked,
+    rdns: $('nw-rdns').checked,
+    poll_seconds: nwNum('nw-poll', 10, parseInt),
+    window_seconds: nwNum('nw-window', 300, parseInt),
+    min_ports: nwNum('nw-minports', 20, parseInt),
+    min_conns: nwNum('nw-minconns', 30, parseInt),
+    proto: $('nw-proto').value,
+    cooldown_minutes: nwNum('nw-cooldown', 30, parseInt),
+  };
+  try {
+    const r = await api('/api/v1/netwatch/settings', { method: 'POST', json: true, body: JSON.stringify(body) });
+    setMsg('nw-msg', '已保存：下一轮轮询（最多一个间隔）生效', 'ok');
+    renderNetWatchStatus(r.settings);
+    renderNetWatchEvents(r.settings);
+  } catch (e) {
+    setMsg('nw-msg', '保存失败：' + e.message, 'bad');
+  }
+});
+$('nw-refresh').onclick = () => withBusy($('nw-refresh'), '刷新中…', () => loadNetWatch())
+  .catch(e => setMsg('nw-msg', '刷新失败：' + e.message, 'bad'));
+
 async function loadAll() {
   try {
     await loadStatus();
@@ -5624,6 +5903,7 @@ async function loadAll() {
     await loadSuggestions().catch(() => { $('suggestions').textContent = '建议加载失败（daemon 未启动？）'; });
     await loadScanSettings().catch(() => { setMsg('scan-msg', '扫描计划加载失败（daemon 未启动？）', 'bad'); });
     await loadAV().catch(() => { $('avstate').textContent = '　扫描状态加载失败（daemon 未启动？）'; });
+    await loadScanHistory().catch(() => { $('scanhist-table').innerHTML = '<div style="color:var(--muted);font-size:12.5px">扫描执行记录加载失败（daemon 未启动？）</div>'; });
     await loadQuarantine().catch(() => { $('av-qtable').textContent = '隔离区加载失败（daemon 未启动？）'; });
     await loadAlertSettings().catch(() => { setMsg('alert-msg', '告警渠道加载失败（daemon 未启动？）', 'bad'); });
     await loadAISettings().catch(() => { setMsg('ai-msg', 'AI 配置加载失败（daemon 未启动？）', 'bad'); });
@@ -5632,6 +5912,7 @@ async function loadAll() {
     await loadGeo().catch(() => { $('geobox').textContent = '地理库状态加载失败（daemon 未启动？）'; });
     await loadF2B().catch(() => { $('f2btemplates').textContent = 'fail2ban 状态加载失败（daemon 未启动？）'; });
     await loadScanWatch().catch(() => { $('sw-events').textContent = 'scanwatch 状态加载失败（daemon 未启动？）'; });
+    await loadNetWatch().catch(() => { $('nw-events').textContent = 'netwatch 状态加载失败（daemon 未启动？）'; });
     await loadPeers().catch(() => { $('peertable').textContent = '管理入口加载失败（daemon 未启动？）'; });
     await loadEntries().catch(() => { $('iptable').textContent = '本地恶意 IP 加载失败（daemon 未启动？）'; });
     await loadPolicy().catch(e => { $('polmeta').textContent = '策略加载失败：' + e.message; });

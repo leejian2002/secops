@@ -89,6 +89,24 @@ type ScanWatchSettings struct {
 	ReadGzip        *bool     `json:"read_gzip,omitempty"`
 }
 
+// NetWatchSettings 是网络层端口扫描识别（netwatch）的覆盖项。
+//
+// 与 scanwatch 同一层：改的是"下一轮轮询用什么参数"，不碰策略、不进 60 秒确认窗口。
+type NetWatchSettings struct {
+	Enabled          *bool   `json:"enabled,omitempty"`
+	Source           *string `json:"source,omitempty"`
+	NftLogPath       *string `json:"nft_log_path,omitempty"`
+	ConntrackPath    *string `json:"conntrack_path,omitempty"`
+	PollSeconds      *int    `json:"poll_seconds,omitempty"`
+	WindowSeconds    *int    `json:"window_seconds,omitempty"`
+	MinPorts         *int    `json:"min_ports,omitempty"`
+	MinConns         *int    `json:"min_conns,omitempty"`
+	Proto            *string `json:"proto,omitempty"`
+	CooldownMinutes  *int    `json:"cooldown_minutes,omitempty"`
+	RDNS             *bool   `json:"rdns,omitempty"`
+	ReadGzip         *bool   `json:"read_gzip,omitempty"`
+}
+
 // RealtimeSettings 是文件实时监控（inotify）的覆盖项。
 //
 // 与扫描计划同一层：只改"secopsd 用哪个开关、监控哪些目录"，
@@ -106,6 +124,7 @@ type RuntimeSettings struct {
 	Geo       GeoSettings       `json:"geo"`
 	AI        AISettings        `json:"ai"`
 	ScanWatch ScanWatchSettings `json:"scanwatch"`
+	NetWatch  NetWatchSettings  `json:"netwatch"`
 	Realtime  RealtimeSettings  `json:"realtime"`
 }
 
@@ -326,6 +345,44 @@ func (c *Config) ApplyRuntimeSettings(stateDir string) error {
 	}
 	if sw.ReadGzip != nil {
 		c.ScanWatch.ReadGzip = *sw.ReadGzip
+	}
+
+	nw := r.NetWatch
+	if nw.Enabled != nil {
+		c.NetWatch.Enabled = *nw.Enabled
+	}
+	if nw.Source != nil {
+		c.NetWatch.Source = *nw.Source
+	}
+	if nw.NftLogPath != nil {
+		c.NetWatch.NftLogPath = *nw.NftLogPath
+	}
+	if nw.ConntrackPath != nil {
+		c.NetWatch.ConntrackPath = *nw.ConntrackPath
+	}
+	if nw.PollSeconds != nil {
+		c.NetWatch.PollSeconds = *nw.PollSeconds
+	}
+	if nw.WindowSeconds != nil {
+		c.NetWatch.WindowSeconds = *nw.WindowSeconds
+	}
+	if nw.MinPorts != nil {
+		c.NetWatch.MinPorts = *nw.MinPorts
+	}
+	if nw.MinConns != nil {
+		c.NetWatch.MinConns = *nw.MinConns
+	}
+	if nw.Proto != nil {
+		c.NetWatch.Proto = *nw.Proto
+	}
+	if nw.CooldownMinutes != nil {
+		c.NetWatch.CooldownMinutes = *nw.CooldownMinutes
+	}
+	if nw.RDNS != nil {
+		c.NetWatch.RDNS = *nw.RDNS
+	}
+	if nw.ReadGzip != nil {
+		c.NetWatch.ReadGzip = *nw.ReadGzip
 	}
 
 	// 实时监控：开关与目录都能热改，av.WatchRealtime 的 supervisor 轮询本结构。

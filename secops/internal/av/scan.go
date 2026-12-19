@@ -169,6 +169,29 @@ func needsStreamFallback(args []string, out string) bool {
 	return strings.Contains(out, "Not a regular file") || strings.Contains(out, "Permission denied")
 }
 
+// isNoiseScanErr 判断扫描器错误是否仅为非致命噪声（如 "Not a regular file"、
+// "Permission denied"）。这类错误是扫描器对特殊文件的逐文件提示，常规文件
+// 扫描仍成功，不应把整轮扫描标记为失败。包含致命关键词时不归为噪声。
+func isNoiseScanErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	// 致命关键词：出现即视为致命错误，不归为噪声
+	for _, p := range []string{
+		"Could not connect to clamd",
+		"cannot open",
+		"command not found",
+		"No such file or directory",
+	} {
+		if strings.Contains(msg, p) {
+			return false
+		}
+	}
+	// 必须包含至少一个噪声关键词才算噪声
+	return strings.Contains(msg, "Not a regular file") || strings.Contains(msg, "Permission denied")
+}
+
 func withStream(args []string) []string {
 	out := make([]string, 0, len(args))
 	for _, a := range args {
@@ -270,7 +293,12 @@ func scanWithList(e Engine, files []string) ([]Hit, error) {
 // warnings 是可跳过的遍历/截断提示，error 才是扫描器调用失败。
 func ScanRoots(e Engine, roots, excludes []string, maxMB int) ([]Hit, []string, error) {
 	if e.Kind == "clamdscan" {
-		return scanRootsViaList(e, roots, excludes, maxMB)
+		hits, warns, err := scanRootsViaList(e, roots, excludes, maxMB)
+		if err != nil && isNoiseScanErr(err) {
+			warns = append(warns, err.Error())
+			err = nil
+		}
+		return hits, warns, err
 	}
 	var hits []Hit
 	var warns []string
@@ -284,7 +312,11 @@ func ScanRoots(e Engine, roots, excludes []string, maxMB int) ([]Hit, []string, 
 		h, err := runEngine(e, append(append([]string{}, args...), root))
 		hits = append(hits, h...)
 		if err != nil {
-			scanErrs = append(scanErrs, err.Error())
+			if isNoiseScanErr(err) {
+				warns = append(warns, err.Error())
+			} else {
+				scanErrs = append(scanErrs, err.Error())
+			}
 		}
 	}
 	if len(scanErrs) > 0 {
@@ -319,9 +351,13 @@ func scanRootsViaList(e Engine, roots, excludes []string, maxMB int) ([]Hit, []s
 func ScanFiles(e Engine, files []string, maxMB int) ([]Hit, []string, error) {
 	if e.Kind == "clamdscan" {
 		h, err := scanWithList(e, files)
+		if err != nil && isNoiseScanErr(err) {
+			return h, []string{err.Error()}, nil
+		}
 		return h, nil, err
 	}
 	var hits []Hit
+	var warns []string
 	var scanErrs []string
 	const batch = 200
 	args := scanArgs(e, false, nil, maxMB)
@@ -333,13 +369,17 @@ func ScanFiles(e Engine, files []string, maxMB int) ([]Hit, []string, error) {
 		h, err := runEngine(e, append(append([]string{}, args...), files[i:end]...))
 		hits = append(hits, h...)
 		if err != nil {
-			scanErrs = append(scanErrs, err.Error())
+			if isNoiseScanErr(err) {
+				warns = append(warns, err.Error())
+			} else {
+				scanErrs = append(scanErrs, err.Error())
+			}
 		}
 	}
 	if len(scanErrs) > 0 {
-		return hits, nil, fmt.Errorf("%s", strings.Join(dedupeMessages(scanErrs), "; "))
+		return hits, warns, fmt.Errorf("%s", strings.Join(dedupeMessages(scanErrs), "; "))
 	}
-	return hits, nil, nil
+	return hits, warns, nil
 }
 
 // CollectFiles 遍历目录，收集 mtime >= since 且不超过大小上限的普通文件。

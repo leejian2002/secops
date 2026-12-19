@@ -31,6 +31,7 @@ import (
 	"secops/internal/rulefactory"
 	"secops/internal/rollback"
 	"secops/internal/scanwatch"
+	"secops/internal/netwatch"
 	"secops/internal/store"
 	"secops/internal/suggest"
 )
@@ -915,7 +916,7 @@ func avEngines(args []string) int {
 		return die(err)
 	}
 	out := map[string]any{
-		"engines":  av.Inventory(b.cfg.AV.YaraRulesDirs),
+		"engines":  av.Inventory(b.p.StateDir, b.cfg.AV.YaraRulesDirs),
 		"realtime": av.RealtimeSnapshot(b.cfg),
 	}
 	// 实时监控的计数只存在 secopsd 进程里。CLI 不去连 daemon socket（同一 socket
@@ -983,7 +984,7 @@ func avScan(args []string) int {
 		if derr != nil {
 			return die(derr)
 		}
-		yr, ynote := av.ResolveYara(b.cfg.AV.ScanYara, b.cfg.AV.YaraRulesDirs)
+		yr, ynote := av.ResolveYara(b.cfg.AV.ScanYara, b.p.StateDir, b.cfg.AV.YaraRulesDirs)
 		rep, scanErr = av.Execute(eng, av.ScanRequest{
 			Mode: "path", Roots: []string{*path},
 			MaxFileSizeMB: b.cfg.AV.MaxFileSizeMB, Action: *action, DryRun: *dry,
@@ -1511,6 +1512,9 @@ func cmdDaemon(args []string) int {
 	// 可疑扫描识别：常驻读 nginx access log，只产出事件（审计 + 告警），
 	// 不写防火墙。开关/阈值在管理台可改，所以始终启动循环（未启用时空转）。
 	go scanwatch.Watch(b.cfg, b.p, b.lg, nil)
+	// 网络层端口扫描识别：常驻读 conntrack / nft 日志，只产出事件（审计 + 告警），
+	// 不写防火墙。开关/阈值在管理台可改，所以始终启动循环（未启用时空转）。
+	go netwatch.Watch(b.cfg, b.p, b.lg, nil)
 	// AI 规则工厂每日调度：始终启动，由 cfg.AI.DailyAt 和 cfg.AI.LogSources 决定是否触发。
 	if b.cfg.AI.Enabled && b.llmClient != nil {
 		go rulefactory.Watch(b.cfg, b.p, b.lg, b.llmClient, 30*time.Second, nil)
