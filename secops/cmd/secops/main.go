@@ -78,6 +78,8 @@ func run(args []string) int {
 		return cmdScanWatch(args[1:])
 	case "nginx-log":
 		return cmdNginxLog(args[1:])
+	case "netwatch":
+		return cmdNetWatch(args[1:])
 	case "rdns":
 		return cmdRDNS(args[1:])
 	case "ai":
@@ -132,6 +134,11 @@ func usage() {
                                 让 nginx 产出 access.secops.log 与蜜罐日志 secops-trap.log
                                 （安装脚本自动调用，幂等，没有 nginx 就跳过；改前备份，
                                 nginx -t 通过才 reload；同时铺 logrotate 片段）
+  netwatch install [--dry-run] [--no-reload]
+                                自动配置 netwatch 数据源（部署脚本调用，幂等）：
+                                探测 conntrack 可用则直接启用（只写 config.json）；
+                                不可用则自动铺 nft-log（日志目录/文件 + rsyslog 路由
+                                + nft 表 log 规则 + reload rsyslog），无需用户另行配置
   rdns <ip> [--ua UA]           爬虫 rDNS 正反查（verified/mismatch/unknown）
   ai draft --log-source S --log F [--hint T] [--lines N]
                                 生成 fail2ban 规则草案（严格 JSON + 干跑，不自动生效）
