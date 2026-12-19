@@ -93,18 +93,18 @@ type ScanWatchSettings struct {
 //
 // 与 scanwatch 同一层：改的是"下一轮轮询用什么参数"，不碰策略、不进 60 秒确认窗口。
 type NetWatchSettings struct {
-	Enabled          *bool   `json:"enabled,omitempty"`
-	Source           *string `json:"source,omitempty"`
-	NftLogPath       *string `json:"nft_log_path,omitempty"`
-	ConntrackPath    *string `json:"conntrack_path,omitempty"`
-	PollSeconds      *int    `json:"poll_seconds,omitempty"`
-	WindowSeconds    *int    `json:"window_seconds,omitempty"`
-	MinPorts         *int    `json:"min_ports,omitempty"`
-	MinConns         *int    `json:"min_conns,omitempty"`
-	Proto            *string `json:"proto,omitempty"`
-	CooldownMinutes  *int    `json:"cooldown_minutes,omitempty"`
-	RDNS             *bool   `json:"rdns,omitempty"`
-	ReadGzip         *bool   `json:"read_gzip,omitempty"`
+	Enabled         *bool   `json:"enabled,omitempty"`
+	Source          *string `json:"source,omitempty"`
+	NftLogPath      *string `json:"nft_log_path,omitempty"`
+	ConntrackPath   *string `json:"conntrack_path,omitempty"`
+	PollSeconds     *int    `json:"poll_seconds,omitempty"`
+	WindowSeconds   *int    `json:"window_seconds,omitempty"`
+	MinPorts        *int    `json:"min_ports,omitempty"`
+	MinConns        *int    `json:"min_conns,omitempty"`
+	Proto           *string `json:"proto,omitempty"`
+	CooldownMinutes *int    `json:"cooldown_minutes,omitempty"`
+	RDNS            *bool   `json:"rdns,omitempty"`
+	ReadGzip        *bool   `json:"read_gzip,omitempty"`
 }
 
 // RealtimeSettings 是文件实时监控（inotify）的覆盖项。

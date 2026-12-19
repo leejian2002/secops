@@ -10,12 +10,12 @@ import (
 
 // Config 是端口扫描判定阈值；零值由 New 补默认。
 type Config struct {
-	Window     time.Duration // 滑窗，默认 5m
-	MinPorts   int           // 不同目标端口数下限（严格大于），默认 20
-	MinConns   int           // 连接总量下限（严格大于），默认 30
-	Proto      string        // 仅统计该协议（默认 tcp，空 = 全协议）
-	Cooldown   time.Duration // 同 IP 静默期，默认 30m
-	MaxIPs     int           // 状态表上限，默认 50000
+	Window   time.Duration // 滑窗，默认 5m
+	MinPorts int           // 不同目标端口数下限（严格大于），默认 20
+	MinConns int           // 连接总量下限（严格大于），默认 30
+	Proto    string        // 仅统计该协议（默认 tcp，空 = 全协议）
+	Cooldown time.Duration // 同 IP 静默期，默认 30m
+	MaxIPs   int           // 状态表上限，默认 50000
 }
 
 func (c Config) withDefaults() Config {
@@ -42,23 +42,23 @@ func (c Config) withDefaults() Config {
 
 // Event 是一次端口扫描判定结果。
 type Event struct {
-	Kind          string    `json:"kind"` // portscan
-	IP            string    `json:"ip"`
-	WindowStart   time.Time `json:"window_start"`
-	WindowEnd     time.Time `json:"window_end"`
-	TotalConns    int       `json:"total_conns"`
-	DistinctPorts int       `json:"distinct_ports"`
-	DistinctTargets int     `json:"distinct_targets"`
-	PortSpan      int       `json:"port_span"`
-	Entropy       float64   `json:"entropy"`
-	Proto         string    `json:"proto"`
-	Samples       int       `json:"samples,omitempty"`
-	Note          string    `json:"note,omitempty"`
+	Kind            string    `json:"kind"` // portscan
+	IP              string    `json:"ip"`
+	WindowStart     time.Time `json:"window_start"`
+	WindowEnd       time.Time `json:"window_end"`
+	TotalConns      int       `json:"total_conns"`
+	DistinctPorts   int       `json:"distinct_ports"`
+	DistinctTargets int       `json:"distinct_targets"`
+	PortSpan        int       `json:"port_span"`
+	Entropy         float64   `json:"entropy"`
+	Proto           string    `json:"proto"`
+	Samples         int       `json:"samples,omitempty"`
+	Note            string    `json:"note,omitempty"`
 }
 
 // ipState 是单个源 IP 在滑窗内的连接统计。
 type ipState struct {
-	ports   map[uint16]int // 目标端口 → 连接次数
+	ports   map[uint16]int      // 目标端口 → 连接次数
 	targets map[string]struct{} // 不同目标 IP
 	conns   int
 	first   time.Time

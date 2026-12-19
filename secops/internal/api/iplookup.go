@@ -21,13 +21,13 @@ import (
 
 // ipLookupView 是 IP 归属查询的响应体。
 type ipLookupView struct {
-	IP          string               `json:"ip"`
-	Matched     bool                 `json:"matched"`
-	InAllow     []policy.IPMatchHit  `json:"in_allow,omitempty"`
-	InDeny      []policy.IPMatchHit  `json:"in_deny,omitempty"`
-	Banned      bool                 `json:"banned"`
-	BannedJails []string             `json:"banned_jails,omitempty"`
-	F2BError    string               `json:"f2b_error,omitempty"`
+	IP          string              `json:"ip"`
+	Matched     bool                `json:"matched"`
+	InAllow     []policy.IPMatchHit `json:"in_allow,omitempty"`
+	InDeny      []policy.IPMatchHit `json:"in_deny,omitempty"`
+	Banned      bool                `json:"banned"`
+	BannedJails []string            `json:"banned_jails,omitempty"`
+	F2BError    string              `json:"f2b_error,omitempty"`
 }
 
 // handleIPLookup 处理 GET /api/v1/ip/lookup?ip=x.x.x.x。

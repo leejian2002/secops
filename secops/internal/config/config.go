@@ -999,7 +999,18 @@ func (c *Config) Validate() error {
 	if !AIProtocolChatFamily(c.AI.Protocol) || c.AI.Endpoint == "" {
 		c.AI.Endpoint = AIProtocolEndpoint(c.AI.Protocol, c.AI.BaseURL, c.AI.Model)
 	}
-	// AI 的 enabled/model 存在性与 endpoint 校验单独放在 ValidateAI，由调用方
+	// endpoint 的 scheme 校验（明文 http 只允许回环）是安全不变量，与 enabled/model
+	// 无关，必须在此处立即执行，不能推迟到 ValidateAI——否则只调 Validate() 的调用方
+	// 会放过把日志发往明文公网的 endpoint。
+	if err := ValidateAIEndpoint(c.AI.Endpoint); err != nil {
+		return err
+	}
+	// AI 启用但没有任何模型：宁可拒绝启动，也不要带着无模型配置跑起来。
+	// 运行时设置已在 ApplyRuntimeSettings 阶段合并，此处检查不会误判基线配置。
+	if c.AI.Enabled && c.AI.Model == "" && len(c.AI.Models) == 0 {
+		return fmt.Errorf("ai.enabled=true 时必须配置 ai.model 或 ai.models")
+	}
+	// AI 的 enabled/model 存在性单独放在 ValidateAI，由调用方
 	// 在合并运行时设置（界面配置的模型）之后执行，避免基线配置里 enabled=true
 	// 而模型来自运行时设置时被误判为缺失。
 	if c.Web.UsersFile == "" {

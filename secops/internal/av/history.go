@@ -27,21 +27,21 @@ var historyMu sync.Mutex
 // ScanHistoryEntry 是一次扫描的精简记录。
 // 从 ScanReport 提取关键字段，不保存 Hits 明细，避免历史文件膨胀。
 type ScanHistoryEntry struct {
-	Mode           string     `json:"mode"`           // full | incremental | path
-	Engine         string     `json:"engine,omitempty"`
-	StartedAt      time.Time  `json:"started_at"`
-	FinishedAt     time.Time  `json:"finished_at"`
-	DurationMS     int64      `json:"duration_ms"`
-	CandidateFiles int        `json:"candidate_files,omitempty"`
-	HitCount       int        `json:"hit_count"`
-	Status         string     `json:"status"`         // ok | error
-	Error          string     `json:"error,omitempty"`
-	Note           string     `json:"note,omitempty"`
+	Mode           string    `json:"mode"` // full | incremental | path
+	Engine         string    `json:"engine,omitempty"`
+	StartedAt      time.Time `json:"started_at"`
+	FinishedAt     time.Time `json:"finished_at"`
+	DurationMS     int64     `json:"duration_ms"`
+	CandidateFiles int       `json:"candidate_files,omitempty"`
+	HitCount       int       `json:"hit_count"`
+	Status         string    `json:"status"` // ok | error
+	Error          string    `json:"error,omitempty"`
+	Note           string    `json:"note,omitempty"`
 }
 
 // ScanHistory 是历史文件的顶层结构。
 type ScanHistory struct {
-	Version int               `json:"version"`
+	Version int                `json:"version"`
 	Entries []ScanHistoryEntry `json:"entries"`
 }
 

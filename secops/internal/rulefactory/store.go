@@ -48,7 +48,7 @@ type Record struct {
 	SampleLines      int    `json:"sample_lines"`
 	SampleSHA256     string `json:"sample_sha256"`
 	// SampleText 是发给模型的采样日志正文（已脱敏），用于界面展示"即将发给 AI 的日志"。
-	SampleText      string `json:"sample_text,omitempty"`
+	SampleText string `json:"sample_text,omitempty"`
 	// 聚类统计：只保留脱敏模板与计数，不保留原始行。
 	ClusterTotal  int              `json:"cluster_total,omitempty"`
 	ClusterPicked int              `json:"cluster_picked,omitempty"`

@@ -2,10 +2,15 @@ package config
 
 import (
 	"os"
+	"runtime"
 	"testing"
 )
 
 func TestRuntimeFeedsRoundTrip(t *testing.T) {
+	// Windows 权限位语义与 Unix 不同，0600 断言仅在 Unix 下有效。
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 权限位语义不同，跳过 0600 断言")
+	}
 	dir := t.TempDir()
 	c := Default()
 	c.Intel.Feeds = []Feed{{Name: "a", URL: "https://x.example/a"}, {Name: "b", URL: "https://x.example/b", Enabled: true}}

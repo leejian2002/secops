@@ -1,91 +1,179 @@
-# secops-suite 交付包（2026-12-09）
+# secops-suite
 
-三件产物，对应"3 项同步推动"：
+面向单机 / 小规模 Linux 服务器的一体化开源安全套件，用一个 Go 二进制 + 一个 Web 管理面，
+把**病毒扫描与隔离**、**IP 情报封禁 / 白名单**、**fail2ban 与规则工厂**、**GeoIP 国家省级封禁**、
+**端口扫描监测**、**防火墙变更治理**统一到一个进程里。
 
-| 目录/文件 | 内容 | 怎么用 |
-|-----------|------|--------|
-| `secops/` | **MVP 骨架代码**（Go，零第三方依赖，可编译/可单测/可交叉编译） | 先读 `secops/README.md` 的「已实现/未实现」清单，再 `make check && make build` |
-| `spike/` | **§13 的 10 项 Spike 执行包 + 容器端口治理（11）+ 重启自愈（12）**（13 个脚本 + 公共库 + README） | 在**目标机**（root + nft）逐项跑，FAIL 即该能力暂不上线；先读 `spike/README.md` 的"如实说明" |
-| `恶意IP举报站-PRD.md` | **举报站独立 PRD**（数据模型/API/反刷单/72h 申诉/合规/2 人月计划） | **举报站已确认放弃**，PRD 仅作决策记录；主产品只做本机已收集条目的查看与导出 |
+- **版本**：1.0.0
+- **许可证**：Apache License 2.0（见 [LICENSE](LICENSE)）
+- **语言**：Go（纯 Go 依赖，无 cgo，可交叉编译 amd64 / arm64）
+- **管理面**：`secops web`，非 root 运行，只监听回环，用户名密码登录
 
-配套方案文档在项目根目录：`Linux服务器开源安全软件-可行性调研与方案完善.md`（FR 编号、风险 R1–R12、
-演练 E1–E8、Spike 10 项原文均在此）。
+> 本项目是可编译、可单测、可部署的开源版本。设计上遵循"永不把自己关在门外"和"永不误删系统"
+> 两条硬约束，所有触碰内核的变更都有快照、60 秒确认窗口与超时自动回滚。
 
-## 30 秒自检（无需 root、无需 nft）
+---
+
+## 目录结构
+
+| 目录 / 文件 | 内容 |
+|-------------|------|
+| `secops/` | 主程序（Go 源码、`Makefile`、`etc/` 配置样例、`deploy/` 安装脚本、`web/` 管理面、详细文档见 [secops/README.md](secops/README.md)） |
+| `spike/` | 能力验证脚本（nft 共存、GeoIP、冲突检测、隔离还原、回滚、容器端口、重启自愈等 13 项） |
+| `docs/` | 设计与计划文档 |
+| `deploy_binary.sh` | 开发机到目标机的二进制热部署脚本（停服 → 替换 → 安装数据源 → 启动） |
+
+---
+
+## 核心能力
+
+- **病毒扫描与隔离**：ClamAV 安装与调度（全盘 / 增量）、第二引擎（YARA / LMD）、inotify 实时监控，
+  命中即隔离并告警；系统关键路径强制降级为隔离，payload 权限 0000，可精确还原。
+- **IP 情报封禁 / 白名单**：接入 Spamhaus / abuse.ch / AbuseIPDB 等情报源，清洗聚合后写 ipset，
+  按 CIDR 渲染 nft 规则；双向冲突检测，黑名单不覆盖白名单。
+- **fail2ban 与规则工厂**：按发行版安装 fail2ban 与 jail，内置 nginx 蜜罐 / 扫描 / 陷阱过滤器；
+  AI 规则工厂生成 fail2ban 正则，严格 JSON 草案、危险规则拒绝、影子期人工确认，**绝不自动应用**。
+- **GeoIP 封禁**：DB-IP City Lite（CC BY 4.0）按国家 / 省州生成前缀集合，独立表加法式写入。
+- **端口扫描监测（netwatch / scanwatch）**：只读 conntrack 或 nft 日志，识别可疑端口扫描并告警，
+  不写防火墙、不调 fail2ban。
+- **防火墙变更治理**：独立表 `inet secops`，只做加法；每次 apply 落快照 → `nft -f` 原子应用 →
+  60 秒待确认 → 超时自动回滚；重启自愈（`secopsd` 启动恢复 + 30s 巡检 + 超期回滚）。
+- **Web 管理面**：概览 / 配置 / 记录三层，策略增删、审计过滤导出、告警渠道测试、报告收发、
+  账号管理，所有改动写哈希链审计（JSONL，改一条即断链）。
+
+---
+
+## 快速开始
 
 ```bash
-cd secops && make check          # gofmt + vet + go test -race，全绿
-./bin/secops env                 # 探测后端与待确认变更
-./bin/secops fw plan --policy etc/policy/fw.json    # 只渲染不落地
-cd ../spike && ./04-conflict.sh  # 黑白名单冲突 10 项断言
-sudo ./11-docker-forward.sh     # 容器 forward 链与现实暴露端口（非 root 只跑渲染校验）
-sudo ./12-reboot-reconcile.sh   # 删表（等价重启）后能否自愈
-./07-quarantine-restore.sh       # 隔离→还原，权限/mtime 精确
+cd secops
+make check          # gofmt + go vet + go test -race
+make build          # 产出 bin/secops
+./bin/secops version
+./bin/secops env    # 探测后端：nft / ipset / clamdscan / fail2ban 是否存在、有无待确认变更
 ```
 
-## 本轮实测结论（开发机，非目标机）
+只读预演（**不改内核**，推荐先跑）：
 
-- Go：`make check` 全绿（22 个包有单测，`-race` 通过；`intel` 仅有 CLI 演练），amd64 + arm64 均编译通过。
-- Web 登录认证（2026-12-09）：浏览器改为用户名密码登录（PBKDF2-HMAC-SHA256 只存哈希、
-  HttpOnly/SameSite=Strict 会话 Cookie + 非安全方法强制 CSRF、5 次/15 分钟失败限流、
-  首次 `/setup` 初始化、登出）；Bearer 保留但默认关闭，仅作脚本调用开关。
-  dev-122 上 `make check` 全绿，并用临时 root 起 `secops web` 做过端到端 curl 验证
-  （setup/login/logout/CSRF/限流/Bearer 开关），详见 `secops/README.md` 6.12。
-- Web 配置入口（2026-12-09）：管理台新增**扫描计划**（全盘/增量时间、扫描根、排除目录）、
-  **告警渠道**（webhook / SMTP）、**GeoIP 开关与数据源**、**当前账号改密**，情报源面板补上启停开关。
-  可改设置写数据目录的 `runtime-settings.json`（0600），不回写 `config.json`；情报源 key 只显示尾 4 位，
-  SMTP 密码只回 `has_password`，webhook 只回 host；改配置与改密均写哈希链审计。
-  dev-122 上 `make check` 全绿；新增单测覆盖运行期设置往返/0600、参数校验、密码与 webhook 不回显、
-  GeoIP 下载门禁。未做真实浏览器点击、真实 SMTP/webhook 投递与 systemd 权限回归，详见 `secops/README.md` 6.13。
-- Web 管理能力补齐（2026-12-09）：管理台现在读取真实 `policy/fw.json`，支持**白名单/黑名单/geo 按条增删**、
-  **端口白/黑名单按端口+协议+来源增删**、**完整策略 JSON 保存/保存并应用**；所有触碰内核的改动统一走
-  `apply → 60 秒确认 → 超时自动回滚`，回滚时策略文件随快照恢复。审计日志新增**动作/操作者/结果/关键字/时间过滤、
-  分页、CSV/JSONL 导出、哈希链校验**。报告手动触发与待确认变更确认/回滚是既有能力，本批未重复实现。
-  dev-122 上 `make check` 全绿；新增单测覆盖策略备份/恢复、条目/端口增删校验、审计过滤/导出/篡改检测。
-  **未在真实 root+nft 环境从 Web 点“保存并应用”做端到端演练**（API 测试走 `apply=false`），也未做浏览器自动化点击，
-  详见 `secops/README.md` 6.14。
-- Web 信息架构重排（2026-12-11）：管理台改为「概览 / 配置 / 记录」三层页签；首屏只留状态摘要与
-  需决策项（待确认变更、未就绪组件、容器暴露面建议），配置分组默认收起，记录/报告后置；
-  长任务统一 busy 态与结果回显，窄窗口不横向裁切关键操作。控件与后端契约不变，
-  dev-122 真机验证通过，详见 `secops/README.md` 6.20；2026-12-12 修复顶栏后端与
-  待确认卡片在窄屏下的塌行（误用 `.kv` 网格），见 6.22；计数器明细改为稳定节点，
-  2 秒刷新不再收起（见 6.23）。
-- 告警渠道连通测试与报告接收人继承（2026-12-12）：告警渠道新增「测试邮件 / 测试 Webhook」，
-  用表单当前值（含未保存）真发真打，回显耗时、SMTP 问候语/STARTTLS/认证/最终响应与失败分类，
-  同通道 10 秒冷却，审计脱敏；webhook 支持通用 JSON / 企业微信 / 钉钉（关键词/加签）/ 飞书 / Slack 五种格式，
-  测试与真实投递同一套组装逻辑，平台 errcode 拒收会如实报错（通用格式也解析 errcode/errno/code/ok/success/error），
-  并按 URL 域名自动预选格式；日报/周报/月报接收人留空时继承告警渠道收件人，
-  界面把继承名单**直接预填进输入框**（未改随告警渠道刷新），SMTP 可用时默认勾「邮件」，
-  「实际发送给」始终显示真实地址，渠道与告警配置不一致时给 warnings 而不是静默不发；
-  手工「立即发送」强制重发、按钮有进行中态，结束后按落盘/邮件/webhook 逐通道回显成功或失败原因。
-  dev-122 实测真实 SMTP 投递（`smtp.exmail.qq.com:587`，2391 ms）与本地 webhook 桩，详见 `secops/README.md` 6.21。
-- 本轮新增并已单测通过：**端口级白名单 FR-14**（per-port 集合 + `priority -300` 守卫链，全局 allow 绕不过）、
-  **容器端口治理 FR-25**（`fwd_in`/`fwd_out` 挂 `forward priority -10`，出向只封黑名单）、
-  **容器暴露面探测**（`secops env` / `fw plan` / 管理台状态把 `0.0.0.0` 发布端口标红）、
-  **重启自愈**（apply 落盘 `active.nft`，`secopsd` 启动 `Boot` 恢复 + 30s 巡检 + 超期 pending 回滚）、
-  **管理入口识别**（`secops peers` 从 `/proc/net/tcp` 取真实 SSH 来源 IP，判云厂商并给控制台提示，不自动改策略）、
-  **本地恶意 IP 查看/导出**（管理台按来源/族/关键字筛 + 分页，CSV/TXT 全量导出；举报站确认放弃，不实现任何 UGC 功能）、
-  **病毒扫描闭环**（`av install` 按发行版安装 ClamAV；定时全盘默认周日 03:00；增量默认 10 分钟、mtime 游标与失败退避；
-  命中后 webhook/SMTP 即时告警）、
-  **防火墙安装与变更窗口**（`fw install` 按发行版装 nftables，已有 nft 时幂等短路、不启用 nftables.service；
-  `fw apply` 的 60 秒确认窗口与超时自动回滚已在 dev-122 真机验证；同时修掉手工回滚按配置表名删错表的缺陷）。
-- Spike：`00/04/07` 已实跑（04 十项断言全 PASS；07 隔离往返 PASS）；`01/02/03/08` 需 root+nft，
-  `06` 需 clamav/yara，`09/10` 需 fail2ban，`11` 的内核/容器段需 root+docker —— 这些**未验证**，是本包最大的不确定点。
-- 未做真机验证的部分已在 `secops/README.md` §3.2 逐项列明，不做任何"已支持"的含糊表述；
-  `fw install` 的真实装包（无 nft 机器）、`secopsd`/`secops web` 常驻启动、SMTP 成功发信仍是缺口。
-- AI 规则工厂（2026-12-11）：新增 OpenAI Chat Completions 兼容接入（同一套代码可指讯飞星火 MaaS
-  `/v2/chat/completions`）、严格 JSON 草案、危险正则/越界字段拒绝、脱敏采样、`fail2ban-regex` 干跑、
-  log-only 影子期与人工 `approve`/`promote`，生成与确认全过程写哈希链审计，**绝不自动 fw apply**。
-  key 优先级为「管理台保存（数据目录 0600）> 环境变量 > 仓库外文件」，缺失即报错。
-  Web 管理台新增 AI 模型接入表单（协议 / Base URL / Key / 模型列表）与「测试连接」：
-  测试用最小请求展示状态码、耗时与返回模型，区分 401/403、404（星火 `/v2` 提示）、429、超时与连接失败；
-  保存与测试都不回显 key，审计只记协议 / Base URL 主机名 / 模型。dev-122 上 `make check` 全绿；
-  单测用 httptest 桩覆盖成功/格式错误/超时/429/危险规则拒绝，以及 Web 配置与测试连接各错误分支。
-  **未用真实模型 key 调用（OpenAI/星火真实厂商调用未验证），也未在装 fail2ban 的机器上验证真实写盘**，
-  详见 `secops/README.md` 6.16。
-- AV 真机（Ubuntu 24.04 / ClamAV 1.5.4）：`av install` 实装成功；EICAR 命中→隔离→webhook 告警、
-  以及 `RunDue` 增量调度路径均实跑通过（命中链路用真实 clamscan + 本机最小签名库，官方库因带宽
-  只下了 17 MB，未跑完整全盘，详见 `secops/README.md` 6.9.4）。
-- 防火墙真机（Ubuntu 24.04 / nftables 1.0.9）：`fw install --dry-run` 识别 ubuntu/debian 计划，`sudo fw install`
-  走幂等短路（nft 已存在）；`fw apply` 在独立表 `secops_fwtest` 上验证确认路径（60s 窗口内 confirm、pending 清除）
-  与超时路径（guard-watch 61s 后自动回滚、表消失、pending 清除、审计落地），详见 `secops/README.md` 6.10。
+```bash
+./bin/secops fw plan --policy etc/policy/fw.json
+./bin/secops net conflict --allow-file allow.txt --deny-file deny.txt --json
+./bin/secops geo sample --out /tmp/sample.csv
+```
+
+交叉编译发布包：
+
+```bash
+make dist           # 产出 dist/secops-1.0.0-linux-amd64.tar.gz（含双架构二进制 + 配置 + 脚本 + web）
+```
+
+---
+
+## 部署到服务器
+
+一条命令安装（需 root，等价于建号、装二进制与 Web、装 systemd unit、补 `api.allow_uids`、
+生成令牌、启动、自检）：
+
+```bash
+sudo bash deploy/install.sh            # 二进制在本地
+sudo bash deploy/install.sh --url <二进制URL>   # 二进制不在本地
+sudo bash deploy/uninstall.sh          # 卸载（默认保留 /etc/secops 与 /var/lib/secops）
+sudo bash deploy/uninstall.sh --purge  # 连配置和数据一起删
+```
+
+装完策略在 `/var/lib/secops/policy/fw.json`（守护进程读这一份），令牌 `/etc/secops/web.token`
+（0640 root:secops，因为 `secops-web` 以非 root 用户跑）。
+
+**真正应用防火墙时务必保留带外通道**（云控制台 / 串口 / IPMI）：
+
+```bash
+secops fw apply                       # 落快照 → 原子应用 → 打印令牌与回滚命令
+secops fw confirm <token>             # 人或脚本在 60s 内确认
+# 没人确认时，用 systemd-run 保证到点回滚（不依赖守护进程存活）
+systemd-run --on-active=60s --unit=secops-guard --collect secops guard-watch --token <token>
+```
+
+Web 管理面（只监听回环，远程用 SSH 隧道）：
+
+```bash
+systemctl status secopsd secops-web
+ssh -L 8443:127.0.0.1:8443 <你>@<服务器>   # 然后打开 http://127.0.0.1:8443
+# 首次部署跳到 /setup 设置第一个账号（密码只存 PBKDF2 哈希）；之后用 /login 登录
+```
+
+Bearer 令牌默认关闭，仅给脚本调用用：
+
+```bash
+sudo secops token-init
+# config.json 设 "web": {"bearer_enabled": true} 后重启 secops-web
+curl -H "Authorization: Bearer $(sudo cat /etc/secops/web.token)" http://127.0.0.1:8443/api/v1/status
+```
+
+---
+
+## 架构
+
+```
+              ┌──────────────── 唯一写防火墙的进程 ────────────────┐
+  ClamAV ───▶ │ secopsd (root, 无网络端口)                          │
+  ipset/nft ◀─│  · 独立表 inet secops，只做加法，不接管默认策略        │
+  fail2ban ◀─ │  · 每次变更：快照 → nft -f 原子应用 → 60s 待确认 → 自动回滚│
+  情报源    ─▶│  · JSONL 哈希链审计（改一条就断链）                   │
+  nft 日志 ─▶ │  · netwatch / scanwatch 只读采集，不写内核            │
+              └───────────────┬────────────────────────────────────┘
+                              │ unix socket + SO_PEERCRED（只认 uid）
+                     ┌────────┴────────┐
+                secops CLI        secops web（非 root，只听 127.0.0.1，用户名密码登录；Bearer 可选）
+```
+
+三条硬约束（写在代码里，不只是文档）：
+
+1. **永不把自己关在门外**：`deny_covers_allow`（黑名单盖住白名单）直接拒绝应用；任何 apply 都有
+   60 秒确认窗口，超时自动回滚，守护进程重启后补做倒计时丢失检查。
+2. **永不误删系统**：`av.action=delete` 在系统关键路径下一律降级为**隔离**（可还原权限、属主、mtime）。
+3. **情报不越许可**：abuse.ch / Spamhaus 数据只在本机运行时使用，不落公开库、不做再分发；
+   GeoIP 用 DB-IP City Lite（CC BY 4.0），展示处署名 `IP Geolocation by DB-IP`。
+
+---
+
+## 数据源自动探测
+
+`secops netwatch install` 会**自动探测**可用数据源并配置运行时：优先 conntrack，不可用则铺
+nft-log（建 nft 表 + log prefix 规则 + rsyslog 路由到日志文件）。安装时同步写入
+`runtime-settings.json`（其优先级高于 `config.json`，避免被旧值覆盖），保证 daemon 启动即用对数据源。
+
+---
+
+## 能力验证
+
+`spike/` 下 13 项脚本在目标机（root + nft）逐项验证关键能力，FAIL 即该能力暂不上线：
+
+```bash
+cd spike
+./00-preflight.sh        # 前置探测
+./04-conflict.sh         # 黑白名单冲突 10 项断言
+sudo ./07-quarantine-restore.sh   # 隔离→还原，权限/mtime 精确
+sudo ./08-rollback-60s.sh          # 60s 确认与超时回滚
+sudo ./11-docker-forward.sh        # 容器端口治理
+sudo ./12-reboot-reconcile.sh      # 删表（等价重启）后能否自愈
+```
+
+---
+
+## 安全说明
+
+- 管理面 `secops-web` 以非 root 用户 `secops` 运行，只监听 `127.0.0.1:8443`，远程访问走 SSH 隧道。
+- 会话 Cookie 为 HttpOnly + SameSite=Strict，写操作另带 CSRF 令牌；密码只存 PBKDF2-HMAC-SHA256 哈希。
+- AI / 情报源 key 走数据目录（0600）或环境变量，不回显明文，审计只记主机名 / 协议 / 模型。
+- 二进制无网络监听端口（root 守护进程），对外只暴露 unix socket，仅认 uid。
+
+---
+
+## 贡献与许可
+
+欢迎提交 Issue 与 PR。请先读 [secops/README.md](secops/README.md) 的「已实现 / 未实现」清单，
+了解当前边界后再动手。
+
+本项目基于 **Apache License 2.0** 开源，见 [LICENSE](LICENSE)。第三方组件与数据源遵守各自许可：
+DB-IP（CC BY 4.0）、Spamhaus / abuse.ch / AbuseIPDB（见 `etc/config.json` 中 `intel.feeds` 的许可说明，
+启用前请按各源要求注册并署名）。

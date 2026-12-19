@@ -24,12 +24,12 @@ func TestWhitelistContains(t *testing.T) {
 		ip   string
 		want bool
 	}{
-		{"127.0.0.1", true},          // 旧版 allow
-		{"192.168.20.55", true},      // 新版 allow_entries CIDR
-		{"192.168.20.1", true},       // 网段边界
-		{"192.168.19.1", false},      // 网段外
-		{"10.0.0.1", false},          // 不在任何 CIDR
-		{"not-an-ip", false},         // 非法 IP
+		{"127.0.0.1", true},     // 旧版 allow
+		{"192.168.20.55", true}, // 新版 allow_entries CIDR
+		{"192.168.20.1", true},  // 网段边界
+		{"192.168.19.1", false}, // 网段外
+		{"10.0.0.1", false},     // 不在任何 CIDR
+		{"not-an-ip", false},    // 非法 IP
 	}
 	for _, c := range cases {
 		if got := wl.Contains(c.ip); got != c.want {

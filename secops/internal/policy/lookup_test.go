@@ -15,7 +15,7 @@ func TestMatchIP(t *testing.T) {
 		},
 	}
 	spec := Spec{
-		Allow: []string{"10.0.0.0/8"},
+		Allow:      []string{"10.0.0.0/8"},
 		ManualDeny: []string{"192.168.0.0/16"},
 		AllowEntries: []SourceEntry{
 			{CIDRs: []string{"172.16.0.0/12"}},

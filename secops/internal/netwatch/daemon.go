@@ -25,17 +25,17 @@ import (
 
 // settings 是 daemon 每轮实际使用的参数（从 config.NetWatch 归一化而来）。
 type settings struct {
-	Source      string
-	NftLogPath  string
+	Source        string
+	NftLogPath    string
 	ConntrackPath string
-	Poll        time.Duration
-	Window      time.Duration
-	MinPorts    int
-	MinConns    int
-	Proto       string
-	Cooldown    time.Duration
-	RDNS        bool
-	ReadGzip    bool
+	Poll          time.Duration
+	Window        time.Duration
+	MinPorts      int
+	MinConns      int
+	Proto         string
+	Cooldown      time.Duration
+	RDNS          bool
+	ReadGzip      bool
 }
 
 func settingsFrom(cfg *config.Config) settings {
@@ -89,13 +89,13 @@ type daemon struct {
 	source   Source
 	verifier *rdns.Verifier
 
-	events *EventStore
-	ignore *scanwatch.IgnoreList
+	events    *EventStore
+	ignore    *scanwatch.IgnoreList
 	whitelist *scanwatch.Whitelist
 
-	samples  int64
-	unparsed int64
-	srcSamples   map[string]int64
+	samples     int64
+	unparsed    int64
+	srcSamples  map[string]int64
 	srcUnparsed map[string]int64
 
 	lastCheckpoint time.Time
@@ -106,8 +106,8 @@ type daemon struct {
 func Watch(cfg *config.Config, p config.Paths, lg *audit.Log, stop <-chan struct{}) {
 	d := &daemon{
 		cfg: cfg, p: p, lg: lg,
-		srcSamples:   map[string]int64{},
-		srcUnparsed:  map[string]int64{},
+		srcSamples:  map[string]int64{},
+		srcUnparsed: map[string]int64{},
 	}
 	d.events, _ = LoadEventStore(EventStorePath(p.StateDir))
 	if d.events == nil {

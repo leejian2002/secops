@@ -69,9 +69,9 @@ var (
 	// 与 nestedQuant/nestedQuant2 同构，但用捕获组保留分组本身，用于机械消除外层量词。
 	nestedQuantRepair  = regexp.MustCompile(`(\([^()]{0,256}[*+][^()]{0,256}\))\s*[*+?]`)
 	nestedQuant2Repair = regexp.MustCompile(`(\([^()]*\([^()]{0,128}[*+][^()]{0,128}\)[^()]*\))\s*[*+?]`)
-	altQuant     = regexp.MustCompile(`\([^()]{0,256}\|[^()]{0,256}\)\s*[*+]`)
-	backrefRe    = regexp.MustCompile(`\\[1-9]`)
-	literalRun   = regexp.MustCompile(`[A-Za-z0-9_./:=@-]{4,}`)
+	altQuant           = regexp.MustCompile(`\([^()]{0,256}\|[^()]{0,256}\)\s*[*+]`)
+	backrefRe          = regexp.MustCompile(`\\[1-9]`)
+	literalRun         = regexp.MustCompile(`[A-Za-z0-9_./:=@-]{4,}`)
 )
 
 // Parse 严格解析模型输出。
@@ -79,6 +79,7 @@ var (
 // 容错范围（均为机械操作，不猜测意图）：
 //   - 自动提取 JSON：剥离 Markdown 代码块（```json ... ```）和前后解释文字，定位首个 {；
 //   - 截断修复：max_tokens 不足导致输出截断时，机械关闭未结束的字符串与括号后重试。
+//
 // 未知字段、危险正则、多余内容仍严格拒绝。
 func Parse(raw string) (Draft, error) {
 	var d Draft

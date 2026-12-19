@@ -160,9 +160,9 @@ func parseConntrackLine(line string) (Conn, bool) {
 //
 // 复用 scanwatch.Tailer 的增量读取与轮转处理能力，支持 gzip 压缩历史段。
 type nftLogSource struct {
-	tailer  *scanwatch.Tailer
-	gzip    bool
-	parsed  int64
+	tailer   *scanwatch.Tailer
+	gzip     bool
+	parsed   int64
 	unparsed int64
 }
 

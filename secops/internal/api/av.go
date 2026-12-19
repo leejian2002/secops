@@ -687,9 +687,9 @@ func (s *Server) handleAVLMDStatus(w http.ResponseWriter, r *http.Request) {
 
 // avHistoryView 是扫描执行历史的返回结构。
 type avHistoryView struct {
-	Total int                 `json:"total"`
-	Limit int                 `json:"limit"`
-	Days  int                 `json:"days"`
+	Total int                   `json:"total"`
+	Limit int                   `json:"limit"`
+	Days  int                   `json:"days"`
 	Items []av.ScanHistoryEntry `json:"items"`
 }
 

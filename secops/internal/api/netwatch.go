@@ -46,11 +46,11 @@ type netWatchView struct {
 	StatusPath  string `json:"status_path"`
 	EventsPath  string `json:"events_path"`
 
-	Status      *netwatch.Status     `json:"status"`
-	StatusError string               `json:"status_error,omitempty"`
-	Events      []netWatchEventView  `json:"events"`
-	Total       int                  `json:"total_detected"`
-	Ignored     []string             `json:"ignored"`
+	Status      *netwatch.Status    `json:"status"`
+	StatusError string              `json:"status_error,omitempty"`
+	Events      []netWatchEventView `json:"events"`
+	Total       int                 `json:"total_detected"`
+	Ignored     []string            `json:"ignored"`
 
 	AlertChannels []string `json:"alert_channels"`
 	Warnings      []string `json:"warnings,omitempty"`

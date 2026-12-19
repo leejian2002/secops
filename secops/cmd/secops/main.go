@@ -25,18 +25,18 @@ import (
 	"secops/internal/intel"
 	"secops/internal/llm"
 	"secops/internal/netutil"
+	"secops/internal/netwatch"
 	"secops/internal/policy"
 	"secops/internal/reconcile"
 	"secops/internal/report"
-	"secops/internal/rulefactory"
 	"secops/internal/rollback"
+	"secops/internal/rulefactory"
 	"secops/internal/scanwatch"
-	"secops/internal/netwatch"
 	"secops/internal/store"
 	"secops/internal/suggest"
 )
 
-const version = "0.1.0-skeleton"
+const version = "1.0.0"
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -104,7 +104,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `secops — Linux 服务器开源安全软件（骨架版 0.1.0）
+	fmt.Fprint(os.Stderr, `secops — Linux 服务器开源安全软件（v1.0.0）
 
 用法: secops <命令> [参数]
 
@@ -175,9 +175,9 @@ func usage() {
 // ---------- 装配 ----------
 
 type base struct {
-	cfg      *config.Config
-	p        config.Paths
-	lg       *audit.Log
+	cfg       *config.Config
+	p         config.Paths
+	lg        *audit.Log
 	llmClient *llm.Client
 }
 

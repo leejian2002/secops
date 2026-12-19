@@ -104,12 +104,12 @@ func (s *EventStore) Save(path string) error {
 
 // SourceStatus 是单个数据源的读取进度。
 type SourceStatus struct {
-	Name        string    `json:"name"`
-	Offset      int64     `json:"offset,omitempty"`
-	LastReadAt  time.Time `json:"last_read_at,omitempty"`
-	Samples     int64     `json:"samples"`
-	Unparsed    int64     `json:"unparsed,omitempty"`
-	LastError   string    `json:"last_error,omitempty"`
+	Name       string    `json:"name"`
+	Offset     int64     `json:"offset,omitempty"`
+	LastReadAt time.Time `json:"last_read_at,omitempty"`
+	Samples    int64     `json:"samples"`
+	Unparsed   int64     `json:"unparsed,omitempty"`
+	LastError  string    `json:"last_error,omitempty"`
 }
 
 // Status 是 daemon 的运行态快照，供 CLI `netwatch status` 与管理台读取。

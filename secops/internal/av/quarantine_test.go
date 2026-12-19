@@ -3,6 +3,7 @@ package av
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -30,6 +31,11 @@ func TestDecideProtectsSystemPaths(t *testing.T) {
 }
 
 func TestQuarantineRoundTrip(t *testing.T) {
+	// Windows 权限位语义与 Unix 不同：0o000 会被报告为只读掩码，0o640 无法精确还原，
+	// 这些断言仅在 Unix 下有效。
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 权限位语义不同，跳过精确权限断言")
+	}
 	dir := t.TempDir()
 	q := Quarantine{Dir: dir}
 	src := filepath.Join(dir, "evil.bin")

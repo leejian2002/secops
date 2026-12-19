@@ -166,10 +166,10 @@ func RunDaily(cfg *config.Config, paths config.Paths, lg *audit.Log, llmClient *
 		logContent := joinLines(result.Remaining)
 		for _, src := range cfg.AI.LogSources {
 			rec, genErr := Generate(nil, opt, Input{
-				LogSource: src.Name,
-				LogPath:   src.LogPath,
-				Hint:      src.Hint,
-				Log:       []byte(logContent),
+				LogSource:     src.Name,
+				LogPath:       src.LogPath,
+				Hint:          src.Hint,
+				Log:           []byte(logContent),
 				DryRunLogPath: src.LogPath,
 			})
 			if genErr != nil {

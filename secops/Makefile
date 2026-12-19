@@ -1,7 +1,7 @@
 GO ?= go
 BIN := secops
 OUT := bin
-VERSION := 0.1.0-skeleton
+VERSION := 1.0.0
 
 .PHONY: all build test vet fmt tidy check arm64 dist install uninstall clean
 

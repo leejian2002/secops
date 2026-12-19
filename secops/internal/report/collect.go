@@ -149,7 +149,7 @@ type IntelStat struct {
 //     scanwatch.detect / av.scan / av.detect / intel.sync 动作。
 type SecStat struct {
 	// 拦截（fail2ban 封禁）
-	Bans   int    `json:"bans"`   // 窗口内封禁事件次数
+	Bans   int    `json:"bans"`    // 窗口内封禁事件次数
 	BanIPs int    `json:"ban_ips"` // 窗口内被封禁的去重 IP 数
 	BanErr string `json:"ban_err,omitempty"`
 

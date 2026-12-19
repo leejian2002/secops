@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -125,8 +126,10 @@ var protectedPrefixes = []string{
 }
 
 // IsProtectedPath 判断是否属于"永不自删"的路径。
+// 用 path.Clean（始终以 / 分隔）而非 filepath.Clean：这些是 Unix 系统路径，
+// filepath.Clean 在 Windows 会转成反斜杠导致前缀匹配失效。
 func IsProtectedPath(p string) bool {
-	clean := filepath.Clean(p)
+	clean := path.Clean(p)
 	for _, pre := range protectedPrefixes {
 		if strings.HasPrefix(clean+"/", pre) {
 			return true

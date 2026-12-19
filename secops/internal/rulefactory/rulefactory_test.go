@@ -911,4 +911,3 @@ func TestPromoteExpiredSkipsNotYetDue(t *testing.T) {
 		t.Fatalf("影子期未到期时 LiveAt 应为空，实际 %v", got.LiveAt)
 	}
 }
-

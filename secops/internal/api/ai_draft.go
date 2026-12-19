@@ -486,10 +486,10 @@ func (s *Server) handleAISchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{
-		"enabled":    false,
-		"daily_at":   s.Cfg.AI.DailyAt,
-		"last_run":   "",
-		"next_run":   "",
+		"enabled":     false,
+		"daily_at":    s.Cfg.AI.DailyAt,
+		"last_run":    "",
+		"next_run":    "",
 		"log_sources": len(s.Cfg.AI.LogSources),
 	}
 	spec, err := scansched.Parse(s.Cfg.AI.DailyAt)

@@ -1,0 +1,34 @@
+# 构建产物与二进制
+secops/bin/
+secops/secops-linux-*
+secops/secops/
+secops/dist/
+dist/
+*.exe
+
+# 编辑器 / 工具目录
+.trae/
+.superpowers/
+.screenshots/
+
+# 本地调试脚本（开发期临时产物，不随开源发布）
+add_user.py
+check_*.sh
+debug_*.sh
+deploy_*_binary.sh
+deploy_binary.sh
+find_binary*.sh
+gen_hash.py
+recover*.sh
+restart_web.sh
+test_detail_api.sh
+
+# 系统与日志
+*.log
+*.pid
+.DS_Store
+Thumbs.db
+
+# 本地环境
+.env
+*.local
