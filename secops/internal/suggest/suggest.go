@@ -559,6 +559,54 @@ func AcceptAndApply(cfg *config.Config, paths config.Paths, lg *audit.Log, id st
 	return res, newOv, nil
 }
 
+// UnblockAndApply 解封一条已接受的封禁端口建议：从 overlay 移除该建议产生的 deny_port 条目，
+// 重新编译应用（进入确认窗口），并把建议状态改回 open（重新待确认）。
+//
+// 只移除 overlay 中由该建议写入的条目（Note 匹配），人的 fw.json 永不被改写；
+// 若该端口同时被 fw.json 封禁，解封后仍会封禁，需人自行处理 fw.json。
+func UnblockAndApply(cfg *config.Config, paths config.Paths, lg *audit.Log, id, actor string) (policy.ApplyResult, policy.Overlay, error) {
+    var res policy.ApplyResult
+    var ov policy.Overlay
+
+    store, err := LoadStore(Path(paths.StateDir))
+    if err != nil {
+        return res, ov, err
+    }
+    it, ok := Find(store, id)
+    if !ok {
+        return res, ov, fmt.Errorf("建议 %q 不存在", id)
+    }
+    if it.Status != StatusAccepted {
+        return res, ov, fmt.Errorf("建议未处于已封禁状态（当前 %s），无法解封", it.Status)
+    }
+    if it.Action.Type != ActionDenyPort {
+        return res, ov, fmt.Errorf("该建议动作是 %s，不是封禁端口，无需解封", it.Action.Type)
+    }
+
+    note := "接受建议 " + it.ID
+    res, ov, err = ApplyOverlayChange(cfg, paths, lg, actor, "suggestion:unblock "+id,
+        func(next *policy.Overlay) error {
+            kept := make([]policy.PortDenySpec, 0, len(next.DenyPorts))
+            for _, d := range next.DenyPorts {
+                if d.Note == note {
+                    continue
+                }
+                kept = append(kept, d)
+            }
+            next.DenyPorts = kept
+            return nil
+        })
+    if err != nil {
+        return res, ov, err
+    }
+    // 解封后改回 open：端口若仍暴露，下次扫描会再次提示，由人重新决定
+    if store, err = MarkDecision(store, id, StatusOpen, ""); err != nil {
+        return res, ov, err
+    }
+    _ = SaveStore(Path(paths.StateDir), store)
+    return res, ov, nil
+}
+
 // CanDrop 判断某个网桥是否真的可以判定为"已失效"（导出以便 CLI/API 在 dry-run 前也能校验）。
 // docker 不可达时一律拒绝（宁可留一条不命中的规则，也不要错误删掉活网桥）。
 func CanDrop(info docker.Info, iface string) error {

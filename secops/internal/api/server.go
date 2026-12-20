@@ -170,6 +170,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/suggestions/scan", s.auth(s.handleSuggestScan))
 	mux.HandleFunc("/api/v1/suggestions/accept", s.auth(s.handleSuggestAccept))
 	mux.HandleFunc("/api/v1/suggestions/dismiss", s.auth(s.handleSuggestDismiss))
+mux.HandleFunc("/api/v1/suggestions/unblock", s.auth(s.handleSuggestUnblock))
 	mux.HandleFunc("/api/v1/docker/networks", s.auth(s.handleDockerView))
 	mux.HandleFunc("/api/v1/docker/prune", s.auth(s.handleDockerPrune))
 	mux.HandleFunc("/api/v1/docker/attach", s.auth(s.handleDockerAttach))

@@ -1303,10 +1303,12 @@ async function loadSuggestions() {
   const r = await api('/api/v1/suggestions');
   const box = $('suggestions');
   box.textContent = '';
-  $('sugcount').textContent = r.open ? '待确认 ' + r.open + ' 条' : '无待确认';
-  const items = (r.items || []).filter(i => i.status === 'open');
-  if (!items.length) { box.textContent = '未发现新的容器暴露面'; return; }
-  for (const it of items) {
+  const all = r.items || [];
+  const open = all.filter(i => i.status === 'open');
+  const blocked = all.filter(i => i.status === 'accepted' && i.action && i.action.type === 'deny_port');
+  $('sugcount').textContent = open.length ? '待确认 ' + open.length + ' 条' : '无待确认';
+  if (!open.length && !blocked.length) { box.textContent = '未发现新的容器暴露面'; return; }
+  const renderItem = function (it, isBlocked) {
     const div = document.createElement('div');
     div.className = 'sugitem';
     const head = document.createElement('div');
@@ -1315,14 +1317,28 @@ async function loadSuggestions() {
     t.textContent = it.title;
     const sev = document.createElement('span');
     sev.className = 'sugsev ' + (it.severity || '');
-    sev.textContent = it.severity || '-';
+    sev.textContent = isBlocked ? '已封禁' : (it.severity || '-');
     head.appendChild(t); head.appendChild(sev);
     const d = document.createElement('div');
     d.className = 'sugdetail';
     d.textContent = it.detail;
     const row = document.createElement('div');
     row.className = 'sugops';
-    if (it.action && it.action.type !== 'manual') {
+    if (isBlocked) {
+      const b = document.createElement('button');
+      b.className = 'primary';
+      b.textContent = '解封';
+      b.onclick = async () => {
+        if (!confirm('解封将移除该端口的封禁规则并应用，60 秒内未确认将自动回滚。继续？')) return;
+        try {
+          const res = await api('/api/v1/suggestions/unblock', { method: 'POST', json: true,
+            body: JSON.stringify({ id: it.id }) });
+          $('out').textContent = '已解封建议 ' + it.id + '，令牌 ' + (res.pending ? res.pending.token : '(无确认窗口)');
+          await loadStatus(); await loadSuggestions();
+        } catch (e) { alert('解封失败: ' + e.message); }
+      };
+      row.appendChild(b);
+    } else if (it.action && it.action.type !== 'manual') {
       const b = document.createElement('button');
       b.className = 'primary';
       b.textContent = it.action.type === 'deny_port' ? '接受：封禁该端口' :
@@ -1345,16 +1361,20 @@ async function loadSuggestions() {
         : '需人工处理：CNI 设备请在 k8s 侧配 NetworkPolicy';
       row.appendChild(span);
     }
-    const dis = document.createElement('button');
-    dis.textContent = '忽略';
-    dis.onclick = async () => {
-      try { await api('/api/v1/suggestions/dismiss', { method: 'POST', json: true,
-        body: JSON.stringify({ id: it.id }) }); await loadSuggestions(); } catch (e) { alert(e.message); }
-    };
-    row.appendChild(dis);
+    if (!isBlocked) {
+      const dis = document.createElement('button');
+      dis.textContent = '忽略';
+      dis.onclick = async () => {
+        try { await api('/api/v1/suggestions/dismiss', { method: 'POST', json: true,
+          body: JSON.stringify({ id: it.id }) }); await loadSuggestions(); } catch (e) { alert(e.message); }
+      };
+      row.appendChild(dis);
+    }
     div.appendChild(head); div.appendChild(d); div.appendChild(row);
     box.appendChild(div);
-  }
+  };
+  for (const it of open) renderItem(it, false);
+  for (const it of blocked) renderItem(it, true);
 }
 
 async function loadDocker() {
@@ -5705,7 +5725,10 @@ function renderScanWatchEvents(r) {
     const wl = document.createElement('button');
     wl.textContent = '加白名单';
     wl.onclick = function () { policyEntry('allow', [ev.ip], []); };
-    acts.appendChild(ig); acts.appendChild(wl);
+    const bl = document.createElement('button');
+    bl.textContent = '加黑名单';
+    bl.onclick = function () { policyEntry('deny', [ev.ip], []); };
+    acts.appendChild(ig); acts.appendChild(wl); acts.appendChild(bl);
     row.appendChild(main); row.appendChild(acts);
     box.appendChild(row);
   });
@@ -5841,7 +5864,7 @@ function renderNetWatchEvents(r) {
     const when = ev.detected_at ? new Date(ev.detected_at).toLocaleString() : '';
     const procTxt = (ev.procs && ev.procs.length)
       ? ' · 进程 ' + ev.procs.map(function (p) { return p.name + '(pid ' + p.pid + ')'; }).join(',')
-      : '';
+      : ' · 本机无进程（端口无服务）';
     span.textContent = when + ' · ' + ev.proto + ' · 连接 ' + ev.total_conns +
       ' · 端口 ' + ev.distinct_ports + ' · 目标 ' + ev.distinct_targets +
       ' · 跨度 ' + ev.port_span + ' · rDNS ' + (ev.trust || '未开启') +
@@ -5855,7 +5878,10 @@ function renderNetWatchEvents(r) {
     const wl = document.createElement('button');
     wl.textContent = '加白名单';
     wl.onclick = function () { policyEntry('allow', [ev.ip], []); };
-    acts.appendChild(ig); acts.appendChild(wl);
+    const bl = document.createElement('button');
+    bl.textContent = '加黑名单';
+    bl.onclick = function () { policyEntry('deny', [ev.ip], []); };
+    acts.appendChild(ig); acts.appendChild(wl); acts.appendChild(bl);
     row.appendChild(main); row.appendChild(acts);
     box.appendChild(row);
   });

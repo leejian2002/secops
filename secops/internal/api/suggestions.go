@@ -129,3 +129,41 @@ func (s *Server) handleSuggestDismiss(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
+
+// handleSuggestUnblock 解封一条已接受的封禁端口建议：移除 overlay 中的端口封禁并重新应用。
+func (s *Server) handleSuggestUnblock(w http.ResponseWriter, r *http.Request) {
+    if r.Method != http.MethodPost {
+        writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+        return
+    }
+    var req acceptReq
+    if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&req); err != nil {
+        writeErr(w, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+        return
+    }
+    if req.ID == "" {
+        writeErr(w, http.StatusBadRequest, "缺少建议 id")
+        return
+    }
+    res, ov, err := suggest.UnblockAndApply(s.Cfg, s.Paths, s.Log, req.ID, "web")
+    if err != nil {
+        code := http.StatusBadRequest
+        switch {
+        case errors.Is(err, suggest.ErrManual):
+            code = http.StatusUnprocessableEntity
+        case strings.Contains(err.Error(), "不存在"):
+            code = http.StatusNotFound
+        case strings.Contains(err.Error(), "已处理") || strings.Contains(err.Error(), "无法解封") || strings.Contains(err.Error(), "不是封禁"):
+            code = http.StatusConflict
+        case strings.Contains(err.Error(), "应用失败"):
+            code = http.StatusConflict
+        }
+        writeErr(w, code, err.Error())
+        return
+    }
+    writeJSON(w, http.StatusOK, map[string]any{
+        "unblocked": true,
+        "pending":   res.Pending,
+        "overlay":   ov,
+    })
+}
