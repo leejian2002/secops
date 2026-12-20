@@ -5736,10 +5736,10 @@ function renderScanWatchEvents(r) {
     ig.onclick = function () { scanWatchIgnore(ev.ip, !ev.ignored); };
     const wl = document.createElement('button');
     wl.textContent = '加白名单';
-    wl.onclick = function () { policyEntry('allow', [ev.ip], []); };
+    wl.onclick = async () => { if (await policyEntry('allow', [ev.ip], [])) await loadScanWatch(); };
     const bl = document.createElement('button');
     bl.textContent = '加黑名单';
-    bl.onclick = function () { policyEntry('deny', [ev.ip], []); };
+    bl.onclick = async () => { if (await policyEntry('deny', [ev.ip], [])) await loadScanWatch(); };
     acts.appendChild(ig); acts.appendChild(wl); acts.appendChild(bl);
     row.appendChild(main); row.appendChild(acts);
     box.appendChild(row);
@@ -5889,10 +5889,10 @@ function renderNetWatchEvents(r) {
     ig.onclick = function () { netWatchIgnore(ev.ip, !ev.ignored); };
     const wl = document.createElement('button');
     wl.textContent = '加白名单';
-    wl.onclick = function () { policyEntry('allow', [ev.ip], []); };
+    wl.onclick = async () => { if (await policyEntry('allow', [ev.ip], [])) await loadNetWatch(); };
     const bl = document.createElement('button');
     bl.textContent = '加黑名单';
-    bl.onclick = function () { policyEntry('deny', [ev.ip], []); };
+    bl.onclick = async () => { if (await policyEntry('deny', [ev.ip], [])) await loadNetWatch(); };
     acts.appendChild(ig); acts.appendChild(wl); acts.appendChild(bl);
     row.appendChild(main); row.appendChild(acts);
     box.appendChild(row);
