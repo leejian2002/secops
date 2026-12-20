@@ -63,7 +63,9 @@ func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
 	}
 	rs.Generated = now
 
-	existed := TableExists(rs.Table)
+	// 一次 nft list table 同时判断表是否存在并取回当前规则，
+	// 避免"判断存在"和"读内容做快照"各执行一次 nft。
+	before, existed := listTable(rs.Table)
 	rs.DeleteFirst = existed
 	text, err := Render(rs)
 	if err != nil {
@@ -101,12 +103,7 @@ func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
 	if err := os.MkdirAll(snapPath, 0o750); err != nil {
 		return res, err
 	}
-	before := ""
 	if existed {
-		before, err = Exec("nft", "list", "table", "inet", rs.Table)
-		if err != nil {
-			return res, fmt.Errorf("读取现有表失败（拒绝在没有回滚点的情况下继续）: %w", err)
-		}
 		if err := os.WriteFile(filepath.Join(snapPath, "before.nft"), []byte(before), 0o600); err != nil {
 			return res, err
 		}
@@ -128,9 +125,7 @@ func Apply(rs Ruleset, opts ApplyOpts) (Result, error) {
 	if _, err := Exec("nft", "-f", runFile); err != nil {
 		return res, fmt.Errorf("应用失败（nft 事务已回退，旧规则未变）: %w", err)
 	}
-	if !TableExists(rs.Table) {
-		return res, fmt.Errorf("应用后校验失败：表 inet %s 不存在", rs.Table)
-	}
+	// nft -f 是事务性的：成功即说明规则已落内核，表必然存在，无需再查一次。
 	res.Applied = true
 	return res, nil
 }

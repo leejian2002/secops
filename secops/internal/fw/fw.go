@@ -197,6 +197,16 @@ func TableExists(table string) bool {
 	return err == nil && strings.Contains(out, "table inet "+table)
 }
 
+// listTable 读取表当前内容，同时返回表是否存在。
+// 合并"判断存在"与"取回规则"两步，避免 Apply 里为这两目的各执行一次 nft。
+func listTable(table string) (string, bool) {
+	out, err := Exec("nft", "list", "table", "inet", table)
+	if err != nil {
+		return "", false
+	}
+	return out, strings.Contains(out, "table inet "+table)
+}
+
 // Counter 读取某条规则的命中计数（用于"规则到底有没有生效"的可观测性）。
 type Counter struct {
 	Set     string `json:"set"`
