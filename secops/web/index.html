@@ -1169,7 +1169,11 @@ async function api(path, opts) {
   let body;
   try { body = JSON.parse(text); } catch (e) { body = { raw: text }; }
   if (res.status === 401) { location.href = '/login'; throw new Error('会话已过期，请重新登录'); }
-  if (!res.ok) throw new Error((body && body.error) || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const err = new Error((body && body.error) || ('HTTP ' + res.status));
+    err.status = res.status;
+    throw err;
+  }
   return body;
 }
 
@@ -1552,20 +1556,28 @@ async function policyEntry(list, add, remove) {
   const label = list === 'allow' ? '白名单' : (list === 'deny' ? '黑名单' : 'geo 集合');
   if (!confirm(policyConfirmText((add && add.length ? '添加' : '移除') + label))) return false;
   const msgId = list === 'geo' ? 'geo-msg' : policyMsgId(list);
+  let r;
   try {
-    const r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
+    r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
       body: JSON.stringify({ list, add: add || [], remove: remove || [], apply: true }) });
-    showPolicyResult(r);
-    renderPending(r.pending || null);
-    await loadPolicy(); await loadStatus();
-    const desc = ((add && add.length) ? add : (remove || [])).join(', ');
-    setMsg(msgId, (add && add.length ? '已添加：' : '已移除：') + desc + '。' +
-      (r.pending ? '已应用，需在确认窗口内点上方「确认生效」。' : '已保存。'), 'ok');
-    return true;
   } catch (e) {
+    // 已有未确认变更时后端会拒绝（409）：不是失败，提示先确认/回滚，并刷新顶部待确认框。
+    if (e.status === 409) {
+      setMsg(msgId, '已有待确认变更，先在「待确认变更」里确认或回滚，再进行新操作。', 'warn');
+      await loadStatus().catch(function () {});
+      return false;
+    }
     setMsg(msgId, '操作失败：' + e.message, 'bad');
     return false;
   }
+  showPolicyResult(r);
+  renderPending(r.pending || null);
+  // 列表与状态并行刷新，减少等待。
+  await Promise.all([loadPolicy(), loadStatus()]).catch(function () {});
+  const desc = ((add && add.length) ? add : (remove || [])).join(', ');
+  setMsg(msgId, (add && add.length ? '已添加：' : '已移除：') + desc + '。' +
+    (r.pending ? '已应用，需在确认窗口内点上方「确认生效」。' : '已保存。'), 'ok');
+  return true;
 }
 
 // ---------- 待确认变更：倒计时 + 确认/回滚（策略卡顶部） ----------
@@ -6086,6 +6098,7 @@ $('pol-confirm').onclick = async () => {
   if (!p) { await loadPolicy(); return; }
   try {
     await api('/api/v1/fw/confirm', { method: 'POST', json: true, body: JSON.stringify({ token: p.token }) });
+    renderPending(null);
     await loadPolicy(); await loadStatus();
     setMsg('planmsg', '已确认生效：内核规则与策略文件都已保留。', 'ok');
   } catch (e) { alert('确认失败：' + e.message); }
@@ -6097,6 +6110,7 @@ $('pol-rollback').onclick = async () => {
   if (!confirm('立即回滚到变更前快照？内核与策略文件都会恢复。')) return;
   try {
     await api('/api/v1/fw/rollback', { method: 'POST', json: true, body: JSON.stringify({ snapshot_id: p.snapshot_id }) });
+    renderPending(null);
     await loadPolicy(); await loadStatus();
     setMsg('planmsg', '已回滚到变更前。', 'ok');
   } catch (e) { alert('回滚失败：' + e.message); }
@@ -6122,6 +6136,7 @@ $('confirm').onclick = async () => {
   const p = await api('/api/v1/status');
   if (!p.pending) return;
   try { await api('/api/v1/fw/confirm', { method: 'POST', json: true, body: JSON.stringify({ token: p.pending.token }) });
+    renderPending(null);
     await loadStatus(); await loadPolicy(); } catch (e) { alert(e.message); }
 };
 
@@ -6130,6 +6145,7 @@ $('rollback').onclick = async () => {
   if (!p.pending) return;
   if (!confirm('立即回滚到变更前快照？')) return;
   try { await api('/api/v1/fw/rollback', { method: 'POST', json: true, body: JSON.stringify({ snapshot_id: p.pending.snapshot_id }) });
+    renderPending(null);
     await loadStatus(); await loadPolicy(); } catch (e) { alert(e.message); }
 };
 
