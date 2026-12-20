@@ -31,9 +31,11 @@ arm64:
 
 ## dist: 产出发布包（二进制 + 配置样例 + systemd/nft/fail2ban 模板 + web）
 dist: build arm64
+	rm -rf dist/secops-$(VERSION)
 	mkdir -p dist/secops-$(VERSION)
 	cp -r $(OUT) dist/secops-$(VERSION)/
-	cp -r etc deploy web README.md dist/secops-$(VERSION)/
+	chmod +x dist/secops-$(VERSION)/$(OUT)/$(BIN)-linux-amd64 dist/secops-$(VERSION)/$(OUT)/$(BIN)-linux-arm64
+	cp -r etc deploy web README.md LICENSE dist/secops-$(VERSION)/
 	cd dist && tar czf secops-$(VERSION)-linux-amd64.tar.gz secops-$(VERSION)
 	@echo "dist/secops-$(VERSION)-linux-amd64.tar.gz"
 

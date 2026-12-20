@@ -114,9 +114,11 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 # ---------- 1. 取二进制 ----------
+# 只查存在性，不查可执行位：发布包（尤其 Windows 打包）可能丢掉 x 位，
+# 找到后统一 chmod +x，避免"文件在却找不到"。
 pick_bin() {
 	for c in "$BASE/bin/secops-linux-$ARCH" "$BASE/secops-linux-$ARCH" "$BASE/bin/secops" "$BASE/secops"; do
-		if [ -f "$c" ] && [ -x "$c" ]; then echo "$c"; return 0; fi
+		if [ -f "$c" ]; then echo "$c"; return 0; fi
 	done
 	return 1
 }

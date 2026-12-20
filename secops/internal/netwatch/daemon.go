@@ -88,6 +88,7 @@ type daemon struct {
 	w        *Watcher
 	source   Source
 	verifier *rdns.Verifier
+	procs    *procResolver // 本机进程归属解析（/proc）
 
 	events    *EventStore
 	ignore    *scanwatch.IgnoreList
@@ -108,6 +109,7 @@ func Watch(cfg *config.Config, p config.Paths, lg *audit.Log, stop <-chan struct
 		cfg: cfg, p: p, lg: lg,
 		srcSamples:  map[string]int64{},
 		srcUnparsed: map[string]int64{},
+		procs:       NewProcResolver(0),
 	}
 	d.events, _ = LoadEventStore(EventStorePath(p.StateDir))
 	if d.events == nil {
@@ -234,6 +236,11 @@ func (d *daemon) pollOnce() {
 
 	var recs []Record
 	for _, c := range conns {
+		if c.Proc.PID == 0 {
+			if p, ok := d.procs.Resolve(c); ok {
+				c.Proc = p
+			}
+		}
 		for _, ev := range d.w.Add(c) {
 			if d.ignore.Contains(ev.IP) || d.whitelist.Contains(ev.IP) {
 				continue
@@ -292,6 +299,9 @@ func (d *daemon) auditDetect(rec Record) {
 		"window_start":     rec.WindowStart.Format(time.RFC3339),
 		"window_end":       rec.WindowEnd.Format(time.RFC3339),
 	}
+	if len(rec.Procs) > 0 {
+		detail["procs"] = rec.Procs
+	}
 	if rec.Trust != "" {
 		detail["trust"] = rec.Trust
 	}
@@ -334,19 +344,31 @@ func alertBody(host string, recs []Record) string {
 	fmt.Fprintf(&b, "- 本次检出: %d 个来源（同一 IP 在静默期内只报一次）\n", len(recs))
 	fmt.Fprintf(&b, "\n> 本告警只做通报：secops 没有写防火墙、也没有调用 fail2ban。\n")
 	fmt.Fprintf(&b, "> 确认误报可在管理台点「忽略」；要封禁请走白/黑名单的 60 秒确认流程。\n\n")
-	b.WriteString("| 时间 | 来源 IP | 协议 | 连接数 | 不同端口 | 目标数 | 端口跨度 | rDNS |\n")
-	b.WriteString("|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| 时间 | 来源 IP | 协议 | 连接数 | 不同端口 | 目标数 | 端口跨度 | 进程 | rDNS |\n")
+	b.WriteString("|---|---|---|---|---|---|---|---|---|\n")
 	for _, r := range recs {
 		trust := r.Trust
 		if trust == "" {
 			trust = "未开启"
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %d | %d | %d | %d | %s |\n",
+		fmt.Fprintf(&b, "| %s | %s | %s | %d | %d | %d | %d | %s | %s |\n",
 			r.WindowEnd.Format("01-02 15:04:05"), f2b.MaskIP(r.IP), r.Proto,
-			r.TotalConns, r.DistinctPorts, r.DistinctTargets, r.PortSpan, trust)
+			r.TotalConns, r.DistinctPorts, r.DistinctTargets, r.PortSpan, formatProcs(r.Procs), trust)
 	}
 	b.WriteString("\n---\n详情见审计 `netwatch.detect`（IP 已脱敏）与管理台「网络层扫描」。\n")
 	return b.String()
+}
+
+// formatProcs 把进程列表格式化成告警表格里的字符串。
+func formatProcs(procs []ProcInfo) string {
+	if len(procs) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(procs))
+	for _, p := range procs {
+		parts = append(parts, fmt.Sprintf("%s(%d)", p.Name, p.PID))
+	}
+	return strings.Join(parts, ",")
 }
 
 func (d *daemon) audit(action, target, result string, detail map[string]any) {

@@ -2010,6 +2010,7 @@ $('rptrefresh').onclick = () => withBusy($('rptrefresh'), '刷新中…', () => 
 // ---------- 配置入口：扫描计划 / 告警渠道 / GeoIP / 账号改密 ----------
 function setMsg(id, text, cls) {
   const el = $(id);
+  if (!el) return;
   el.textContent = text;
   el.className = 'msg' + (cls ? ' ' + cls : '');
 }
@@ -5838,10 +5839,13 @@ function renderNetWatchEvents(r) {
     const span = document.createElement('span');
     span.className = 'ready-text';
     const when = ev.detected_at ? new Date(ev.detected_at).toLocaleString() : '';
+    const procTxt = (ev.procs && ev.procs.length)
+      ? ' · 进程 ' + ev.procs.map(function (p) { return p.name + '(pid ' + p.pid + ')'; }).join(',')
+      : '';
     span.textContent = when + ' · ' + ev.proto + ' · 连接 ' + ev.total_conns +
       ' · 端口 ' + ev.distinct_ports + ' · 目标 ' + ev.distinct_targets +
       ' · 跨度 ' + ev.port_span + ' · rDNS ' + (ev.trust || '未开启') +
-      (ev.ignored ? ' · 已忽略' : '');
+      procTxt + (ev.ignored ? ' · 已忽略' : '');
     main.appendChild(b); main.appendChild(span);
     const acts = document.createElement('div');
     acts.style.cssText = 'display:flex;gap:6px;flex:none';

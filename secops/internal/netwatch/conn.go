@@ -29,6 +29,8 @@ type Conn struct {
 	Proto   string    `json:"proto"` // tcp / udp / icmp
 	State   string    `json:"state"` // conntrack 有；nft 日志可为空
 	At      time.Time `json:"at"`
+	// Proc 是本机持有该连接 socket 的进程（来自 /proc，可能为空）。
+	Proc ProcInfo `json:"proc,omitempty"`
 }
 
 // Source 是网络层数据源的抽象。每种采集器实现此接口。

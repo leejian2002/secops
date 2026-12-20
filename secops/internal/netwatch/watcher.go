@@ -54,12 +54,15 @@ type Event struct {
 	Proto           string    `json:"proto"`
 	Samples         int       `json:"samples,omitempty"`
 	Note            string    `json:"note,omitempty"`
+	// Procs 是该 IP 窗口内涉及的本机进程（去重，便于用户判断是否为正常业务）。
+	Procs []ProcInfo `json:"procs,omitempty"`
 }
 
 // ipState 是单个源 IP 在滑窗内的连接统计。
 type ipState struct {
 	ports   map[uint16]int      // 目标端口 → 连接次数
 	targets map[string]struct{} // 不同目标 IP
+	procs   map[string]ProcInfo // 进程名+PID → 进程（去重聚合）
 	conns   int
 	first   time.Time
 	last    time.Time
@@ -102,6 +105,7 @@ func (w *Watcher) Add(c Conn) []Event {
 		st = &ipState{
 			ports:   map[uint16]int{},
 			targets: map[string]struct{}{},
+			procs:   map[string]ProcInfo{},
 		}
 		w.perIP[c.SrcIP] = st
 	}
@@ -109,6 +113,9 @@ func (w *Watcher) Add(c Conn) []Event {
 	st.ports[c.DstPort]++
 	if c.DstIP != "" {
 		st.targets[c.DstIP] = struct{}{}
+	}
+	if c.Proc.PID != 0 {
+		st.procs[procKey(c.Proc)] = c.Proc
 	}
 	if st.first.IsZero() || c.At.Before(st.first) {
 		st.first = c.At
@@ -143,6 +150,7 @@ func (w *Watcher) Add(c Conn) []Event {
 			}
 			ev.PortSpan = portSpan(st.ports)
 			ev.Entropy = round3(portEntropy(st.ports))
+			ev.Procs = procsSlice(st.procs)
 			ev.Note = fmt.Sprintf("%d 次连接覆盖 %d 个不同端口（>%d），目标 %d 个（阈值连接 >%d、端口 >%d）",
 				st.conns, len(st.ports), w.cfg.MinPorts, len(st.targets), w.cfg.MinConns, w.cfg.MinPorts)
 			return []Event{ev}
@@ -239,6 +247,7 @@ type State struct {
 type ipRec struct {
 	Ports   map[uint16]int `json:"ports"`
 	Targets []string       `json:"targets"`
+	Procs   []ProcInfo     `json:"procs,omitempty"`
 	Conns   int            `json:"conns"`
 	First   time.Time      `json:"first"`
 	Last    time.Time      `json:"last"`
@@ -253,6 +262,7 @@ func (w *Watcher) Snapshot(now time.Time) State {
 		rec := ipRec{
 			Ports:   map[uint16]int{},
 			Targets: make([]string, 0, len(s.targets)),
+			Procs:   procsSlice(s.procs),
 			Conns:   s.conns,
 			First:   s.first,
 			Last:    s.last,
@@ -283,12 +293,16 @@ func (w *Watcher) Restore(st State, now time.Time) {
 		s := &ipState{
 			ports:   rec.Ports,
 			targets: map[string]struct{}{},
+			procs:   map[string]ProcInfo{},
 			conns:   rec.Conns,
 			first:   rec.First,
 			last:    rec.Last,
 		}
 		for _, t := range rec.Targets {
 			s.targets[t] = struct{}{}
+		}
+		for _, p := range rec.Procs {
+			s.procs[procKey(p)] = p
 		}
 		w.perIP[ip] = s
 	}
@@ -301,4 +315,22 @@ func (w *Watcher) Restore(st State, now time.Time) {
 
 func round3(f float64) float64 {
 	return math.Round(f*1000) / 1000
+}
+
+// procKey 生成进程去重键。
+func procKey(p ProcInfo) string {
+	return itoa(p.PID) + "|" + p.Name
+}
+
+// procsSlice 把去重后的进程映射转成按 PID 升序的切片。
+func procsSlice(m map[string]ProcInfo) []ProcInfo {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]ProcInfo, 0, len(m))
+	for _, p := range m {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out
 }
