@@ -50,8 +50,9 @@ type RunResult struct {
 	Catchup             bool       `json:"catchup"`
 }
 
-// Run 生成并（非 dry-run 时）投递一份报告。
-func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOptions) (RunResult, error) {
+// Run 生成并（非 dry-run 时）投递一份报告。ignoreIPs 是用户点过"忽略"的
+// 扫描源 IP，命中者不计入报告中的安全统计。
+func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOptions, ignoreIPs map[string]bool) (RunResult, error) {
 	start := time.Now()
 	res := RunResult{Kind: k}
 	if o.Now.IsZero() {
@@ -111,7 +112,7 @@ func Run(cfg *config.Config, paths config.Paths, lg *audit.Log, k Kind, o RunOpt
 		}
 	}
 
-	snap := Collect(cfg, paths, k, win, trig, sched.IncludeNames)
+	snap := Collect(cfg, paths, k, win, trig, sched.IncludeNames, ignoreIPs)
 	res.Snapshot = &snap
 	res.Subject = Subject(snap, sched)
 	eff := EffectiveRecipients(cfg, sched)
@@ -277,7 +278,7 @@ func listArchives(dir string, limit int) []ArchiveInfo {
 //
 // 刻意不做 cron 解析：三种格式（HH:MM / DOW HH:MM / DD HH:MM）已经覆盖运维诉求，
 // 语法越简单越不容易在凌晨三点出错。
-func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, every time.Duration, stop <-chan struct{}) {
+func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, every time.Duration, stop <-chan struct{}, ignoreLoader func() map[string]bool) {
 	if every <= 0 {
 		every = 30 * time.Second
 	}
@@ -310,9 +311,13 @@ func Watch(cfg *config.Config, paths config.Paths, lg *audit.Log, every time.Dur
 			if now.Before(trig) {
 				continue
 			}
+			var ignoreIPs map[string]bool
+			if ignoreLoader != nil {
+				ignoreIPs = ignoreLoader()
+			}
 			if _, err := Run(cfg, paths, lg, k, RunOptions{
 				Trigger: "schedule", TriggerAt: trig, Now: now,
-			}); err != nil {
+			}, ignoreIPs); err != nil {
 				fmt.Fprintf(os.Stderr, "报告 %s 生成失败: %v\n", k, err)
 			}
 		}

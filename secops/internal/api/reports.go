@@ -17,6 +17,7 @@ import (
 
 	"secops/internal/audit"
 	"secops/internal/report"
+	"secops/internal/scanwatch"
 )
 
 func (s *Server) handleReports(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +131,7 @@ func (s *Server) handleReportRun(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := report.Run(s.Cfg, s.Paths, s.Log, k, report.RunOptions{
 		DryRun: req.DryRun, Force: req.Force, Trigger: "web", TriggerAt: time.Now(),
-	})
+	}, scanwatch.LoadIgnoreIPSet(s.Paths.StateDir))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

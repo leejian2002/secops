@@ -177,14 +177,15 @@ type Finding struct {
 }
 
 // Collect 采集快照。includeNames=false 时不把容器名/网桥名带进快照。
-func Collect(cfg *config.Config, paths config.Paths, k Kind, w Window, now time.Time, includeNames bool) Snapshot {
+// ignoreIPs 是用户点过"忽略"的扫描源 IP，命中者不计入安全统计。
+func Collect(cfg *config.Config, paths config.Paths, k Kind, w Window, now time.Time, includeNames bool, ignoreIPs map[string]bool) Snapshot {
 	s := Snapshot{Kind: k, Window: w, Trigger: now.Truncate(time.Second), GeneratedAt: time.Now()}
 	s.Host = collectHost()
 	s.FW = collectFW(cfg, paths)
 	s.Policy = collectPolicy(cfg, paths)
 	s.Suggest = collectSuggest(cfg, paths, includeNames)
 	s.Docker = collectDocker(paths, includeNames)
-	s.Audit = collectAudit(paths, w, now, &s.SecStat)
+	s.Audit = collectAudit(paths, w, now, &s.SecStat, ignoreIPs)
 	// 拦截统计来自 fail2ban.log（封禁事件不写审计，必须从日志数）。
 	if total, ips, err := f2b.BansInWindow(cfg.F2B.LogPath, w.Start, w.End); err != nil {
 		s.SecStat.BanErr = err.Error()
@@ -434,7 +435,7 @@ func anonymize(in []string, prefix string) []string {
 	return out
 }
 
-func collectAudit(paths config.Paths, w Window, now time.Time, sec *SecStat) AuditStat {
+func collectAudit(paths config.Paths, w Window, now time.Time, sec *SecStat, ignoreIPs map[string]bool) AuditStat {
 	as := AuditStat{ByAction: map[string]int{}}
 	secScanIPs := map[string]struct{}{}
 	secCrawlerIPs := map[string]struct{}{}
@@ -505,8 +506,14 @@ func collectAudit(paths config.Paths, w Window, now time.Time, sec *SecStat) Aud
 		if e.Action == "scanwatch.detect" && e.Target != "" {
 			var det struct {
 				Kind string `json:"kind"`
+				IP   string `json:"ip"`
 			}
 			if json.Unmarshal([]byte(e.Detail), &det) == nil {
+				// 用户在扫描事件上点了"忽略"的 IP，不再计入日报/周报安全统计，
+				// 否则忽略后仍会在报告邮件里看到该 IP。
+				if det.IP != "" && ignoreIPs[det.IP] {
+					continue
+				}
 				if det.Kind == "rhythm" {
 					sec.CrawlerDetects++
 					secCrawlerIPs[e.Target] = struct{}{}

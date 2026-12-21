@@ -164,6 +164,20 @@ func (l *IgnoreList) Contains(ip string) bool {
 	return false
 }
 
+// LoadIgnoreIPSet 加载忽略名单并转成 IP 集合，供报告统计过滤使用。
+// 文件不存在或解析失败时返回 nil（不阻断报告生成）。
+func LoadIgnoreIPSet(stateDir string) map[string]bool {
+	l, err := LoadIgnoreList(IgnoreListPath(stateDir))
+	if err != nil || l == nil {
+		return nil
+	}
+	m := make(map[string]bool, len(l.IPs))
+	for _, ip := range l.IPs {
+		m[ip] = true
+	}
+	return m
+}
+
 // Set 添加/移除一个 IP，返回是否发生变化。
 func (l *IgnoreList) Set(ip string, on bool) bool {
 	if l.Contains(ip) == on {

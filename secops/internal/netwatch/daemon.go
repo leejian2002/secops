@@ -288,8 +288,10 @@ func (d *daemon) checkpoint() {
 }
 
 func (d *daemon) auditDetect(rec Record) {
+	// ip 保留原始 IP：target 已脱敏，日报统计需按原始 IP 匹配忽略名单。
 	detail := map[string]any{
 		"kind":             rec.Kind,
+		"ip":               rec.IP,
 		"total_conns":      rec.TotalConns,
 		"distinct_ports":   rec.DistinctPorts,
 		"distinct_targets": rec.DistinctTargets,

@@ -307,8 +307,11 @@ func (d *daemon) checkpoint() {
 }
 
 func (d *daemon) auditDetect(rec Record) {
+	// ip 保留原始 IP：target 已脱敏，日报/周报统计需按原始 IP 匹配忽略名单，
+	// 否则用户忽略某 IP 后仍会在报告里看到它。
 	detail := map[string]any{
 		"kind":         rec.Kind,
+		"ip":           rec.IP,
 		"total":        rec.Total,
 		"status_2xx":   rec.Status2xx,
 		"status_3xx":   rec.Status3xx,
