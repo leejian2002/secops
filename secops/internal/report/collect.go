@@ -469,11 +469,11 @@ func collectAudit(paths config.Paths, w Window, now time.Time, sec *SecStat, ign
 			continue
 		}
 		var e struct {
-			TS     string `json:"ts"`
-			Action string `json:"action"`
-			Result string `json:"result"`
-			Target string `json:"target"`
-			Detail string `json:"detail"`
+			TS     string         `json:"ts"`
+			Action string         `json:"action"`
+			Result string         `json:"result"`
+			Target string         `json:"target"`
+			Detail map[string]any `json:"detail"`
 		}
 		if json.Unmarshal([]byte(line), &e) != nil {
 			continue
@@ -503,24 +503,21 @@ func collectAudit(paths config.Paths, w Window, now time.Time, sec *SecStat, ign
 		}
 		// 安全工作统计：scanwatch.detect 按 detail.kind 区分可疑扫描(scan)与
 		// 恶意爬虫/节奏异常(rhythm)；target 字段是脱敏 IP，用于去重。
+		// detail.ip 保留原始 IP，用于匹配忽略名单。
 		if e.Action == "scanwatch.detect" && e.Target != "" {
-			var det struct {
-				Kind string `json:"kind"`
-				IP   string `json:"ip"`
+			kind, _ := e.Detail["kind"].(string)
+			ip, _ := e.Detail["ip"].(string)
+			// 用户在扫描事件上点了"忽略"的 IP，不再计入日报/周报安全统计，
+			// 否则忽略后仍会在报告邮件里看到该 IP。
+			if ip != "" && ignoreIPs[ip] {
+				continue
 			}
-			if json.Unmarshal([]byte(e.Detail), &det) == nil {
-				// 用户在扫描事件上点了"忽略"的 IP，不再计入日报/周报安全统计，
-				// 否则忽略后仍会在报告邮件里看到该 IP。
-				if det.IP != "" && ignoreIPs[det.IP] {
-					continue
-				}
-				if det.Kind == "rhythm" {
-					sec.CrawlerDetects++
-					secCrawlerIPs[e.Target] = struct{}{}
-				} else {
-					sec.ScanDetects++
-					secScanIPs[e.Target] = struct{}{}
-				}
+			if kind == "rhythm" {
+				sec.CrawlerDetects++
+				secCrawlerIPs[e.Target] = struct{}{}
+			} else {
+				sec.ScanDetects++
+				secScanIPs[e.Target] = struct{}{}
 			}
 		} else {
 			switch e.Action {
