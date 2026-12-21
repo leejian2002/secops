@@ -70,6 +70,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 提取版本号
+        id: ver
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
       - name: 下载构建产物
         uses: actions/download-artifact@v4
         with:
@@ -81,4 +85,48 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           files: dist/*.tar.gz
-          generate_release_notes: true
+          body: |
+            ## 核心能力
+            - **扫描隔离（AV）**：命中签名后隔离到独立目录，系统关键路径永不自删
+            - **情报封禁（Intel）**：订阅情报源，按 IP/域名封禁
+            - **fail2ban**：基于日志的自动封禁
+            - **GeoIP**：按地域限制访问
+            - **netwatch**：网络连接监控与治理
+            - **防火墙治理**：统一管理 iptables/nftables 规则
+            - **Web 管理台**：回环监听，支持 AI 规则工厂
+
+            ## 发布包
+            - `secops-${{ steps.ver.outputs.version }}-linux-amd64.tar.gz`：含 amd64 二进制、配置、部署脚本、Web 前端
+            - `secops-${{ steps.ver.outputs.version }}-linux-arm64.tar.gz`：含 arm64 二进制、配置、部署脚本、Web 前端
+
+            ## 部署
+            ```bash
+            tar xzf secops-${{ steps.ver.outputs.version }}-linux-amd64.tar.gz
+            cd secops-${{ steps.ver.outputs.version }}
+            sudo bash deploy/install.sh
+            ```
+
+            ## 启动
+            ```bash
+            sudo systemctl start secopsd secops-web
+            ```
+
+            ## 停止
+            ```bash
+            sudo systemctl stop secopsd secops-web
+            ```
+
+            ## 重启
+            ```bash
+            sudo systemctl restart secopsd secops-web
+            ```
+
+            ## 卸载
+            ```bash
+            cd secops-${{ steps.ver.outputs.version }}
+            sudo bash deploy/uninstall.sh          # 默认保留配置与数据
+            sudo bash deploy/uninstall.sh --purge  # 彻底删除配置、数据与系统用户
+            ```
+
+            ## 许可
+            Apache-2.0
