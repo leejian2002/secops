@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -348,15 +349,22 @@ func Apply(cfg *config.Config, paths config.Paths, c Compiled, actor, reason str
 	if c.Blocking() {
 		return res, fmt.Errorf("存在 %d 条『黑名单覆盖白名单』的冲突，已拒绝应用（否则会失联）；请先修正策略", len(c.DenyCoversAllow))
 	}
+	// 已有未确认变更时不再拒绝：复用其基线快照（before 与目录），
+	// 把新策略叠加上去，实现黑白名单都能连续添加、累积为一条待确认，
+	// 且回滚仍回到第一次添加前的状态。
+	var reuseSnap, baselineBefore string
 	if p, ok, _ := rollback.ReadPending(paths.PendingPath); ok && time.Now().Before(p.Deadline) {
-		return res, fmt.Errorf("存在未确认的变更（截止 %s），请先确认或回滚", p.Deadline.Format(time.RFC3339))
+		reuseSnap = p.SnapshotID
+		baselineBefore = readSnapshotBefore(paths.SnapDir, p.SnapshotID)
 	}
 
 	out, err := fw.Apply(c.RS, fw.ApplyOpts{
-		Table:   c.RS.Table,
-		SnapDir: paths.SnapDir,
-		DryRun:  dryRun,
-		Reason:  reason,
+		Table:      c.RS.Table,
+		SnapDir:    paths.SnapDir,
+		Before:     baselineBefore,
+		SnapshotID: reuseSnap,
+		DryRun:     dryRun,
+		Reason:     reason,
 	})
 	res.Fw = out
 	if err != nil {
@@ -395,6 +403,18 @@ func Apply(cfg *config.Config, paths config.Paths, c Compiled, actor, reason str
 	}
 	res.Pending = &p
 	return res, nil
+}
+
+// readSnapshotBefore 读取已有快照的 before.nft；快照不存在或被清理时返回空。
+func readSnapshotBefore(snapDir, snapshotID string) string {
+	if snapshotID == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(snapDir, snapshotID, "before.nft"))
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // Confirm 确认变更生效（取消自动回滚）。

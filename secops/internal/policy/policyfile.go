@@ -97,6 +97,14 @@ func BackupBasePolicy(paths config.Paths, snapshotID string) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
+	// 连续添加复用基线快照：policy.before.json / policy.absent 已在首次添加时写入，
+	// 不要覆盖，否则回滚会恢复到"含已添加条目"的策略而非基线。
+	if _, serr := os.Stat(filepath.Join(dir, policyBackupName)); serr == nil {
+		return nil
+	}
+	if _, serr := os.Stat(filepath.Join(dir, policyAbsentName)); serr == nil {
+		return nil
+	}
 	b, err := os.ReadFile(BasePolicyPath(paths.PolicyDir))
 	if os.IsNotExist(err) {
 		return os.WriteFile(filepath.Join(dir, policyAbsentName), []byte("absent\n"), 0o600)

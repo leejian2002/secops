@@ -1561,9 +1561,10 @@ async function policyEntry(list, add, remove) {
     r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
       body: JSON.stringify({ list, add: add || [], remove: remove || [], apply: true }) });
   } catch (e) {
-    // 已有未确认变更时后端会拒绝（409）：不是失败，提示先确认/回滚，并刷新顶部待确认框。
+    // 409 既可能是"已有未确认变更"，也可能是"黑名单覆盖白名单"等冲突；
+    // 显示后端的具体原因，便于区分处理。
     if (e.status === 409) {
-      setMsg(msgId, '已有待确认变更，先在「待确认变更」里确认或回滚，再进行新操作。', 'warn');
+      setMsg(msgId, e.message || '操作被拒绝（存在冲突或已有待确认变更），请处理后再试。', 'warn');
       await loadStatus().catch(function () {});
       return false;
     }
