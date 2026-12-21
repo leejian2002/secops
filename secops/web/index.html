@@ -1296,7 +1296,8 @@ async function loadStatus() {
   const left = Math.max(0, Math.round((new Date(p.deadline) - Date.now()) / 1000));
   kv($('pending'), [
     ['快照', p.snapshot_id], ['表', p.table || '-'],
-    ['来源', (p.actor || '') + ' / ' + (p.reason || '')],
+    ['操作人', p.actor || '-'],
+    ['变更', p.reason || '-'],
     ['到期', new Date(p.deadline).toLocaleString() + '（' + p.deadline + '）', left <= 10 ? 'bad' : 'warn'],
     ['剩余', `<span class="countdown">${left}</span> 秒`, left <= 10 ? 'bad' : 'warn'],
     ['回滚后果', '删除本次新建的规则表或恢复上一版规则；策略编辑会同时把 fw.json 恢复到应用前', 'warn'],
@@ -1552,14 +1553,14 @@ function showPolicyResult(r) {
   $('planmsg').className = 'msg ' + (r.applied ? 'ok' : '');
 }
 
-async function policyEntry(list, add, remove) {
+async function policyEntry(list, add, remove, scanType) {
   const label = list === 'allow' ? '白名单' : (list === 'deny' ? '黑名单' : 'geo 集合');
   if (!confirm(policyConfirmText((add && add.length ? '添加' : '移除') + label))) return false;
   const msgId = list === 'geo' ? 'geo-msg' : policyMsgId(list);
   let r;
   try {
     r = await api('/api/v1/fw/policy/entries', { method: 'POST', json: true,
-      body: JSON.stringify({ list, add: add || [], remove: remove || [], apply: true }) });
+      body: JSON.stringify({ list, add: add || [], remove: remove || [], apply: true, scan_type: scanType || '' }) });
   } catch (e) {
     // 409 既可能是"已有未确认变更"，也可能是"黑名单覆盖白名单"等冲突；
     // 显示后端的具体原因，便于区分处理。
@@ -1596,7 +1597,8 @@ function renderPending(p) {
   stopPendingTimer();
   if (!p || !p.deadline) { box.hidden = true; return; }
   box.hidden = false;
-  txt.textContent = '变更已写入内核，快照 ' + (p.snapshot_id || '-') +
+  const reason = p.reason ? '变更：' + p.reason + '　' : '';
+  txt.textContent = reason + '已写入内核，快照 ' + (p.snapshot_id || '-') +
     '。确认前不会失效；到期未确认会自动回滚到应用前的策略与内核。';
   const tick = function () {
     const left = Math.max(0, Math.round((new Date(p.deadline) - Date.now()) / 1000));
@@ -5737,10 +5739,10 @@ function renderScanWatchEvents(r) {
     ig.onclick = function () { scanWatchIgnore(ev.ip, !ev.ignored); };
     const wl = document.createElement('button');
     wl.textContent = '加白名单';
-    wl.onclick = async () => { if (await policyEntry('allow', [ev.ip], [])) await loadScanWatch(); };
+    wl.onclick = async () => { if (await policyEntry('allow', [ev.ip], [], (ev.kind === 'rhythm' ? '机器节奏' : '疑似扫描'))) await loadScanWatch(); };
     const bl = document.createElement('button');
     bl.textContent = '加黑名单';
-    bl.onclick = async () => { if (await policyEntry('deny', [ev.ip], [])) await loadScanWatch(); };
+    bl.onclick = async () => { if (await policyEntry('deny', [ev.ip], [], (ev.kind === 'rhythm' ? '机器节奏' : '疑似扫描'))) await loadScanWatch(); };
     acts.appendChild(ig); acts.appendChild(wl); acts.appendChild(bl);
     row.appendChild(main); row.appendChild(acts);
     box.appendChild(row);
@@ -5890,10 +5892,10 @@ function renderNetWatchEvents(r) {
     ig.onclick = function () { netWatchIgnore(ev.ip, !ev.ignored); };
     const wl = document.createElement('button');
     wl.textContent = '加白名单';
-    wl.onclick = async () => { if (await policyEntry('allow', [ev.ip], [])) await loadNetWatch(); };
+    wl.onclick = async () => { if (await policyEntry('allow', [ev.ip], [], '端口扫描')) await loadNetWatch(); };
     const bl = document.createElement('button');
     bl.textContent = '加黑名单';
-    bl.onclick = async () => { if (await policyEntry('deny', [ev.ip], [])) await loadNetWatch(); };
+    bl.onclick = async () => { if (await policyEntry('deny', [ev.ip], [], '端口扫描')) await loadNetWatch(); };
     acts.appendChild(ig); acts.appendChild(wl); acts.appendChild(bl);
     row.appendChild(main); row.appendChild(acts);
     box.appendChild(row);

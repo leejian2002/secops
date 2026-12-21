@@ -199,7 +199,7 @@ func (s *Server) savePolicy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "缺少 policy")
 		return
 	}
-	out, err := s.commitPolicy(req.Policy, req.Apply, remoteActor(r), "fw.policy.update")
+	out, err := s.commitPolicy(req.Policy, req.Apply, remoteActor(r), "fw.policy.update", "")
 	if err != nil {
 		writePolicyErr(w, err)
 		return
@@ -208,7 +208,7 @@ func (s *Server) savePolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 // commitPolicy 是"校验 →（可选）应用 → 备份旧文件 → 写新文件 → 审计"的唯一入口。
-func (s *Server) commitPolicy(raw []byte, apply bool, actor, action string) (map[string]any, error) {
+func (s *Server) commitPolicy(raw []byte, apply bool, actor, action, displayReason string) (map[string]any, error) {
 	// 写盘前统一迁移：只保留新条目字段，旧 allow/manual_deny 清空，
 	// 避免同一份数据两条路径都生效（“删了条目还在封”）。
 	var doc map[string]any
@@ -273,7 +273,11 @@ func (s *Server) commitPolicy(raw []byte, apply bool, actor, action string) (map
 		}, nil
 	}
 
-	res, err := policy.Apply(s.Cfg, s.Paths, comp, actor, action, false, s.Log)
+	reason := displayReason
+	if reason == "" {
+		reason = action
+	}
+	res, err := policy.Apply(s.Cfg, s.Paths, comp, actor, reason, false, s.Log)
 	if err != nil {
 		code := http.StatusInternalServerError
 		msg := err.Error()
@@ -328,6 +332,8 @@ type policyEntriesReq struct {
 	AddEntries    []policy.SourceEntry `json:"add_entries"`
 	RemoveEntries []policy.SourceEntry `json:"remove_entries"`
 	Apply         *bool                `json:"apply"`
+	// ScanType 是扫描类型（如"疑似扫描"/"端口扫描"），用于待确认变更的可读描述。
+	ScanType string `json:"scan_type"`
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -415,7 +421,7 @@ func (s *Server) handlePolicyEntries(w http.ResponseWriter, r *http.Request) {
 		writePolicyErr(w, err)
 		return
 	}
-	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), action)
+	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), action, "")
 	if err != nil {
 		writePolicyErr(w, err)
 		return
@@ -486,7 +492,23 @@ func (s *Server) handlePolicySourceEntries(w http.ResponseWriter, r *http.Reques
 	if list == "deny_entries" {
 		action = "fw.deny_entries.update"
 	}
-	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), action)
+	// 待确认变更展示"疑似扫描 · 1.2.3.4"这类可读描述，而非仅动作名。
+	displayReason := ""
+	if req.ScanType != "" {
+		ip := ""
+		for _, e := range add {
+			if len(e.CIDRs) > 0 {
+				ip = e.CIDRs[0]
+				break
+			}
+		}
+		if ip != "" {
+			displayReason = req.ScanType + " · " + ip
+		} else {
+			displayReason = req.ScanType
+		}
+	}
+	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), action, displayReason)
 	if err != nil {
 		writePolicyErr(w, err)
 		return
@@ -935,7 +957,7 @@ func (s *Server) handlePolicyPorts(w http.ResponseWriter, r *http.Request) {
 		writePolicyErr(w, err)
 		return
 	}
-	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), "fw.port.update")
+	out, err := s.commitPolicy(raw, boolDefault(req.Apply, true), remoteActor(r), "fw.port.update", "")
 	if err != nil {
 		writePolicyErr(w, err)
 		return
