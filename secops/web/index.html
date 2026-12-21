@@ -230,9 +230,9 @@
       <button class="danger" id="rollback" disabled>立即回滚</button>
     </div>
     <p style="color:var(--muted);margin:10px 0 0">
-      危险操作会先落快照再应用，并在这里倒计时。<b>截止时间前不点“确认生效”，到期会自动回滚到上一版内核规则</b>；
-      由策略编辑器发起的变更还会把 <code>policy/fw.json</code> 恢复到应用前的内容。
-      这里的按钮只是让变更立刻生效或提前撤销。
+      <b>使用规则</b>　危险变更先落快照再应用，<b>始终只有一条</b>待确认。窗口内继续添加黑白名单会<b>累积为同一条</b>，回滚一次即回到最初状态。
+      截止前点「确认生效」正式生效；<b>不点则到期自动回滚</b>到上一版内核规则，策略编辑器的变更还会恢复 <code>policy/fw.json</code>。
+      确认窗口时长由配置 <code>confirm_seconds</code> 控制。
     </p>
   </section>
 
